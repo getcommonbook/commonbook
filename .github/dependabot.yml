@@ -1,0 +1,18 @@
+# Weekly update PRs. Review them like any other change; the pinned SHAs and digests only move through these PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: uv            # pyproject.toml + uv.lock
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: bun           # docs-site uses bun (bun.lock); the npm ecosystem would not update the lockfile
+    directory: /docs-site
+    schedule: { interval: weekly }
+  - package-ecosystem: docker        # the digest-pinned base image and uv image in the Dockerfile
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose  # the digest-pinned pgvector image in compose.yaml
+    directory: /
+    schedule: { interval: weekly }

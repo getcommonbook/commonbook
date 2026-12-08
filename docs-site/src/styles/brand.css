@@ -1,0 +1,27 @@
+/* Commonbook brand (BRAND.md § Identity): paper, ink, teal, ochre; Literata for headings, Inter for body. */
+:root {
+  --sl-font: "Inter", system-ui, sans-serif;
+  --cb-heading: "Literata", Georgia, serif;
+}
+:root[data-theme="light"] {
+  --sl-color-bg: #FAF7F0;
+  --sl-color-bg-nav: #FAF7F0;
+  --sl-color-bg-sidebar: #FAF7F0;
+  --sl-color-white: #1B2130;
+  --sl-color-text: #1B2130;
+  --sl-color-accent-low: #D4EBE8;
+  --sl-color-accent: #0B6E69;
+  --sl-color-accent-high: #084F4B;
+}
+:root[data-theme="dark"] {
+  --sl-color-bg: #12161D;
+  --sl-color-bg-nav: #12161D;
+  --sl-color-bg-sidebar: #12161D;
+  --sl-color-white: #ECE6DA;
+  --sl-color-accent-low: #163733;
+  --sl-color-accent: #5CC4B9;
+  --sl-color-accent-high: #BDE9E3;
+}
+h1, h2, h3, .site-title, .hero h1 { font-family: var(--cb-heading); font-weight: 600; }
+.cb-note { border-left: 3px solid #A65B12; padding: 0.25rem 0 0.25rem 1rem; }
+:root[data-theme="dark"] .cb-note { border-left-color: #E8A456; }

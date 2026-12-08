@@ -1,0 +1,11 @@
+# Allowlist: nothing goes into the build context unless the Dockerfile COPYs it (or uv needs it).
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!src
+!docker
+!LICENSE
+# Never in the image, even inside the allowed folders.
+**/__pycache__
+**/*.pyc

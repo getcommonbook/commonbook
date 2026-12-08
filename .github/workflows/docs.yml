@@ -1,0 +1,53 @@
+# The documentation site (docs-site/, Astro Starlight with Pagefind search).
+# Every push and pull request that touches it builds it. On GitHub, a push to main builds a release build
+# (DOCS_RELEASE=1, which fails while docs-site/src/site/contact.json has placeholders, except the Buy Me a Coffee one), uploads it as the Pages artifact
+# and publishes it. The build job only reads the repository; the pages job holds the write permissions and runs nothing
+# but the deploy action. Every action is pinned to a full commit SHA (the tag is in the comment).
+name: docs
+on:
+  push:
+    paths: ["docs-site/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["docs-site/**", ".github/workflows/docs.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # A release build only where the result is published; previews and pull requests only warn about placeholders.
+      RELEASE: ${{ github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    defaults:
+      run: { working-directory: docs-site }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: "1.4.5" }
+      - run: bun install --frozen-lockfile
+      - name: Build
+        run: |
+          if [ "$RELEASE" = "true" ]; then export DOCS_RELEASE=1; fi
+          bun run build
+      - name: Internal links resolve
+        run: |
+          cd dist; bad=0
+          for f in $(find . -name index.html); do d=$(dirname "$f")
+            for h in $(grep -oE 'href="[^"#?]+' "$f" | sed 's/href="//' | grep -vE '^(https?:|mailto:|\{\{)' | sort -u); do
+              case $h in /commonbook/*) t=".${h#/commonbook}";; /*) t=".$h";; *) t="$d/$h";; esac
+              [ -e "$t" ] || [ -e "$t/index.html" ] || { echo "broken: $f -> $h"; bad=1; }
+            done
+          done; exit $bad
+      - name: Upload the Pages artifact
+        if: env.RELEASE == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with: { path: docs-site/dist }
+  pages:
+    if: github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}" }
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -1,0 +1,431 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Find the reusable work in a checked-out repository.
+
+Four kinds, each detected from files that already exist (nobody registers anything):
+  skill  a directory with SKILL.md (Claude Code / Agent Skills); name and summary from its frontmatter
+  mcp    an MCP server: a package.json or pyproject.toml that depends on an MCP SDK
+  tool   a script or CLI: an executable file with a shebang in a script-like place
+  doc    README.md files and Markdown under docs/
+
+Everything here reads untrusted repository content, so: files are read only through read_inside (no symlinks,
+regular files only, bounded size), frontmatter is parsed without YAML aliases and only up to FRONTMATTER_CHARS, only
+scalar metadata values are kept, and every text field is cleaned of control and invisible characters before it
+leaves detect(). Every regular expression here runs in time linear in its input (no nested or overlapping quantifiers
+on attacker text), and the summary fallbacks only look at a bounded window after a marker. A Deadline passed to
+detect() is checked between files, so one repository cannot hold up a sync.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".tox", "vendor", "site-packages"}
+# Hidden directories are skipped (backups, build contexts, caches) except these, where agents keep skills and hooks.
+DOT_DIRS = {".claude", ".github", ".gitea", ".codex", ".agents", ".cursor"}
+TOOL_DIRS = {"bin", "scripts", "script", "tools", "cli", "hack"}
+TOOL_EXT = {".sh", ".bash", ".py", ".ts", ".js", ".mjs", ".rb", ".pl", ""}
+MCP_NPM = re.compile(r"^(@modelcontextprotocol/sdk|fastmcp|mcp-framework)$")
+# One way to match each part (extras are [^\]]*, not .*): linear time on a dependency string of any length.
+MCP_PY = re.compile(r"^(mcp|fastmcp)(\[[^\]]*\])?\s*([<>=!~].*)?$", re.I)
+MAX_BYTES = 512_000
+SUMMARY_CHARS = 400
+NAME_CHARS = 120
+VERSION_CHARS = 40
+PATH_CHARS = 1024
+BODY_CHARS = 8000
+OWNER_CHARS = 64
+MAX_OWNERS = 10
+FRONTMATTER_CHARS = 65_536  # a longer frontmatter block is not parsed (YAML parsing cost grows with it)
+SCAN_CHARS = 4096  # the summary fallbacks look at most this far past a marker
+SCAN_MARKERS = 8  # and at no more than this many markers per file
+
+# Removed from every text field: C0 controls except tab and newline, DEL and C1 controls, zero-width and
+# bidirectional formatting characters (Trojan Source), lone surrogates and the Unicode tag block (invisible text).
+_INVISIBLE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f­؜᠎​-‏‪-‮⁠-⁤⁦-⁯"
+    "﻿￹-￻\ud800-\udfff\U000e0000-\U000e007f]"
+)
+
+
+def clean_text(s: str) -> str:
+    """A multi-line text field (body): invisible and control characters removed, tabs and newlines kept."""
+    return _INVISIBLE.sub("", s)
+
+
+def clean_line(s: str, limit: int) -> str:
+    """A one-line text field (name, version, owner, path, summary): cleaned, whitespace collapsed, capped.
+
+    str.split() also splits on the Unicode line breaks U+0085, U+2028 and U+2029, so none survives in a one-line field.
+    """
+    return " ".join(clean_text(s).split())[:limit]
+
+
+class IndexTimeout(Exception):
+    """Reading one repository took longer than its time budget."""
+
+
+class Deadline:
+    """A point on the monotonic clock after which reading a repository stops; check() raises IndexTimeout then."""
+
+    def __init__(self, seconds: float | None):
+        if seconds is not None and not seconds > 0:
+            raise ValueError(f"a deadline needs a positive number of seconds, not {seconds!r}")
+        self.seconds = seconds
+        self.at = None if seconds is None else time.monotonic() + seconds
+
+    def check(self) -> None:
+        if self.at is not None and time.monotonic() > self.at:
+            raise IndexTimeout(f"reading the repository took longer than {self.seconds:g} s; skipped this run")
+
+
+def _scalar(v: object, limit: int) -> str | None:
+    """A metadata value from untrusted YAML, JSON or TOML: only str, int, float and bool count; the rest is dropped."""
+    if not isinstance(v, (str, int, float, bool)):
+        return None
+    try:
+        s = str(v)
+    except ValueError:  # an int with more digits than Python will print
+        return None
+    return clean_line(s, limit) or None
+
+
+def _mapping(v: object) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+@dataclass
+class Artifact:
+    kind: str
+    path: str  # repo-relative; for skills and MCP servers the directory
+    name: str
+    summary: str = ""
+    version: str | None = None
+    owners: list[str] = field(default_factory=list)
+    body: str = ""  # text for embedding and full-text search (trimmed)
+
+
+def read_inside(root: Path, p: Path, limit: int = MAX_BYTES) -> str | None:
+    """Read a regular file below `root` without following any symlink. None when it is absent or refused.
+
+    Refused: a path outside root, a symlink as the file or as any directory between root and the file, anything
+    that is not a regular file (device, FIFO, socket), and a file larger than `limit`. At most limit + 1 bytes are
+    read whatever st_size says (/proc files report 0). O_NONBLOCK keeps a FIFO from blocking the open.
+    """
+    try:
+        rel = p.relative_to(root)
+    except ValueError:
+        return None
+    if ".." in rel.parts or not rel.parts:
+        return None
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        if not p.resolve(strict=True).is_relative_to(root.resolve()):
+            return None
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop in resolve()
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:  # grew after fstat, or lied about its size
+            return None
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+class _NoAliasLoader(yaml.SafeLoader):
+    """SafeLoader that refuses aliases: frontmatter needs none, and they are how a billion-laughs document grows."""
+
+    def compose_node(self, parent, index):  # type: ignore[no-untyped-def]  # PyYAML's own signature is untyped
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()
+            raise yaml.composer.ComposerError(None, None, "YAML aliases are not allowed in frontmatter", event.start_mark)
+        return super().compose_node(parent, index)
+
+
+def _frontmatter(text: str) -> tuple[dict, str]:
+    if text.startswith("---"):
+        end = text.find("\n---", 3, FRONTMATTER_CHARS)
+        if end > 0:
+            try:
+                meta = yaml.load(text[3:end], Loader=_NoAliasLoader) or {}  # noqa: S506  # SafeLoader subclass
+                if isinstance(meta, dict):
+                    return meta, text[end + 4 :]
+            except (yaml.YAMLError, RecursionError, ValueError):  # bad, aliased or absurdly nested frontmatter
+                pass
+    return {}, text
+
+
+def _first_paragraph(md: str) -> str:
+    para: list[str] = []
+    in_code = False
+    for line in md.splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or s.startswith(("#", "<", "![", "[![", "|", "---")):
+            if para:
+                break
+            continue
+        if not s:
+            if para:
+                break
+            continue
+        para.append(s)
+    return " ".join(para)[:SUMMARY_CHARS]
+
+
+def _title(md: str) -> str | None:
+    for line in md.splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return None
+
+
+def _rel(root: Path, p: Path) -> str:
+    return p.relative_to(root).as_posix()
+
+
+def _walk(root: Path, deadline: Deadline):
+    for dirpath, dirnames, filenames in os.walk(root):
+        deadline.check()  # a tree of many empty directories costs time too
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and (not d.startswith(".") or d in DOT_DIRS))
+        for f in sorted(filenames):
+            yield Path(dirpath) / f
+
+
+def _read(root: Path, p: Path) -> str:
+    return read_inside(root, p) or ""
+
+
+def _list(v: object) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _skill(root: Path, p: Path) -> Artifact:
+    text = _read(root, p)  # too large or unreadable: still a skill, named after its directory
+    meta, body = _frontmatter(text)
+    d = p.parent
+    name = _scalar(meta.get("name"), NAME_CHARS) or d.name
+    summary = _scalar(meta.get("description"), SUMMARY_CHARS) or _first_paragraph(body)
+    return Artifact("skill", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
+
+
+def _mcp_npm(root: Path, p: Path) -> Artifact | None:
+    try:
+        pkg = json.loads(_read(root, p) or "{}")
+    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError; RecursionError: absurd nesting
+        return None
+    if not isinstance(pkg, dict):
+        return None
+    deps = {**_mapping(pkg.get("dependencies")), **_mapping(pkg.get("devDependencies")), **_mapping(pkg.get("peerDependencies"))}
+    if not any(MCP_NPM.match(k) for k in deps):
+        return None
+    d = p.parent
+    readme = _read(root, d / "README.md")
+    summary = _scalar(pkg.get("description"), SUMMARY_CHARS) or _first_paragraph(readme)
+    name = _scalar(pkg.get("name"), NAME_CHARS) or d.name
+    return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(pkg.get("version"), VERSION_CHARS), body=readme[:BODY_CHARS])
+
+
+def _mcp_py(root: Path, p: Path) -> Artifact | None:
+    try:
+        data = tomllib.loads(_read(root, p))
+    except (ValueError, RecursionError):  # TOMLDecodeError is a ValueError
+        return None
+    proj = _mapping(data.get("project"))
+    deps = list(_list(proj.get("dependencies")))
+    for extra in _mapping(proj.get("optional-dependencies")).values():
+        deps += _list(extra)
+    deps += list(_mapping(_mapping(_mapping(data.get("tool")).get("poetry")).get("dependencies")).keys())
+    if not any(MCP_PY.match(str(x).strip()) for x in deps if isinstance(x, str)):
+        return None
+    d = p.parent
+    readme = _read(root, d / "README.md")
+    summary = _scalar(proj.get("description"), SUMMARY_CHARS) or _first_paragraph(readme)
+    name = _scalar(proj.get("name"), NAME_CHARS) or d.name
+    return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(proj.get("version"), VERSION_CHARS), body=readme[:BODY_CHARS])
+
+
+def _leading_comment(text: str) -> str:
+    """The first comment block or docstring after the shebang: what the script says it does."""
+    lines = text.splitlines()[1:40]
+    out: list[str] = []
+    m = re.search(r'^\s*(?:"""|\'\'\')(.+?)(?:"""|\'\'\')', "\n".join(lines), re.S)
+    if m:
+        return " ".join(m.group(1).split())[:SUMMARY_CHARS]
+    for line in lines:
+        s = line.strip()
+        if s.startswith(("#", "//")):
+            t = s.lstrip("#/ ").strip()
+            if t and not t.lower().startswith(("spdx-", "-*-", "shellcheck", "copyright")) and not set(t) <= set("-=*"):
+                out.append(t)
+            elif out:
+                break
+        elif s.startswith(("/*", "*")):
+            t = s.lstrip("/* ").strip()
+            if t:
+                out.append(t)
+        elif s == "" and not out:
+            continue
+        else:
+            break
+    if out:
+        return " ".join(out)[:SUMMARY_CHARS]
+    return _usage(text)
+
+
+_ARGPARSE = re.compile(r"ArgumentParser\(")
+_DESCRIPTION = re.compile(r"description\s*=\s*([\"'])")
+_USAGE = re.compile(r"[Uu]sage:")
+_USAGE_LINE = re.compile(r"\s*([^\n\"']+)")
+_REDIRECT = re.compile(r"\d?>&?\d?")  # a trailing redirection such as >&2 or 2>&1
+
+
+def _argparse_description(text: str) -> str:
+    """description="..." in one of the first SCAN_MARKERS ArgumentParser( calls, read from a bounded window.
+
+    Same result as the regex ArgumentParser\\([^)]*?description\\s*=\\s*(["'])(.+?)\\1 for a description that ends
+    within SCAN_CHARS, but each step is a find over a bounded window: no backtracking over the whole file.
+    """
+    for n, m in enumerate(_ARGPARSE.finditer(text)):
+        if n >= SCAN_MARKERS:
+            break
+        window = text[m.end() : m.end() + SCAN_CHARS]
+        args = window.split(")", 1)[0]  # description= must come before the call's first ")"
+        d = _DESCRIPTION.search(args)
+        if not d:
+            continue
+        quote, start = d.group(1), d.end()
+        end = window.find(quote, start + 1)  # the value holds at least one character, as (.+?) did
+        if end > start:
+            return " ".join(window[start:end].split())[:SUMMARY_CHARS]
+    return ""
+
+
+def _usage_line(text: str) -> str:
+    """The text after the first SCAN_MARKERS "usage:" markers that has any, up to a newline or a quote."""
+    for n, m in enumerate(_USAGE.finditer(text)):
+        if n >= SCAN_MARKERS:
+            break
+        u = _USAGE_LINE.match(text, m.end(), m.end() + SCAN_CHARS)
+        if not u:
+            continue
+        line = u.group(1).rstrip()
+        for k in range(min(4, len(line)), 0, -1):  # a redirection is at most 4 characters; drop the longest one
+            if _REDIRECT.fullmatch(line, len(line) - k):
+                line = line[: len(line) - k]
+                break
+        words = line.replace("$0", "").split()
+        if words:
+            return ("usage: " + " ".join(words))[:SUMMARY_CHARS]
+    return ""
+
+
+def _usage(text: str) -> str:
+    """Fallback when there is no leading comment: an argparse description or a usage line."""
+    return _argparse_description(text) or _usage_line(text)
+
+
+def _tool(root: Path, p: Path) -> Artifact | None:
+    rel = p.relative_to(root)
+    parts = rel.parts
+    if p.suffix not in TOOL_EXT:
+        return None
+    in_tool_dir = any(x.lower() in TOOL_DIRS for x in parts[:-1])
+    try:
+        executable = os.access(p, os.X_OK)
+    except OSError:
+        executable = False
+    if not (in_tool_dir or executable):
+        return None
+    text = _read(root, p)
+    if not text.startswith("#!"):
+        return None
+    return Artifact("tool", rel.as_posix(), p.name, _leading_comment(text), body=text[:4000])
+
+
+def _doc(root: Path, p: Path) -> Artifact | None:
+    rel = p.relative_to(root)
+    is_readme = p.name.lower() == "readme.md"
+    in_docs = "docs" in (x.lower() for x in rel.parts[:-1])
+    if not (is_readme or (in_docs and p.suffix.lower() in {".md", ".mdx"})):
+        return None
+    text = _read(root, p)
+    if not text.strip():
+        return None
+    _, body = _frontmatter(text)
+    name = _title(body) or (p.parent.name if is_readme and p.parent != root else root.name if is_readme else p.stem)
+    return Artifact("doc", rel.as_posix(), name, _first_paragraph(body), body=body[:BODY_CHARS])
+
+
+def sanitize(a: Artifact) -> Artifact:
+    """Every text field cleaned and capped; one-line fields have their whitespace and newlines collapsed."""
+    a.path = clean_line(a.path, PATH_CHARS) or "."
+    a.name = clean_line(a.name, NAME_CHARS) or a.path
+    a.summary = clean_line(a.summary, SUMMARY_CHARS)
+    a.version = _scalar(a.version, VERSION_CHARS)
+    a.owners = clean_owners(a.owners)
+    a.body = clean_text(a.body)[:BODY_CHARS]
+    return a
+
+
+def clean_owners(owners: list[str]) -> list[str]:
+    """At most MAX_OWNERS owners of at most OWNER_CHARS characters each; empty ones dropped."""
+    out = [clean_line(o, OWNER_CHARS) for o in owners if isinstance(o, str)]
+    return [o for o in out if o][:MAX_OWNERS]
+
+
+def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | None = None) -> list[Artifact]:
+    """All artifacts below root. `skip`: repo-relative paths to leave out (the checkout's symlinks, stored as files).
+
+    `deadline` is checked before every directory and file; past it, IndexTimeout is raised and nothing is returned.
+    """
+    deadline = deadline or Deadline(None)
+    root = root.resolve()
+    found: list[Artifact] = []
+    owned_dirs: set[Path] = set()  # skill and MCP directories: their README is part of them, not a separate doc
+    files = [p for p in _walk(root, deadline) if not p.is_symlink() and _rel(root, p) not in skip]
+    for p in files:
+        deadline.check()
+        if p.name == "SKILL.md":
+            found.append(_skill(root, p))
+            owned_dirs.add(p.parent)
+        elif p.name == "package.json" and (a := _mcp_npm(root, p)):
+            found.append(a)
+            owned_dirs.add(p.parent)
+        elif p.name == "pyproject.toml" and (a := _mcp_py(root, p)):
+            found.append(a)
+            owned_dirs.add(p.parent)
+    for p in files:
+        deadline.check()
+        if p.parent in owned_dirs and p.name.lower() == "readme.md":
+            continue
+        a = _tool(root, p) or _doc(root, p)
+        if a:
+            found.append(a)
+    return [sanitize(a) for a in found]

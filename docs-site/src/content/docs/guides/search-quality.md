@@ -1,0 +1,56 @@
+---
+title: Search quality
+description: Measure whether Commonbook surfaces the right work, with your own gold set, and watch it over time.
+---
+A search tool that finds the wrong thing is worse than none. Commonbook comes with an eval you feed with your own
+tasks, so you know how well it works on *your* repositories.
+
+## A gold set
+
+A gold set is a tab-separated file with one task per line: an id, the sentence an agent would write, and where the
+right answer lives (`repo:path-prefix`, several separated by `|`). A line with an empty third column is a prompt
+that should find nothing.
+
+```text
+r01	check whether a host needs a reboot after updates	infra:tools/reboot-check/
+r02	who depends on this container	infra:scripts/impact|tools:impact/
+n01	thanks, that looks good
+```
+
+Use real tasks from your agents' history, not ones you write to match your repository names.
+
+## Run it
+
+```sh
+docker compose run --rm --no-deps -v "$PWD/gold.tsv:/app/gold.tsv:ro" sync \
+  commonbook-eval --gold /app/gold.tsv
+```
+
+It reports:
+
+- **recall@1 and recall@5**: how often the right work is first, or in the top 5;
+- **MRR@5**: how high it is on average;
+- **shown by hook**: how often it is also similar enough (0.40 or more) for the hook to show it unasked;
+- **false alarms**: prompts that should find nothing but get a hit the hook would show.
+
+`--min-recall5 0.8` makes it exit with status 1 below that score, so it can gate a deploy. `--json` gives the full
+report.
+
+## Keep measuring
+
+Give the sync the gold set and it runs the eval after every change to the index, and at least once a day:
+
+```yaml
+# compose.yaml, service sync
+environment:
+  COMMONBOOK_EVAL_GOLD: /app/gold.tsv
+volumes:
+  - ./gold.tsv:/app/gold.tsv:ro
+```
+
+## Metrics
+
+`GET /metrics` on the MCP server gives Prometheus text without a token: the latest eval scores and their age,
+artifacts per kind, and searches and outcomes per agent. It holds counts and scores only, never a search text or a
+token. Scrape it and alert when `commonbook_eval_score{metric="recall_at_5"}` drops, or when
+`commonbook_eval_last_run_timestamp_seconds` gets old.

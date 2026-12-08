@@ -1,0 +1,8 @@
+{
+  "name": "skillgate-tools",
+  "private": true,
+  "description": "The Claude CLI the skill gate runs its eval on, pinned with the integrity hashes of package-lock.json.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  }
+}

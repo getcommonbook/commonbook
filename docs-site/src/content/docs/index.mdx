@@ -1,0 +1,37 @@
+---
+title: Search before you build
+description: An open-source developer portal for AI agents. Its first job is to show your coding agent what your teams already have, before it builds.
+template: splash
+hero:
+  title: Before your agent builds it, see what your teams already have.
+  tagline: Commonbook is an open-source developer portal for AI agents. Its first job is to show your coding agent what your teams already have, before it builds.
+  actions:
+    - text: Install
+      link: start/install/
+      icon: right-arrow
+    - text: How it works
+      link: start/how-it-works/
+      variant: minimal
+---
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+<CardGrid>
+  <Card title="Finds what exists" icon="magnifier">
+    One index over the skills, MCP servers, scripts and docs in your own git. Nobody registers anything: Commonbook
+    reads your repositories as they are.
+  </Card>
+  <Card title="Respects the owner" icon="seti:github">
+    Every hit shows who owns it, which version it is and when it last changed, so the agent can reuse it or ask
+    that team to extend it.
+  </Card>
+  <Card title="Measures the saving" icon="random">
+    The agent records whether it reused, extended or built, and why. You see per agent how often an existing piece of
+    work was found and used.
+  </Card>
+  <Card title="Yours to run" icon="setting">
+    AGPL-3.0, self-hosted with Docker Compose, and it never phones home. Your code and your search texts go nowhere
+    but your own servers; searches are kept in your own Postgres for 30 days by default (you set the number).
+  </Card>
+</CardGrid>
+
+Commonbook is a hobby project: best effort, no SLA. See [Status](project/status/).

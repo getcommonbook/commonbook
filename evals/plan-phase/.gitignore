@@ -1,0 +1,3 @@
+# Run output: one JSON + Markdown report per run, and the raw transcripts. Local only.
+results/*
+!results/README.md

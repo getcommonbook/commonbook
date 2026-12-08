@@ -1,0 +1,100 @@
+# Commonbook: Postgres (pgvector), the sync loop (index + load) and the MCP server.
+#
+#   cp .env.example .env          # set POSTGRES_PASSWORD, COMMONBOOK_MCP_TOKEN and your forge token(s)
+#   cp repos.example.yaml repos.yaml
+#   docker compose up -d --build
+#
+# Only the MCP server is published, and only on 127.0.0.1. Put a reverse proxy with TLS in front of the MCP server
+# before you expose it to other machines.
+
+x-commonbook: &commonbook
+  build: .
+  image: commonbook:local
+  restart: unless-stopped
+  # Hardening: no capabilities, no privilege gain, read-only root filesystem. The only writable places are
+  # the volumes (/models, and /app/.commonbook on sync) and a tmpfs on /tmp.
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: [/tmp]
+  environment: &commonbook-env
+    # Inside the compose network Postgres is reachable by its service name.
+    COMMONBOOK_DSN: host=postgres port=5432 dbname=commonbook user=commonbook
+    PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    # fastembed's own cache variable (fastembed/common/utils.py, define_cache_dir). Shared volume: the model is downloaded once.
+    FASTEMBED_CACHE_PATH: /models
+    # Hugging Face keeps its download (xet) cache under HF_HOME. The root filesystem is read-only, so it
+    # must live on the models volume, or the first model download fails ("Read-only file system").
+    HF_HOME: /models/hf
+    # No telemetry. onnxruntime sends usage events to Microsoft over HTTPS by default (measured on Linux, 1.32).
+    ORT_DISABLE_TELEMETRY: "1"
+    HF_HUB_DISABLE_TELEMETRY: "1"
+    DO_NOT_TRACK: "1"
+  volumes:
+    - models:/models
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd   # PostgreSQL License + pgvector (PostgreSQL License)
+    restart: unless-stopped
+    # Not cap_drop/read_only: the official image's entrypoint starts as root, fixes ownership and drops to postgres.
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      POSTGRES_DB: commonbook
+      POSTGRES_USER: commonbook
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./src/commonbook/db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    # Not published: only sync and mcp need it, over the compose network.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U commonbook -d commonbook"]
+      interval: 5s
+      retries: 10
+
+  # Reads repos.yaml, clones what changed, loads it into Postgres, waits, repeats (default every 15 minutes).
+  sync:
+    <<: *commonbook
+    command: ["commonbook-sync", "--config", "/app/repos.yaml", "--interval", "${COMMONBOOK_SYNC_INTERVAL:-900}"]
+    # git runs a short-lived askpass script from /tmp to pass the forge token, and Docker mounts tmpfs noexec by default.
+    tmpfs: ["/tmp:exec"]
+    environment:
+      <<: *commonbook-env
+      # Read-only forge tokens. A repos.yaml source with its own token_env needs that variable added here.
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITEA_TOKEN: ${GITEA_TOKEN:-}
+      # Per-repo indexing budget in seconds (empty = default 120).
+      COMMONBOOK_INDEX_REPO_TIMEOUT: ${COMMONBOOK_INDEX_REPO_TIMEOUT:-}
+      # Days to keep search texts; empty means the default (30), 0 keeps them forever.
+      COMMONBOOK_SEARCH_RETENTION_DAYS: ${COMMONBOOK_SEARCH_RETENTION_DAYS:-}
+    volumes:
+      - models:/models
+      - ./repos.yaml:/app/repos.yaml:ro     # create it first (cp repos.example.yaml repos.yaml), or Docker makes a directory
+      - sync-data:/app/.commonbook          # clones and index output; survives restarts, so only changed repos are re-read
+
+  # The MCP server agents connect to: http://127.0.0.1:8080/mcp with "Authorization: Bearer $COMMONBOOK_MCP_TOKEN".
+  mcp:
+    <<: *commonbook
+    command: ["commonbook-mcp", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      <<: *commonbook-env
+      COMMONBOOK_MCP_TOKEN: ${COMMONBOOK_MCP_TOKEN:?set COMMONBOOK_MCP_TOKEN in .env (openssl rand -hex 32)}
+      # Optional: one token per agent, as name:sha256hex,... (commonbook-mcp --hash-token). Outcomes record the name.
+      COMMONBOOK_MCP_TOKENS: ${COMMONBOOK_MCP_TOKENS:-}
+      # 1, true or yes makes GET /metrics require a bearer token; empty means off.
+      COMMONBOOK_METRICS_TOKEN_REQUIRED: ${COMMONBOOK_METRICS_TOKEN_REQUIRED:-}
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "python", "/app/healthcheck.py", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s   # the first request loads the embedding model
+
+volumes:
+  pgdata:
+  models:
+  sync-data:

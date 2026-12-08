@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Set up Commonbook for one Claude Code user: the search-before-you-build skill,
+# the hint hook, the hook entries in settings.json, and (optionally) the MCP server.
+# Idempotent: running it twice changes nothing. --uninstall removes what it added.
+#
+# Usage:
+#   install.sh [--url URL --token-file PATH [--allow-insecure-http]] [--dry-run]
+#   install.sh --uninstall [--dry-run]
+#
+# Target: ${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+
+set -euo pipefail
+
+SKILL_NAME="search-before-you-build"
+HOOK_NAME="commonbook_hint.py"
+MCP_NAME="commonbook"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  install.sh [--url URL --token-file PATH [--allow-insecure-http] [--allow-insecure-token-file]] [--dry-run]
+  install.sh --uninstall [--dry-run]
+
+Options:
+  --url URL           Commonbook MCP endpoint (needs --token-file). Use https://; http:// is only accepted
+                      for localhost, 127.0.0.1 and ::1, because the bearer token travels with every request
+  --token-file PATH   file holding the bearer token (never printed). It must not be readable by group or others
+                      (chmod 600): the installer refuses otherwise
+  --allow-insecure-token-file
+                      accept a token file that group or others can read anyway (the token is then exposed)
+  --allow-insecure-http
+                      accept a non-loopback http:// URL anyway (the token then crosses the network in clear text)
+  --dry-run           show what would change, change nothing
+  --uninstall         remove the hook entries, hook file, skill copy and MCP server
+  -h, --help          this text
+
+Target directory: ${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+Needs: jq. The MCP step needs the `claude` CLI on PATH (otherwise the command is printed).
+EOF
+}
+
+URL=""
+TOKEN_FILE=""
+DRY=0
+UNINSTALL=0
+ALLOW_HTTP=0
+ALLOW_TOKEN_MODE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url)         [ $# -ge 2 ] || { echo "error: --url needs a value" >&2; exit 2; }; URL="$2"; shift 2 ;;
+    --url=*)       URL="${1#--url=}"; shift ;;
+    --token-file)  [ $# -ge 2 ] || { echo "error: --token-file needs a value" >&2; exit 2; }; TOKEN_FILE="$2"; shift 2 ;;
+    --token-file=*) TOKEN_FILE="${1#--token-file=}"; shift ;;
+    --allow-insecure-http) ALLOW_HTTP=1; shift ;;
+    --allow-insecure-token-file) ALLOW_TOKEN_MODE=1; shift ;;
+    --dry-run)     DRY=1; shift ;;
+    --uninstall)   UNINSTALL=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ -n "$URL" ] && [ -z "$TOKEN_FILE" ]; then
+  echo "error: --url needs --token-file" >&2; exit 2
+fi
+if [ -n "$TOKEN_FILE" ] && [ -z "$URL" ]; then
+  echo "error: --token-file needs --url" >&2; exit 2
+fi
+
+# Splits a URL into URL_SCHEME (http|https) and URL_HOST (lower case, IPv6 without brackets); returns 1 when it
+# is not a strict scheme://host[:port][/path]. The authority (everything up to the first "/") must hold no "#", "?",
+# "@" (userinfo), backslash, whitespace or control character: parsers disagree about where the host ends when one
+# is there (http://evil#@localhost, http://evil\@localhost), and a token must never go to the wrong one.
+parse_url() {
+  local u rest authority
+  u="$1"
+  case "$u" in
+    [hH][tT][tT][pP]://*) URL_SCHEME=http; rest="${u#*://}" ;;
+    [hH][tT][tT][pP][sS]://*) URL_SCHEME=https; rest="${u#*://}" ;;
+    *) return 1 ;;
+  esac
+  authority="${rest%%/*}"
+  case "$authority" in
+    *[\#\?@\\]*) return 1 ;;
+  esac
+  [[ "$authority" =~ [[:space:][:cntrl:]] ]] && return 1
+  authority="$(printf '%s' "$authority" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$authority" =~ ^\[([0-9a-f:.]+)\](:[0-9]{0,5})?$ ]]; then
+    URL_HOST="${BASH_REMATCH[1]}"
+  elif [[ "$authority" =~ ^([a-z0-9][a-z0-9._-]*)(:[0-9]{0,5})?$ ]]; then
+    URL_HOST="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+}
+
+is_loopback_host() {
+  case "$1" in
+    localhost|localhost.|::1) return 0 ;;
+  esac
+  [[ "$1" =~ ^127(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$ ]]
+}
+
+INSECURE_HTTP=0   # 1 when a non-loopback http:// URL was accepted through --allow-insecure-http
+URL_SCHEME=""
+URL_HOST=""
+if [ -n "$URL" ]; then
+  case "$(printf '%s' "$URL" | tr '[:upper:]' '[:lower:]')" in
+    http://*|https://*) ;;
+    *) echo "error: --url must start with https:// (or http:// for localhost)" >&2; exit 2 ;;
+  esac
+  if ! parse_url "$URL"; then
+    echo "error: malformed --url $URL: expected scheme://host[:port][/path] with no userinfo (@), '#', '?', backslash or whitespace before the path" >&2
+    exit 2
+  fi
+  if [ "$URL_SCHEME" = http ] && ! is_loopback_host "$URL_HOST"; then
+    if [ "$ALLOW_HTTP" -eq 1 ]; then
+      INSECURE_HTTP=1
+      echo "warning: $URL is plain http to a non-loopback host: the bearer token will cross the network in clear text" >&2
+    else
+      echo "error: refusing $URL: plain http to a non-loopback host would send the bearer token in clear text. Use https://, or pass --allow-insecure-http if you accept that" >&2
+      exit 2
+    fi
+  fi
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "error: jq is required but was not found on PATH (install it with your package manager, e.g. 'apt install jq' or 'brew install jq')" >&2
+  exit 1
+fi
+
+if [ "$UNINSTALL" -eq 0 ] && ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 is required (the hook runs as 'python3 <path>') but was not found on PATH" >&2
+  exit 1
+fi
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+SRC_SKILL="$HERE/skills/$SKILL_NAME"
+SRC_HOOK="$HERE/hooks/$HOOK_NAME"
+DST_SKILL="$CFG/skills/$SKILL_NAME"
+DST_HOOKDIR="$CFG/commonbook/hooks"
+DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
+SETTINGS="$CFG/settings.json"
+HOOK_CMD="python3 \"$DST_HOOK\""
+MCP_MARKER="$CFG/commonbook/.mcp-added-by-installer"
+HINT_CONFIG="$CFG/commonbook/hint.json"
+MCP_JSON_FILE="$CFG/commonbook/mcp-add.json"
+
+# Octal permission bits of a file (GNU stat, then BSD stat).
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true; }
+# Same, following a symlink (the permission that counts is the target's).
+file_mode_follow() { stat -L -c %a "$1" 2>/dev/null || stat -L -f %Lp "$1" 2>/dev/null || true; }
+
+CHANGES=()
+NOTES=()
+note_change() { CHANGES+=("$1"); }
+note_info()   { NOTES+=("$1"); }
+
+if [ "$DRY" -eq 1 ]; then PREFIX="would"; else PREFIX="did"; fi
+
+# ---------------------------------------------------------------- settings.json
+
+# jq definitions shared by install and uninstall.
+JQ_COMMON='def ours: ((.command? // "") | tostring | contains("commonbook_hint.py"));'
+
+JQ_INSTALL="$JQ_COMMON"'
+def present(ev): any((.hooks[ev]? // [])[]?; any((.hooks? // [])[]?; ours));
+def add(ev; entry): if present(ev) then . else .hooks[ev] = ((.hooks[ev]? // []) + [entry]) end;
+add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
+| add("PreToolUse"; {matcher: "Write|Bash|ExitPlanMode", hooks: [{type: "command", command: $cmd, timeout: 5}]})
+# Upgrade: an entry of ours (only our command in it) from an older install gets the current matcher.
+| .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours))
+                            then .matcher = "Write|Bash|ExitPlanMode" else . end)
+'
+
+JQ_UNINSTALL="$JQ_COMMON"'
+def clean:
+  if type == "array" then
+    [ .[] |
+      if ((.hooks? // []) | type == "array" and any(.[]; ours))
+      then (.hooks |= map(select(ours | not))) | select((.hooks | length) > 0)
+      else . end ]
+  else . end;
+. as $orig
+| if (.hooks | type) == "object" then
+    .hooks |= with_entries(
+        .value as $old
+        | .value |= clean
+        | if (.value | type) == "array" and (.value | length) == 0 and ($old | type) == "array" and ($old | length) > 0
+          then empty else . end)
+    | if (.hooks | length) == 0 and ($orig.hooks | length) > 0 then del(.hooks) else . end
+  else . end
+'
+
+settings_has_ours() {
+  [ -f "$SETTINGS" ] || return 1
+  jq -e '[.hooks[]?[]?.hooks[]? | select((.command? // "") | tostring | contains("commonbook_hint.py"))] | length > 0' \
+    "$SETTINGS" >/dev/null 2>&1
+}
+
+# Apply a jq program to settings.json: validate, back up, write via temp file + mv.
+# Returns 0 when settings changed (or would change in a dry run), 1 when nothing changes.
+# Arguments are passed to jq (program last).
+apply_settings() {
+  local tmp bak mode
+  if [ -f "$SETTINGS" ] && ! jq -e 'type == "object"' "$SETTINGS" >/dev/null 2>&1; then
+    echo "error: $SETTINGS is not a JSON object; fix it by hand first" >&2
+    exit 1
+  fi
+
+  if [ "$DRY" -eq 0 ]; then mkdir -p "$CFG"; fi
+  if [ -d "$CFG" ] && [ "$DRY" -eq 0 ]; then
+    tmp="$(mktemp "$CFG/.settings.json.commonbook.XXXXXX")"
+  else
+    tmp="$(mktemp "${TMPDIR:-/tmp}/commonbook-settings.XXXXXX")"
+  fi
+
+  if [ -f "$SETTINGS" ]; then
+    jq --indent 2 "$@" "$SETTINGS" >"$tmp"
+  else
+    echo '{}' | jq --indent 2 "$@" >"$tmp"
+  fi
+  if ! jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    echo "error: merged settings failed validation, nothing written" >&2
+    exit 1
+  fi
+
+  # Compare as parsed JSON, so a formatting-only difference is not a change.
+  local before="{}"
+  if [ -f "$SETTINGS" ]; then before="$(jq -S -c . "$SETTINGS")"; fi
+  if [ "$before" = "$(jq -S -c . "$tmp")" ]; then
+    rm -f "$tmp"
+    return 1
+  fi
+
+  if [ "$DRY" -eq 1 ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+
+  if [ -f "$SETTINGS" ]; then
+    bak="$SETTINGS.bak-commonbook-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$SETTINGS" "$bak"
+    note_info "backup: $bak"
+    mode="$(file_mode "$SETTINGS")"
+    chmod "${mode:-600}" "$tmp"
+  fi
+  if [ -L "$SETTINGS" ]; then
+    # Write through the symlink: replacing it with mv would break the user's link.
+    cat "$tmp" >"$SETTINGS"
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$SETTINGS"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- skill
+
+install_skill() {
+  [ -d "$SRC_SKILL" ] || { echo "error: skill source not found: $SRC_SKILL" >&2; exit 1; }
+  if [ -L "$DST_SKILL" ]; then
+    note_info "skill: $DST_SKILL is a symlink, left alone"
+    return
+  fi
+  if [ -d "$DST_SKILL" ] && diff -r "$SRC_SKILL" "$DST_SKILL" >/dev/null 2>&1; then
+    return
+  fi
+  if [ "$DRY" -eq 0 ]; then
+    mkdir -p "$CFG/skills"
+    rm -rf "$DST_SKILL"
+    cp -R "$SRC_SKILL" "$DST_SKILL"
+  fi
+  note_change "skill: $PREFIX copy $SRC_SKILL -> $DST_SKILL"
+}
+
+uninstall_skill() {
+  if [ -L "$DST_SKILL" ]; then
+    note_info "skill: $DST_SKILL is a symlink, left alone"
+    return
+  fi
+  [ -d "$DST_SKILL" ] || return 0
+  if [ "$DRY" -eq 0 ]; then rm -rf "$DST_SKILL"; fi
+  note_change "skill: $PREFIX remove $DST_SKILL"
+}
+
+# ---------------------------------------------------------------- hook file
+
+install_hook() {
+  [ -f "$SRC_HOOK" ] || { echo "error: hook source not found: $SRC_HOOK" >&2; exit 1; }
+  if [ -f "$DST_HOOK" ] && cmp -s "$SRC_HOOK" "$DST_HOOK" && [ "$(file_mode "$DST_HOOK")" = "644" ]; then
+    return
+  fi
+  if [ "$DRY" -eq 0 ]; then
+    mkdir -p "$DST_HOOKDIR"
+    install -m 644 "$SRC_HOOK" "$DST_HOOK"
+  fi
+  note_change "hook file: $PREFIX install $DST_HOOK (mode 644)"
+}
+
+uninstall_hook() {
+  [ -f "$DST_HOOK" ] || return 0
+  if [ "$DRY" -eq 0 ]; then
+    rm -f "$DST_HOOK"
+    rmdir "$DST_HOOKDIR" 2>/dev/null || true
+    rmdir "$CFG/commonbook" 2>/dev/null || true
+  fi
+  note_change "hook file: $PREFIX remove $DST_HOOK"
+}
+
+# ---------------------------------------------------------------- MCP
+
+have_claude() { command -v claude >/dev/null 2>&1; }
+
+mcp_registered() { claude mcp get "$MCP_NAME" >/dev/null 2>&1; }
+
+# The server is registered with a headersHelper instead of a header value: Claude Code runs
+# the helper when it connects, and it prints the Authorization header from the token file.
+# That keeps the token out of the argv of `claude mcp add` (visible in ps) and out of
+# .claude.json, and a rotated token file is picked up without re-running the installer.
+HELPER_PROG='{Authorization: ("Bearer " + ($t | gsub("\\s"; "")))}'
+
+mcp_json() { # $1 = absolute token file path
+  jq -n -c --arg url "$URL" --arg tf "$1" --arg jqbin "$(command -v jq)" --arg prog "$HELPER_PROG" \
+    '{type: "http", url: $url,
+      headersHelper: (($jqbin | @sh) + " -n --rawfile t " + ($tf | @sh) + " " + ($prog | @sh))}'
+}
+
+# A token file other users can read is a leaked token: refuse unless --allow-insecure-token-file (never print the
+# token itself).
+check_token_mode() { # $1 = token file path
+  local mode abs
+  mode="$(file_mode_follow "$1")"
+  case "$mode" in
+    ""|*[!0-7]*) return 0 ;;
+  esac
+  if [ $(( 8#$mode & 8#077 )) -ne 0 ]; then
+    abs="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+    if [ "$ALLOW_TOKEN_MODE" -eq 1 ]; then
+      echo "warning: token file $abs is readable by group or others (mode $mode); allowed by --allow-insecure-token-file. Better: chmod 600 $(printf '%q' "$abs")" >&2
+    else
+      echo "error: refusing token file $abs: it is readable by group or others (mode $mode). Run: chmod 600 $(printf '%q' "$abs"), or pass --allow-insecure-token-file if you accept that" >&2
+      exit 2
+    fi
+  fi
+}
+
+install_mcp() {
+  [ -n "$URL" ] || return 0
+  [ -r "$TOKEN_FILE" ] || { echo "error: token file not readable: $TOKEN_FILE" >&2; exit 1; }
+  local token abs json out rc=0
+  token="$(tr -d '[:space:]' <"$TOKEN_FILE")"
+  [ -n "$token" ] || { echo "error: token file is empty: $TOKEN_FILE" >&2; exit 1; }
+  abs="$(cd "$(dirname "$TOKEN_FILE")" && pwd)/$(basename "$TOKEN_FILE")"
+  json="$(mcp_json "$abs")"
+
+  if ! have_claude; then
+    # The JSON goes into a mode-600 file and the command reads it back: pasting the JSON into a single-quoted
+    # shell word breaks as soon as a path holds a quote or a space. The token is not in the JSON (it stays in
+    # the token file; the helper reads it when Claude Code connects).
+    if [ "$DRY" -eq 0 ]; then
+      mkdir -p "$(dirname "$MCP_JSON_FILE")"
+      (umask 077 && printf '%s\n' "$json" >"$MCP_JSON_FILE")
+      chmod 600 "$MCP_JSON_FILE"
+    fi
+    if [ "$DRY" -eq 1 ]; then
+      note_info "mcp: 'claude' not on PATH. A real run writes $MCP_JSON_FILE and you then run this yourself:"
+    else
+      note_info "mcp: 'claude' not on PATH. Run this yourself:"
+    fi
+    note_info "  claude mcp add-json --scope user $MCP_NAME \"\$(cat $(printf '%q' "$MCP_JSON_FILE"))\""
+    return
+  fi
+  if mcp_registered; then
+    note_info "mcp: '$MCP_NAME' already registered, skipped"
+    return
+  fi
+  if [ "$DRY" -eq 1 ]; then
+    note_change "mcp: would run: claude mcp add-json --scope user $MCP_NAME - (JSON on stdin; the token stays in $abs)"
+    return
+  fi
+  out="$(printf '%s' "$json" | claude mcp add-json --scope user "$MCP_NAME" - 2>&1)" || rc=$?
+  out="${out//"$token"/<token>}"
+  if [ "$rc" -ne 0 ]; then
+    echo "error: claude mcp add-json failed (exit $rc): $out" >&2
+    echo "hint: 'claude mcp add-json' refuses to read stdin inside a Claude Code session; run this installer from a normal terminal (re-running is safe)" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$MCP_MARKER")"
+  : >"$MCP_MARKER"
+  note_change "mcp: added '$MCP_NAME' ($URL) at user scope; token is read from $abs when Claude Code connects"
+}
+
+# The hook asks the server's POST /hint itself, so it needs the same URL (with /hint for /mcp) and token file.
+# Only the token file's path goes into hint.json (mode 600), never the token.
+hint_url() {
+  case "$URL" in
+    */mcp) printf '%s/hint' "${URL%/mcp}" ;;
+    */mcp/) printf '%s/hint' "${URL%/mcp/}" ;;
+    *) printf '%s/hint' "${URL%/}" ;;
+  esac
+}
+
+install_hint_config() {
+  [ -n "$URL" ] || return 0
+  local abs want
+  abs="$(cd "$(dirname "$TOKEN_FILE")" && pwd)/$(basename "$TOKEN_FILE")"
+  want="$(jq -n --arg url "$(hint_url)" --arg tf "$abs" --argjson insecure "$INSECURE_HTTP" \
+    '{url: $url, token_file: $tf} + (if $insecure == 1 then {allow_insecure_http: true} else {} end)')"
+  if [ -f "$HINT_CONFIG" ] && [ "$(jq -c . "$HINT_CONFIG" 2>/dev/null)" = "$(printf '%s' "$want" | jq -c .)" ] \
+     && [ "$(file_mode "$HINT_CONFIG")" = "600" ]; then
+    return 0
+  fi
+  if [ "$DRY" -eq 0 ]; then
+    mkdir -p "$(dirname "$HINT_CONFIG")"
+    (umask 077 && printf '%s\n' "$want" >"$HINT_CONFIG")
+    chmod 600 "$HINT_CONFIG"
+  fi
+  note_change "hint: $PREFIX write $HINT_CONFIG ($(hint_url); token read from $abs)"
+}
+
+uninstall_hint_config() {
+  [ -f "$HINT_CONFIG" ] || return 0
+  if [ "$DRY" -eq 0 ]; then rm -f "$HINT_CONFIG"; fi
+  note_change "hint: $PREFIX remove $HINT_CONFIG"
+}
+
+uninstall_mcp() {
+  if [ -f "$MCP_JSON_FILE" ]; then
+    if [ "$DRY" -eq 0 ]; then rm -f "$MCP_JSON_FILE"; fi
+    note_change "mcp: $PREFIX remove $MCP_JSON_FILE"
+  fi
+  if ! have_claude; then
+    note_info "mcp: 'claude' not on PATH; if '$MCP_NAME' is registered and you want it gone, run: claude mcp remove --scope user $MCP_NAME"
+    return
+  fi
+  if ! mcp_registered; then
+    # Registered by us once, since removed by hand: drop the stale marker.
+    if [ -f "$MCP_MARKER" ] && [ "$DRY" -eq 0 ]; then rm -f "$MCP_MARKER"; fi
+    return 0
+  fi
+  if [ ! -f "$MCP_MARKER" ]; then
+    note_info "mcp: '$MCP_NAME' is registered but this installer did not add it, left alone. To remove it: claude mcp remove --scope user $MCP_NAME"
+    return
+  fi
+  if [ "$DRY" -eq 1 ]; then
+    note_change "mcp: would run: claude mcp remove --scope user $MCP_NAME"
+    return
+  fi
+  claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 \
+    || { echo "error: claude mcp remove failed" >&2; exit 1; }
+  rm -f "$MCP_MARKER"
+  note_change "mcp: removed '$MCP_NAME'"
+}
+
+# Remove our directories once they are empty (the marker and hook file are gone by then).
+cleanup_dirs() {
+  [ "$DRY" -eq 0 ] || return 0
+  rmdir "$DST_HOOKDIR" 2>/dev/null || true
+  rmdir "$CFG/commonbook" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- run
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  uninstall_skill
+  uninstall_hint_config
+  uninstall_hook
+  if settings_has_ours; then
+    if apply_settings "$JQ_UNINSTALL"; then
+      note_change "settings: $PREFIX remove Commonbook hook entries from $SETTINGS"
+    fi
+  fi
+  uninstall_mcp
+  cleanup_dirs
+else
+  [ -z "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ] || check_token_mode "$TOKEN_FILE"
+  install_skill
+  install_hook
+  install_hint_config
+  if apply_settings --arg cmd "$HOOK_CMD" "$JQ_INSTALL"; then
+    note_change "settings: $PREFIX add UserPromptSubmit and PreToolUse(Write|Bash|ExitPlanMode) hooks in $SETTINGS"
+  fi
+  install_mcp
+fi
+
+# ---------------------------------------------------------------- summary
+
+echo "Commonbook for Claude Code ($( [ "$UNINSTALL" -eq 1 ] && echo uninstall || echo install )$( [ "$DRY" -eq 1 ] && echo ', dry run' ))"
+echo "target: $CFG"
+if [ "${#CHANGES[@]}" -eq 0 ]; then
+  echo "nothing to change"
+else
+  for line in "${CHANGES[@]}"; do echo "  $line"; done
+fi
+if [ "${#NOTES[@]}" -gt 0 ]; then
+  for line in "${NOTES[@]}"; do echo "  $line"; done
+fi

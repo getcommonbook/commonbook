@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""List repositories on GitHub and Gitea with their default branch and head commit.
+
+Standard library only. Tokens come from the environment (GITHUB_TOKEN, GITEA_TOKEN) and are
+sent as headers; they never end up in clone URLs, logs or the index. The Authorization header is
+dropped when a redirect leaves the scheme and host it was meant for, and forge and clone URLs must be
+https unless the source says `allow_http: true` (a token over plain http is readable on the wire).
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Repo:
+    forge: str  # "github" | "gitea"
+    full_name: str  # owner/name
+    clone_url: str
+    default_branch: str
+    web_url: str
+    archived: bool = False
+    head_sha: str | None = None
+    token_env: str = ""
+    token_host: str = ""  # host[:port] git may send the token to; empty: never send it
+
+    @property
+    def key(self) -> str:
+        host = urllib.parse.urlparse(self.web_url).netloc
+        return f"{host}/{self.full_name}"
+
+
+class _AuthStripRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but keep Authorization only while scheme and host stay what they were."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]  # stdlib signature
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old, nxt = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(new.full_url)
+            if (old.scheme, old.netloc.lower()) != (nxt.scheme, nxt.netloc.lower()):
+                new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_AuthStripRedirect)
+
+
+def check_url(url: str, allow_http: bool, what: str) -> str:
+    """Return url when its scheme is https (or http with allow_http); raise ValueError otherwise."""
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme == "https" or (scheme == "http" and allow_http):
+        return url
+    hint = " (set allow_http: true on the source to allow plain http)" if scheme == "http" else ""
+    raise ValueError(f"{what} {url!r} is not https{hint}")
+
+
+def _get(url: str, token: str | None, scheme: str = "token") -> tuple[object, dict]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "commonbook-indexer"})
+    if token:
+        req.add_header("Authorization", f"{scheme} {token}")
+    with _OPENER.open(req, timeout=30) as r:
+        return json.loads(r.read()), dict(r.headers)
+
+
+def _included(name: str, include: list[str], exclude: list[str]) -> bool:
+    return any(fnmatch.fnmatch(name, p) for p in include or ["*"]) and not any(fnmatch.fnmatch(name, p) for p in exclude or [])
+
+
+def _host(url: str) -> str:
+    return urllib.parse.urlparse(url).netloc.rsplit("@", 1)[-1].lower()
+
+
+def _allow_http(src: dict) -> bool:
+    return src.get("allow_http") is True
+
+
+def gitea(src: dict) -> list[Repo]:
+    base = check_url(src["url"].rstrip("/"), _allow_http(src), "gitea url")
+    owner = src["owner"]
+    token = os.environ.get(src.get("token_env", "GITEA_TOKEN")) or None
+    out: list[Repo] = []
+    page = 1
+    while True:
+        # /repos/search needs only the repository scope (a /users/... listing would also need read:user),
+        # and returns just what the token may see; filter on the owner here.
+        res, _ = _get(f"{base}/api/v1/repos/search?limit=50&page={page}", token)
+        data = res.get("data", []) if isinstance(res, dict) else []
+        if not data:
+            break
+        for r in data:
+            if r["owner"]["login"].lower() != owner.lower():
+                continue
+            if r.get("empty") or not _included(r["name"], src.get("include", []), src.get("exclude", [])):
+                continue
+            if r.get("archived") and not src.get("archived", False):
+                continue
+            clone = check_url(r["clone_url"], _allow_http(src), f"clone URL of {r['full_name']}")
+            out.append(Repo("gitea", r["full_name"], clone, r["default_branch"], r["html_url"], r.get("archived", False),
+                            token_env=src.get("token_env", "GITEA_TOKEN"), token_host=_host(base)))
+        page += 1
+    return [_with_head_gitea(base, r, token) for r in out]
+
+
+def _with_head_gitea(base: str, r: Repo, token: str | None) -> Repo:
+    try:
+        data, _ = _get(f"{base}/api/v1/repos/{r.full_name}/branches/{urllib.parse.quote(r.default_branch, safe='')}", token)
+        sha = data["commit"]["id"]  # type: ignore[index]
+    except Exception:
+        sha = None
+    return Repo(**{**r.__dict__, "head_sha": sha})
+
+
+def github(src: dict) -> list[Repo]:
+    token = os.environ.get(src.get("token_env", "GITHUB_TOKEN")) or None
+    base = check_url(src.get("api", "https://api.github.com").rstrip("/"), _allow_http(src), "github api")
+    # Git hosts live next to their API: github.com for api.github.com, the same host for Enterprise (/api/v3).
+    api_host = _host(base)
+    token_host = api_host.removeprefix("api.")
+    who = f"orgs/{src['org']}" if "org" in src else f"users/{src['user']}"
+    out: list[Repo] = []
+    page = 1
+    while True:
+        data, _ = _get(f"{base}/{who}/repos?per_page=100&page={page}", token, "Bearer")
+        if not data:
+            break
+        for r in data:  # type: ignore[union-attr]
+            if not _included(r["name"], src.get("include", []), src.get("exclude", [])):
+                continue
+            if r.get("archived") and not src.get("archived", False):
+                continue
+            if r.get("size", 1) == 0:
+                continue
+            clone = check_url(r["clone_url"], _allow_http(src), f"clone URL of {r['full_name']}")
+            out.append(Repo("github", r["full_name"], clone, r["default_branch"], r["html_url"], r.get("archived", False),
+                            token_env=src.get("token_env", "GITHUB_TOKEN"), token_host=token_host))
+        page += 1
+    res = []
+    for r in out:
+        try:
+            data, _ = _get(f"{base}/repos/{r.full_name}/commits/{urllib.parse.quote(r.default_branch, safe='')}", token, "Bearer")
+            sha = data["sha"]  # type: ignore[index]
+        except Exception:
+            sha = None
+        res.append(Repo(**{**r.__dict__, "head_sha": sha}))
+    return res
+
+
+def list_repos(sources: list[dict]) -> list[Repo]:
+    repos: list[Repo] = []
+    for s in sources:
+        kind = s.get("type")
+        if kind == "gitea":
+            repos += gitea(s)
+        elif kind == "github":
+            repos += github(s)
+        else:
+            raise ValueError(f"unknown source type: {kind!r}")
+    return repos

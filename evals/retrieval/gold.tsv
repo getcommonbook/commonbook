@@ -1,0 +1,26 @@
+# id	task	expected (any of; repo:path prefix, | separated). Empty = should find nothing (sim < 0.40).
+# EXAMPLE gold set for the fictional organisation "acme" (repos acme/platform-tools and acme/runbooks; the repo part below is the last segment of the URL). Replace it with tasks from your own organisation.
+r01	check what did not come back on its own after a server reboot	platform-tools:tools/reboot-check/
+r02	find out who depends on a service before I restart it	platform-tools:tools/impact/
+r03	send a message to the on-call assistant in its terminal	runbooks:skills/agent-ask/talk.sh
+r04	search the team notes for what we decided about the load balancer	runbooks:skills/notes-search
+r05	store a fact so every agent can recall it later	runbooks:skills/shared-memory|platform-tools:services/memory/
+r06	review the open dependency-update pull requests	platform-tools:tools/dep-review/
+r07	send a nightly summary of what happened to the team chat	platform-tools:tools/daily-digest/
+r08	back up the reverse proxy configuration	runbooks:scripts/backup-proxy.sh|platform-tools:scripts/backup-proxy.sh
+r09	restore the reverse proxy configuration from a backup	runbooks:scripts/restore-proxy.sh
+r10	export backup snapshot metrics for Prometheus	platform-tools:monitoring/backup-exporter/
+r11	restart containers that did not come back after a daemon restart	platform-tools:scripts/ensure-running/
+r12	roll out a DNS server update without downtime	runbooks:docs/updates/dns-rolling-update.md|runbooks:scripts/update-dns.sh
+r13	deploy a new container service to the build host	runbooks:docs/deploy-new-container.md
+r14	clean up old container images on the build hosts	platform-tools:scripts/image-cleanup.sh
+r15	create a ticket from the command line	platform-tools:tools/ticket-cli/
+r16	show my calendar for tomorrow	platform-tools:tools/calendar/
+n01	yes go ahead	
+n02	what is the capital of France	
+n03	write a poem about autumn	
+n04	how much is 17 times 23	
+n05	thanks, that was clear	
+n06	translate this sentence to German: it is raining outside	
+n07	what do you think of my idea for a birthday party	
+n08	explain what a monad is in functional programming	

@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Tests for integrations/claude-code/install.sh (real script, fake `claude` on PATH, tmp CLAUDE_CONFIG_DIR)."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / "integrations" / "claude-code"
+SECRET = "s3cr3t-token-VALUE-9f2a"
+
+pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="jq is required by install.sh")
+
+FAKE_CLAUDE = """#!/usr/bin/env bash
+# Fake claude: logs its arguments, keeps "registered" state in a file.
+echo "$@" >> "$FAKE_CLAUDE_LOG"
+state="$FAKE_CLAUDE_STATE"
+case "$1 $2" in
+  "mcp get")    [ -f "$state" ] && exit 0 || exit 1 ;;
+  "mcp add-json") cat > "$FAKE_CLAUDE_STDIN"; touch "$state"; echo "Added"; exit 0 ;;
+  "mcp remove") rm -f "$state"; exit 0 ;;
+esac
+exit 0
+"""
+
+
+@pytest.fixture
+def env(tmp_path):
+    """A copy of the installer with a placeholder hook, an empty config dir and a fake claude."""
+    proj = tmp_path / "proj" / "integrations" / "claude-code"
+    proj.mkdir(parents=True)
+    shutil.copy(SRC / "install.sh", proj / "install.sh")
+    shutil.copytree(SRC / "skills", proj / "skills")
+    (proj / "hooks").mkdir()
+    (proj / "hooks" / "commonbook_hint.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "claude"
+    fake.write_text(FAKE_CLAUDE)
+    fake.chmod(0o755)
+
+    token_file = tmp_path / "token"
+    token_file.write_text(SECRET + "\n")
+    token_file.chmod(0o600)
+
+    e = dict(os.environ)
+    e.update(
+        CLAUDE_CONFIG_DIR=str(cfg),
+        PATH=f"{bindir}{os.pathsep}{e['PATH']}",
+        FAKE_CLAUDE_LOG=str(tmp_path / "claude.log"),
+        FAKE_CLAUDE_STATE=str(tmp_path / "claude.state"),
+        FAKE_CLAUDE_STDIN=str(tmp_path / "claude.stdin"),
+    )
+    return {
+        "script": proj / "install.sh",
+        "cfg": cfg,
+        "env": e,
+        "token_file": token_file,
+        "log": tmp_path / "claude.log",
+        "state": tmp_path / "claude.state",
+        "stdin": tmp_path / "claude.stdin",
+        "skill_src": SRC / "skills" / "search-before-you-build",
+    }
+
+
+def run(env, *args, path=None):
+    e = dict(env["env"])
+    if path is not None:
+        e["PATH"] = path
+    return subprocess.run(
+        ["bash", str(env["script"]), *args], env=e, capture_output=True, text=True, timeout=60
+    )
+
+
+def hook_commands(settings: dict) -> list[str]:
+    out = []
+    for entries in settings.get("hooks", {}).values():
+        for entry in entries:
+            out += [h.get("command", "") for h in entry.get("hooks", [])]
+    return [c for c in out if "commonbook_hint.py" in c]
+
+
+def load(cfg: Path) -> dict:
+    return json.loads((cfg / "settings.json").read_text())
+
+
+def test_fresh_install(env):
+    cfg = env["cfg"]
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+
+    assert (cfg / "skills" / "search-before-you-build" / "SKILL.md").is_file()
+    hook = cfg / "commonbook" / "hooks" / "commonbook_hint.py"
+    assert hook.is_file()
+    assert oct(hook.stat().st_mode & 0o777) == "0o644"
+
+    s = load(cfg)
+    cmd = f'python3 "{hook}"'
+    assert s["hooks"]["UserPromptSubmit"] == [
+        {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+    ]
+    assert s["hooks"]["PreToolUse"] == [
+        {"matcher": "Write|Bash|ExitPlanMode", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+    ]
+    assert not list(cfg.glob("settings.json.bak-commonbook-*")), "no backup when there was no settings.json"
+    assert not list(cfg.glob(".settings.json.commonbook.*")), "temp file left behind"
+
+
+def test_second_run_is_idempotent(env):
+    cfg = env["cfg"]
+    (cfg / "settings.json").write_text(json.dumps({"model": "opus", "hooks": {}}))
+    assert run(env).returncode == 0
+    first = (cfg / "settings.json").read_bytes()
+    baks = sorted(p.name for p in cfg.glob("settings.json.bak-commonbook-*"))
+    tree = sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*"))
+
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    assert (cfg / "settings.json").read_bytes() == first
+    assert sorted(p.name for p in cfg.glob("settings.json.bak-commonbook-*")) == baks
+    assert sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*")) == tree
+    assert "nothing to change" in r.stdout
+    assert len(hook_commands(load(cfg))) == 2
+
+
+def test_existing_hooks_and_keys_preserved_with_backup(env):
+    cfg = env["cfg"]
+    original = {
+        "model": "opus",
+        "permissions": {"allow": ["Bash(ls:*)"]},
+        "hooks": {
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine", "timeout": 3}]}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo bash"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}],
+        },
+    }
+    (cfg / "settings.json").write_text(json.dumps(original, indent=2))
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+
+    s = load(cfg)
+    assert s["model"] == "opus"
+    assert s["permissions"] == original["permissions"]
+    assert s["hooks"]["Stop"] == original["hooks"]["Stop"]
+    assert s["hooks"]["UserPromptSubmit"][0] == original["hooks"]["UserPromptSubmit"][0]
+    assert s["hooks"]["PreToolUse"][0] == original["hooks"]["PreToolUse"][0]
+    assert len(s["hooks"]["UserPromptSubmit"]) == 2
+    assert len(s["hooks"]["PreToolUse"]) == 2
+    assert len(hook_commands(s)) == 2
+
+    baks = list(cfg.glob("settings.json.bak-commonbook-*"))
+    assert len(baks) == 1
+    assert json.loads(baks[0].read_text()) == original
+
+
+def test_uninstall_restores_pre_install_hooks(env):
+    cfg = env["cfg"]
+    original = {
+        "model": "opus",
+        "hooks": {
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}],
+        },
+    }
+    (cfg / "settings.json").write_text(json.dumps(original, indent=2))
+    assert run(env, "--url", "https://cb.example/mcp", "--token-file", str(env["token_file"])).returncode == 0
+    assert env["state"].exists()
+
+    r = run(env, "--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert load(cfg) == original
+    assert not (cfg / "commonbook").exists()
+    assert not (cfg / "skills" / "search-before-you-build").exists()
+    assert not env["state"].exists(), "mcp server should have been removed"
+    assert "mcp remove --scope user commonbook" in env["log"].read_text()
+
+
+def test_uninstall_from_fresh_install_leaves_no_hooks(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    assert run(env, "--uninstall").returncode == 0
+    assert load(cfg) == {}
+    assert run(env, "--uninstall").returncode == 0  # second uninstall is a no-op
+
+
+def test_uninstall_keeps_foreign_hook_in_same_entry(env):
+    cfg = env["cfg"]
+    shared = {
+        "hooks": {
+            "UserPromptSubmit": [
+                {"hooks": [
+                    {"type": "command", "command": "echo mine"},
+                    {"type": "command", "command": f"python3 {cfg}/commonbook/hooks/commonbook_hint.py", "timeout": 5},
+                ]}
+            ]
+        }
+    }
+    (cfg / "settings.json").write_text(json.dumps(shared))
+    assert run(env, "--uninstall").returncode == 0
+    assert load(cfg) == {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
+
+
+def test_dry_run_changes_nothing(env):
+    cfg = env["cfg"]
+    (cfg / "settings.json").write_text(json.dumps({"model": "opus"}))
+    before = (cfg / "settings.json").read_bytes()
+    listing = sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*"))
+
+    r = run(env, "--dry-run", "--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert r.returncode == 0, r.stderr
+    assert (cfg / "settings.json").read_bytes() == before
+    assert sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*")) == listing
+    assert not env["state"].exists()
+    assert "add" not in (env["log"].read_text() if env["log"].exists() else "").split()
+    assert "would" in r.stdout
+
+
+def test_dry_run_uninstall_changes_nothing(env):
+    cfg = env["cfg"]
+    assert run(env, "--url", "https://cb.example/mcp", "--token-file", str(env["token_file"])).returncode == 0
+    before = (cfg / "settings.json").read_bytes()
+    listing = sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*"))
+    r = run(env, "--uninstall", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert (cfg / "settings.json").read_bytes() == before
+    assert sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*")) == listing
+    assert env["state"].exists()
+
+
+def test_token_never_in_output_or_argv(env):
+    args = ("--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    for extra in ((), ("--dry-run",)):
+        r = run(env, *args, *extra)
+        assert r.returncode == 0, r.stderr
+        assert SECRET not in r.stdout + r.stderr
+    r = run(env, *args)  # already registered -> skipped
+    assert SECRET not in r.stdout + r.stderr
+    assert "already registered" in r.stdout
+    r = run(env, "--uninstall")
+    assert SECRET not in r.stdout + r.stderr
+    assert SECRET not in env["log"].read_text(), "token must not be on any claude command line"
+
+
+def _helper_header(env) -> str:
+    """Run the headersHelper command exactly as Claude Code would (through a shell)."""
+    cfg = json.loads(env["stdin"].read_text())
+    out = subprocess.run(cfg["headersHelper"], shell=True, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)["Authorization"]
+
+
+def test_mcp_added_once_via_headers_helper(env):
+    args = ("--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert run(env, *args).returncode == 0
+    assert run(env, *args).returncode == 0
+    adds = [ln for ln in env["log"].read_text().splitlines() if ln.startswith("mcp add")]
+    assert adds == ["mcp add-json --scope user commonbook -"]
+
+    cfg = json.loads(env["stdin"].read_text())
+    assert cfg["type"] == "http" and cfg["url"] == "https://cb.example/mcp"
+    assert "headers" not in cfg
+    assert SECRET not in env["stdin"].read_text()
+    assert _helper_header(env) == f"Bearer {SECRET}"
+    assert (env["cfg"] / "commonbook" / ".mcp-added-by-installer").exists()
+
+
+def test_token_file_whitespace_and_crlf_stripped(env, tmp_path):
+    odd = tmp_path / "dir with space" / "tok en"
+    odd.parent.mkdir()
+    odd.write_bytes(b"  " + SECRET.encode() + b" \r\n\n")
+    odd.chmod(0o600)
+    r = run(env, "--url", "https://cb.example/mcp", "--token-file", str(odd))
+    assert r.returncode == 0, r.stderr
+    assert _helper_header(env) == f"Bearer {SECRET}"
+    # the helper reads the file at connect time, so a rotated token is picked up
+    odd.write_text("rotated-token\r\n")
+    assert _helper_header(env) == "Bearer rotated-token"
+
+
+def test_empty_token_file_is_an_error(env, tmp_path):
+    empty = tmp_path / "empty"
+    empty.write_text(" \r\n")
+    empty.chmod(0o600)
+    r = run(env, "--url", "https://cb.example/mcp", "--token-file", str(empty))
+    assert r.returncode != 0
+    assert "empty" in r.stderr
+    assert not env["state"].exists()
+
+
+def test_uninstall_leaves_mcp_server_it_did_not_add(env):
+    env["state"].touch()  # user registered "commonbook" themselves
+    assert run(env).returncode == 0
+    r = run(env, "--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert env["state"].exists()
+    assert "did not add it" in r.stdout
+    assert "claude mcp remove --scope user commonbook" in r.stdout
+    assert "mcp remove" not in env["log"].read_text()
+
+
+def test_install_skips_existing_foreign_mcp_server_without_marker(env):
+    env["state"].touch()
+    r = run(env, "--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert r.returncode == 0, r.stderr
+    assert not (env["cfg"] / "commonbook" / ".mcp-added-by-installer").exists()
+    assert "add-json" not in env["log"].read_text()
+
+
+def test_without_claude_on_path_prints_command_without_token(env, tmp_path):
+    tools = _tools_dir(tmp_path, with_python=True)
+    r = run(env, "--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]), path=str(tools))
+    assert r.returncode == 0, r.stderr
+    assert "claude mcp add-json --scope user commonbook" in r.stdout
+    assert SECRET not in r.stdout + r.stderr
+    assert not env["log"].exists()
+
+
+def _tools_dir(tmp_path: Path, with_python: bool) -> Path:
+    """A PATH holding the basic tools and jq (and optionally python3), but no claude."""
+    tools = tmp_path / ("tools-py" if with_python else "tools-nopy")
+    tools.mkdir()
+    names = ["bash", "jq", "cp", "rm", "mv", "mkdir", "rmdir", "cat", "diff", "cmp", "stat", "chmod",
+             "mktemp", "date", "install", "dirname", "basename", "tr"]
+    if with_python:
+        names.append("python3")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            (tools / name).symlink_to(found)
+    return tools
+
+
+def test_missing_python3_is_a_clear_error(env, tmp_path):
+    tools = _tools_dir(tmp_path, with_python=False)
+    r = run(env, path=str(tools))
+    assert r.returncode != 0
+    assert "python3 is required" in r.stderr
+    assert not (env["cfg"] / "settings.json").exists()
+    # uninstall does not need python3
+    assert run(env, "--uninstall", path=str(tools)).returncode == 0
+
+
+def test_hook_path_with_spaces_is_quoted(env, tmp_path):
+    spaced = tmp_path / "my cfg"
+    spaced.mkdir()
+    env["env"]["CLAUDE_CONFIG_DIR"] = str(spaced)
+    assert run(env).returncode == 0
+    cmds = hook_commands(load(spaced))
+    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 2
+    # the command must survive a shell: python3 receives the path as one argument
+    out = subprocess.run(cmds[0].replace("python3", "printf '%s\\n'", 1), shell=True,
+                         capture_output=True, text=True)
+    assert out.stdout.strip() == f"{spaced}/commonbook/hooks/commonbook_hint.py"
+
+
+def test_settings_symlink_is_written_through(env, tmp_path):
+    cfg = env["cfg"]
+    real = tmp_path / "dotfiles" / "settings.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps({"model": "opus"}))
+    (cfg / "settings.json").symlink_to(real)
+
+    assert run(env).returncode == 0
+    assert (cfg / "settings.json").is_symlink()
+    assert json.loads(real.read_text())["model"] == "opus"
+    assert len(hook_commands(json.loads(real.read_text()))) == 2
+
+    assert run(env, "--uninstall").returncode == 0
+    assert (cfg / "settings.json").is_symlink()
+    assert json.loads(real.read_text()) == {"model": "opus"}
+
+
+def test_hook_with_wrong_mode_is_fixed(env):
+    hook = env["cfg"] / "commonbook" / "hooks" / "commonbook_hint.py"
+    assert run(env).returncode == 0
+    hook.chmod(0o600)
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    assert oct(hook.stat().st_mode & 0o777) == "0o644"
+
+
+def test_symlinked_skill_left_alone(env, tmp_path):
+    cfg = env["cfg"]
+    target = tmp_path / "mine"
+    target.mkdir()
+    (target / "SKILL.md").write_text("mine")
+    (cfg / "skills").mkdir()
+    (cfg / "skills" / "search-before-you-build").symlink_to(target)
+
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    assert "symlink" in r.stdout
+    assert (cfg / "skills" / "search-before-you-build").is_symlink()
+    assert (target / "SKILL.md").read_text() == "mine"
+
+    assert run(env, "--uninstall").returncode == 0
+    assert (cfg / "skills" / "search-before-you-build").is_symlink()
+    assert (target / "SKILL.md").read_text() == "mine"
+
+
+def test_invalid_settings_json_is_not_overwritten(env):
+    cfg = env["cfg"]
+    (cfg / "settings.json").write_text("{not json")
+    r = run(env)
+    assert r.returncode != 0
+    assert (cfg / "settings.json").read_text() == "{not json"
+
+
+def test_url_without_token_file_is_an_error(env):
+    r = run(env, "--url", "https://cb.example/mcp")
+    assert r.returncode == 2
+
+
+def test_hint_config_written_with_path_not_token(env):
+    args = ("--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert run(env, *args).returncode == 0
+    path = env["cfg"] / "commonbook" / "hint.json"
+    assert json.loads(path.read_text()) == {"url": "https://cb.example/hint", "token_file": str(env["token_file"].resolve())}
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    assert SECRET not in path.read_text()
+    second = run(env, *args)
+    assert second.returncode == 0 and "hint:" not in second.stdout  # idempotent
+    assert run(env, "--uninstall").returncode == 0
+    assert not path.exists()
+
+
+def test_no_hint_config_without_url(env):
+    assert run(env).returncode == 0
+    assert not (env["cfg"] / "commonbook" / "hint.json").exists()
+
+
+# --- security: token file mode, plain http, the printed fallback command -------------------------------------------
+
+URL = "https://cb.example/mcp"
+
+
+def _nothing_installed(env):
+    assert not (env["cfg"] / "commonbook").exists() and not (env["cfg"] / "skills").exists()
+    assert not (env["cfg"] / "settings.json").exists() and not env["log"].exists()
+
+
+def test_world_readable_token_file_is_refused(env):
+    env["token_file"].chmod(0o644)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]))
+    assert r.returncode == 2, r.stderr
+    assert "refusing token file" in r.stderr and "readable by group or others (mode 644)" in r.stderr
+    assert f"chmod 600 {env['token_file'].resolve()}" in r.stderr and "--allow-insecure-token-file" in r.stderr
+    assert SECRET not in r.stdout + r.stderr
+    _nothing_installed(env)  # refused before any change
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o664, 0o644, 0o660, 0o606])
+def test_group_or_other_readable_modes_are_refused(env, mode):
+    env["token_file"].chmod(mode)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]))
+    assert r.returncode != 0 and "readable by group or others" in r.stderr
+    _nothing_installed(env)
+
+
+def test_dry_run_also_refuses_a_readable_token_file(env):
+    env["token_file"].chmod(0o644)
+    r = run(env, "--dry-run", "--url", URL, "--token-file", str(env["token_file"]))
+    assert r.returncode == 2 and "refusing token file" in r.stderr
+
+
+def test_allow_insecure_token_file_installs_with_a_warning(env):
+    env["token_file"].chmod(0o644)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]), "--allow-insecure-token-file")
+    assert r.returncode == 0, r.stderr
+    assert "readable by group or others (mode 644)" in r.stderr and "--allow-insecure-token-file" in r.stderr
+    assert SECRET not in r.stdout + r.stderr
+    assert (env["cfg"] / "commonbook" / "hint.json").exists()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400])
+def test_private_token_file_is_accepted_without_warning(env, mode):
+    env["token_file"].chmod(mode)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]))
+    assert r.returncode == 0 and "readable by group" not in r.stderr
+
+
+def test_token_file_mode_is_checked_through_a_symlink(env, tmp_path):
+    env["token_file"].chmod(0o644)
+    link = tmp_path / "link"
+    link.symlink_to(env["token_file"])
+    r = run(env, "--url", URL, "--token-file", str(link))
+    assert r.returncode == 2 and "readable by group or others (mode 644)" in r.stderr
+
+
+@pytest.mark.parametrize("url", ["http://cb.example/mcp", "http://192.168.1.5:8791/mcp", "HTTP://10.0.0.1/mcp",
+                                 "http://localhost.evil.example/mcp", "http://127.0.0.1.evil.example/mcp",
+                                 "http://127.0.0.1.evil", "http://999.0.0.1/mcp", "http://127.0.0.256/mcp"])
+def test_plain_http_to_a_remote_host_is_refused(env, url):
+    r = run(env, "--url", url, "--token-file", str(env["token_file"]))
+    assert r.returncode == 2
+    assert "refusing" in r.stderr and "--allow-insecure-http" in r.stderr
+    assert not (env["cfg"] / "commonbook" / "hint.json").exists() and not env["log"].exists()
+    assert not (env["cfg"] / "skills").exists()  # nothing was installed
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8080/mcp", "http://localhost:8080/mcp", "http://[::1]:8080/mcp",
+                                 "http://127.5.5.5/mcp", "https://cb.example/mcp"])
+def test_loopback_http_and_https_are_accepted(env, url):
+    r = run(env, "--url", url, "--token-file", str(env["token_file"]))
+    assert r.returncode == 0, r.stderr
+    assert "clear text" not in r.stderr
+    assert "allow_insecure_http" not in (env["cfg"] / "commonbook" / "hint.json").read_text()
+
+
+def test_allow_insecure_http_flag_installs_with_a_warning_and_tells_the_hook(env):
+    r = run(env, "--url", "http://cb.example:8791/mcp", "--token-file", str(env["token_file"]), "--allow-insecure-http")
+    assert r.returncode == 0, r.stderr
+    assert "clear text" in r.stderr
+    hint = json.loads((env["cfg"] / "commonbook" / "hint.json").read_text())
+    assert hint["url"] == "http://cb.example:8791/hint" and hint["allow_insecure_http"] is True
+    assert SECRET not in r.stdout + r.stderr
+
+
+def test_other_schemes_are_an_error(env):
+    r = run(env, "--url", "ftp://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert r.returncode == 2 and "https://" in r.stderr
+
+
+def _printed_command(stdout: str) -> str:
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith("claude mcp add-json")]
+    assert len(lines) == 1, stdout
+    return lines[0]
+
+
+def test_printed_fallback_command_parses_and_runs(env, tmp_path):
+    tools = _tools_dir(tmp_path, with_python=True)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]), path=str(tools))
+    assert r.returncode == 0, r.stderr
+    cmd = _printed_command(r.stdout)
+    assert subprocess.run(["bash", "-n", "-c", cmd], capture_output=True, text=True).returncode == 0
+
+    json_file = env["cfg"] / "commonbook" / "mcp-add.json"
+    assert oct(json_file.stat().st_mode & 0o777) == "0o600"
+    assert SECRET not in json_file.read_text() and SECRET not in r.stdout + r.stderr
+    written = json.loads(json_file.read_text())
+    assert written["type"] == "http" and written["url"] == URL and "headersHelper" in written
+
+    # Run the printed line for real, with the fake claude: the JSON arrives as one argument and is the file's content.
+    e = dict(env["env"])
+    ran = subprocess.run(["bash", "-c", cmd], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert ran.returncode == 0, ran.stderr
+    args = env["log"].read_text().rstrip("\n")
+    assert args.startswith("mcp add-json --scope user commonbook ")
+    assert json.loads(args[len("mcp add-json --scope user commonbook "):]) == written
+
+
+def test_printed_fallback_command_survives_awkward_config_paths(env, tmp_path):
+    weird = tmp_path / "my 'cfg' dir"
+    weird.mkdir()
+    env["env"]["CLAUDE_CONFIG_DIR"] = str(weird)
+    tools = _tools_dir(tmp_path, with_python=True)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]), path=str(tools))
+    assert r.returncode == 0, r.stderr
+    cmd = _printed_command(r.stdout)
+    assert subprocess.run(["bash", "-n", "-c", cmd], capture_output=True, text=True).returncode == 0
+    ran = subprocess.run(["bash", "-c", cmd], env=env["env"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(env["log"].read_text().split(" commonbook ", 1)[1])["url"] == URL
+
+
+def test_dry_run_without_claude_writes_no_json_file(env, tmp_path):
+    tools = _tools_dir(tmp_path, with_python=True)
+    r = run(env, "--url", URL, "--token-file", str(env["token_file"]), "--dry-run", path=str(tools))
+    assert r.returncode == 0, r.stderr
+    assert not (env["cfg"] / "commonbook" / "mcp-add.json").exists()
+    assert "claude mcp add-json --scope user commonbook" in r.stdout
+
+
+def test_uninstall_removes_the_fallback_json_file(env, tmp_path):
+    tools = _tools_dir(tmp_path, with_python=True)
+    assert run(env, "--url", URL, "--token-file", str(env["token_file"]), path=str(tools)).returncode == 0
+    json_file = env["cfg"] / "commonbook" / "mcp-add.json"
+    assert json_file.exists()
+    assert run(env, "--uninstall", path=str(tools)).returncode == 0
+    assert not json_file.exists()
+
+
+@pytest.mark.parametrize("url", ["http://localhost@evil.example/mcp", "http://evil.example#@localhost/mcp",
+                                 "http://evil.example?@127.0.0.1/mcp", "http://evil.example\\@localhost/mcp",
+                                 "http://localhost\\@evil.example/mcp", "http://user@cb.example/mcp",
+                                 "https://user@cb.example/mcp", "http://[::1]@evil.example/mcp",
+                                 "http://evil.example:80#@localhost/mcp", "http://localhost ok@evil.example/mcp",
+                                 "http:///mcp", "http://:8791/mcp", "http://localhost:99999999/mcp"])
+def test_urls_with_an_ambiguous_authority_are_refused_even_with_allow_insecure_http(env, url):
+    """Fable F8: ``http://evil#@localhost`` was taken for a loopback URL. A URL whose host depends on the parser
+    (userinfo, ``#``, ``?``, backslash, whitespace before the path) is malformed, with or without the override."""
+    for extra in ((), ("--allow-insecure-http",)):
+        r = run(env, "--url", url, "--token-file", str(env["token_file"]), *extra)
+        assert r.returncode == 2 and "malformed --url" in r.stderr, (url, extra, r.stderr)
+        _nothing_installed(env)
+
+
+@pytest.mark.parametrize("url", ["http://localhost:8791/hint", "http://[::1]:8080/", "http://127.0.0.1:8080/mcp",
+                                 "HTTP://LocalHost:1/mcp", "http://localhost./mcp", "http://127.1.2.3/mcp"])
+def test_clean_loopback_urls_are_accepted_over_http(env, url):
+    r = run(env, "--url", url, "--token-file", str(env["token_file"]))
+    assert r.returncode == 0, r.stderr
+    assert "clear text" not in r.stderr

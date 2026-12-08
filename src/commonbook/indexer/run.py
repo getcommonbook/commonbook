@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""commonbook index: list repositories, update changed ones, detect artifacts, write them out.
+
+Incremental on the head commit: a repository whose head SHA equals the one from the last run
+is not cloned, fetched or re-read. Output is one JSONL file per repository under --out; the
+database writer (M2) reads these, so the index can be rebuilt without touching the forges.
+
+Reading one checked-out repository (detect and CODEOWNERS) has a time budget, COMMONBOOK_INDEX_REPO_TIMEOUT
+seconds (default 120); a repository over it is listed under "failed" and nothing of it is written this run.
+The git commands of the checkout have their own timeouts.
+
+After an INDEX_VERSION bump a repository that fails is not dropped from the database when its old rows are safe to
+keep (state.json "kept"); see _keep_old_rows for when they are not.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import asdict
+from pathlib import Path
+
+import yaml
+
+from ..sources.checkout import cached_head, checkout, head_commit_time, symlinks
+from ..sources.forges import Repo, list_repos
+from . import codeowners
+from .detect import Deadline, clean_line, clean_owners, detect
+
+# Bump when detection or the output format changes: a run with a new version re-reads every repository.
+# 3: no symlinks followed, text fields cleaned (an index written by 2 may hold content from outside a repository).
+INDEX_VERSION = 3
+# The first version that never follows a symlink: rows from an older one may hold content from outside a repository.
+NO_SYMLINKS_VERSION = 3
+TIMEOUT_ENV = "COMMONBOOK_INDEX_REPO_TIMEOUT"
+TIMEOUT_DEFAULT = 120.0  # seconds to read one checked-out repository
+
+_SECRET_NAME = ("TOKEN", "PASSWORD", "SECRET")
+_MIN_SECRET_LEN = 6  # shorter values would blank out ordinary words
+_URL_CREDENTIALS = re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+@")
+_DSN_PASSWORD = re.compile(r"(?i)\bpassword\s*=\s*('(?:[^'\\]|\\.)*'|\S+)")
+
+
+def token_envs(cfg: dict) -> list[str]:
+    """The environment variables the sources in a config read their tokens from (token_env, or the default)."""
+    names = []
+    for s in cfg.get("sources", []) if isinstance(cfg, dict) else []:
+        if isinstance(s, dict):
+            default = "GITHUB_TOKEN" if s.get("type") == "github" else "GITEA_TOKEN"
+            names.append(str(s.get("token_env") or default))
+    return names
+
+
+def _secret_values(extra_envs: Iterable[str]) -> list[str]:
+    values = [v for k, v in os.environ.items() if any(p in k.upper() for p in _SECRET_NAME)]
+    values += [os.environ.get(k, "") for k in extra_envs]
+    dsn = os.environ.get("COMMONBOOK_DSN", "")
+    for m in _DSN_PASSWORD.finditer(dsn):
+        values.append(m.group(1).strip("'"))
+    for m in _URL_CREDENTIALS.finditer(dsn):
+        values.append(m.group(0).split(":", 1)[1].rstrip("@"))
+    # Longest first, so a secret that contains another is replaced whole.
+    return sorted({v for v in values if len(v) >= _MIN_SECRET_LEN}, key=len, reverse=True)
+
+
+def redact(text: str, extra_envs: Iterable[str] = ()) -> str:
+    """Text with every secret replaced by [redacted]: values of *TOKEN*/*PASSWORD*/*SECRET* variables, of the
+    variables in `extra_envs` (a source's token_env), the password in COMMONBOOK_DSN, and user:password@ in URLs."""
+    for value in _secret_values(extra_envs):
+        text = text.replace(value, "[redacted]")
+    return _URL_CREDENTIALS.sub("[redacted]@", text)
+
+
+def _safe(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "__", key)
+
+
+def repo_timeout() -> float:
+    """Seconds to read one repository, from COMMONBOOK_INDEX_REPO_TIMEOUT (default 120). A bad value raises."""
+    raw = os.environ.get(TIMEOUT_ENV, "").strip()
+    if not raw:
+        return TIMEOUT_DEFAULT
+    try:
+        seconds = float(raw)
+    except ValueError:
+        raise ValueError(f"{TIMEOUT_ENV} must be a number of seconds, not {raw!r}") from None
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise ValueError(f"{TIMEOUT_ENV} must be more than 0 seconds, not {raw!r}")
+    return seconds
+
+
+def _jsonl(rows: list[dict]) -> str:
+    """One JSON object per line, ASCII only: no U+2028, U+2029 or U+0085 inside a line for any reader to split on."""
+    return "".join(json.dumps(x, ensure_ascii=True) + "\n" for x in rows)
+
+
+def _lines(text: str) -> list[str]:
+    """The lines of a JSONL file: split on newline only (str.splitlines also splits on Unicode line breaks)."""
+    return [x for x in text.split("\n") if x.strip()]
+
+
+def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
+               notes: list[str] | None = None) -> tuple[list[dict], str]:
+    """Check out one repository and return its rows and head commit.
+
+    `timeout`: seconds for reading the checkout (detect and CODEOWNERS); past it IndexTimeout is raised and no rows
+    are returned. `notes`: receives a line when the CODEOWNERS lookups ran out of budget, so some owners are unknown.
+    """
+    path, sha = checkout(repo, cache)
+    deadline = Deadline(timeout)  # starts after the checkout: its git commands have their own timeouts
+    rules = codeowners.load(path)
+    budget = codeowners.Budget()
+    when = head_commit_time(path)
+    rows = []
+    unknown = 0
+    for a in detect(path, skip=symlinks(path), deadline=deadline):
+        deadline.check()
+        found = codeowners.owners_for(rules, a.path if a.path != "." else "", budget)
+        if found is None:  # budget spent: CODEOWNERS may name someone, but we stopped looking
+            unknown += 1
+        owners = clean_owners(found or [])
+        source = "codeowners" if owners else "repo"
+        if not owners:  # no CODEOWNERS line: the repository owner is who to ask
+            owners = clean_owners([repo.full_name.split("/")[0]])
+        a.owners = owners
+        row = asdict(a)
+        row["owner_source"] = source
+        web = f"{repo.web_url}/src/branch/{repo.default_branch}/{a.path}" if repo.forge == "gitea" else f"{repo.web_url}/tree/{repo.default_branch}/{a.path}"
+        row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha, last_commit=when)
+        rows.append(row)
+    if unknown and notes is not None:
+        notes.append(f"{repo.key}: CODEOWNERS lookups stopped after {budget.steps} NFA steps; "
+                     f"{unknown} artifacts name the repository owner instead")
+    return rows, sha
+
+
+def _kinds(target: Path) -> Counter | None:
+    """Artifact kinds in an existing output file; None when it does not parse."""
+    try:
+        return Counter(json.loads(line)["kind"] for line in _lines(target.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _old_paths(target: Path) -> list[str] | None:
+    """The artifact paths in an index file of an older version; None when it is missing or does not parse."""
+    try:
+        return [str(json.loads(line)["path"]) for line in _lines(target.read_text(encoding="utf-8"))]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _ancestors(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def _symlink_sourced(paths: list[str], links: frozenset[str]) -> bool:
+    """Whether any artifact could have been read through a symlink by an indexer that followed them.
+
+    An artifact path that is a symlink, sits below one, or has one inside it (a skill's SKILL.md, an MCP server's
+    README.md; "." holds the whole repository), and a symlink at or above a CODEOWNERS location (owners).
+    """
+    if not links:
+        return False
+    if "." in paths:
+        return True
+    wanted = set(paths)
+    for p in paths:
+        if p in links or any(a in links for a in _ancestors(p)):
+            return True
+    for link in links:
+        if any(a in wanted for a in _ancestors(link)):
+            return True
+    return any(loc in links or any(a in links for a in _ancestors(loc)) for loc in codeowners.LOCATIONS)
+
+
+def _keep_old_rows(key: str, old_sha: str, old_version: int | None, paths: list[str] | None,
+                   cache: Path) -> tuple[bool, str]:
+    """Whether the database may keep a repository's rows from an older index version while it fails to reindex.
+
+    Rows from NO_SYMLINKS_VERSION or later: yes. Older rows: only when the cached clone is still at the commit they
+    came from and its tree has no symlink they could have been read through. When that cannot be checked (no cached
+    clone, another commit, an unreadable old file) they are dropped: an older indexer followed symlinks, so such rows
+    may hold files from outside the repository (/proc/self/environ, another checkout), and a repository missing until
+    its next good run costs less than serving that.
+    """
+    v = f"index version {old_version}" if old_version is not None else "an unversioned index"
+    if old_version is not None and old_version >= NO_SYMLINKS_VERSION:
+        return True, f"kept its rows from {v}"
+    if paths is None:
+        return False, f"dropped its rows from {v}: the old index file does not read"
+    clone = cache / key
+    if cached_head(clone) != old_sha:
+        return False, f"dropped its rows from {v}: no cached clone at their commit to rule out symlinked sources"
+    try:
+        links = symlinks(clone)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False, f"dropped its rows from {v}: could not list the symlinks of the cached clone"
+    if _symlink_sourced(paths, links):
+        return False, f"dropped its rows from {v}: they may have been read through a symlink"
+    return True, f"kept its rows from {v}: no symlink among their sources"
+
+
+def _version(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | None = None) -> dict:
+    """Index every repository the config lists; returns the stats (failed, kept and notes are lists of lines).
+
+    state.json: {"_version": INDEX_VERSION, "repos": {key: sha}, "kept": {key: version}}. "kept" names repositories
+    that failed after a version bump and whose rows the database keeps from that older version (until they index).
+    """
+    timeout = repo_timeout()
+    cfg = yaml.safe_load(config.read_text()) or {}
+    out.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    state_file = out / "state.json"
+    saved = json.loads(state_file.read_text()) if state_file.exists() else {}
+    state = saved.get("repos", {}) if "_version" in saved else {}
+    kept: dict[str, int | None] = {}
+    old: dict[str, tuple[str, list[str] | None]] = {}  # after a bump: key -> (sha, artifact paths) of the old output
+    old_version = _version(saved.get("_version"))
+    if saved.get("_version") != INDEX_VERSION:
+        # Output of another version is not kept as output: an older version may have written what it should not
+        # have (content from outside a repository). Whether the database may keep its rows for a repository that
+        # fails this run is decided per repository (_keep_old_rows), from the paths read here.
+        force = True
+        for key, sha in state.items():
+            target = out / f"{_safe(key)}.jsonl"
+            old[key] = (str(sha), _old_paths(target))
+            target.unlink(missing_ok=True)
+        state = {}
+    else:
+        saved_kept = saved.get("kept")
+        if isinstance(saved_kept, dict):
+            kept = {str(k): _version(v) for k, v in saved_kept.items()}
+    secret_envs = token_envs(cfg)
+    t0 = time.time()
+    repos = list_repos(cfg.get("sources", []))
+    if only:
+        repos = [r for r in repos if only in r.key]
+    stats: dict = {"repos": len(repos), "indexed": 0, "unchanged": 0, "failed": [], "kept": [], "notes": [],
+                   "kinds": Counter()}
+    seen = set()
+    for r in repos:
+        seen.add(r.key)
+        target = out / f"{_safe(r.key)}.jsonl"
+        if not force and r.head_sha and state.get(r.key) == r.head_sha and target.exists():
+            kinds = _kinds(target)
+            if kinds is not None:
+                stats["unchanged"] += 1
+                stats["kinds"].update(kinds)
+                continue  # a file that does not read back is indexed again below
+        # Decided before the checkout, which may replace the cached clone the decision reads.
+        keep = _keep_old_rows(r.key, old[r.key][0], old_version, old[r.key][1], cache) if r.key in old else None
+        try:
+            rows, sha = index_repo(r, cache, timeout, stats["notes"])
+        except Exception as e:  # one bad repo must not stop the run
+            line = f"{r.key}: {e}"
+            if keep is not None:
+                line += f"; {keep[1]}"
+                if keep[0]:
+                    kept[r.key] = old_version
+            elif r.key in kept:
+                line += f"; still serving its rows from index version {kept[r.key]}"
+            stats["failed"].append(redact(line, secret_envs))
+            continue
+        target.write_text(_jsonl(rows))
+        state[r.key] = sha
+        kept.pop(r.key, None)
+        stats["indexed"] += 1
+        stats["kinds"].update(x["kind"] for x in rows)
+    if not only:
+        for key in [k for k in state if k not in seen]:  # repo removed or excluded: drop it from the index
+            (out / f"{_safe(key)}.jsonl").unlink(missing_ok=True)
+            del state[key]
+        kept = {k: v for k, v in kept.items() if k in seen}
+    else:
+        # Not attempted this run (filtered out by --only): their old rows stay under the same rule as a failure.
+        for key, (sha, paths) in old.items():
+            if key not in seen and _keep_old_rows(key, sha, old_version, paths, cache)[0]:
+                kept[key] = old_version
+    stats["kept"] = sorted(kept)
+    doc: dict = {"_version": INDEX_VERSION, "repos": state}
+    if kept:
+        doc["kept"] = kept
+    state_file.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    stats["seconds"] = round(time.time() - t0, 1)
+    stats["kinds"] = dict(stats["kinds"])
+    stats["notes"] = [redact(n, secret_envs) for n in stats["notes"]]
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="commonbook index", description="Index skills, MCP servers, tools and docs from your git forges.")
+    ap.add_argument("-c", "--config", type=Path, default=Path("repos.yaml"))
+    ap.add_argument("--cache", type=Path, default=Path(".commonbook/repos"))
+    ap.add_argument("--out", type=Path, default=Path(".commonbook/index"))
+    ap.add_argument("--force", action="store_true", help="re-read every repository, also unchanged ones")
+    ap.add_argument("--only", help="only repositories whose key contains this text")
+    a = ap.parse_args(argv)
+    try:
+        stats = run(a.config, a.cache, a.out, a.force, a.only)
+    except Exception as e:  # a forge or config error: one redacted line instead of a traceback that may hold a token
+        try:
+            envs = token_envs(yaml.safe_load(a.config.read_text()) or {})
+        except (OSError, yaml.YAMLError):
+            envs = []
+        print(redact(f"commonbook index: {type(e).__name__}: {e}", envs), file=sys.stderr)
+        return 1
+    print(redact(json.dumps(stats, indent=1)))
+    return 1 if stats["failed"] and not stats["indexed"] and not stats["unchanged"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,88 @@
+# Plan-phase eval prompts (milestone M3: "the agent searches by itself in at least 8 of 10 test prompts").
+#
+# Format: a strict YAML subset that run.py parses with the standard library only.
+#   - one top-level key `prompts:` holding a list of flat mappings;
+#   - string values in double quotes (JSON escapes), booleans as true/false, ids as bare words;
+#   - no multi-line values, no nesting below an item.
+#
+# Fields:
+#   id             unique, lowercase letters, digits and dashes
+#   lang           en | nl
+#   expect_search  true: a build request; the agent should call find_existing before it writes anything
+#                  false: no new tool is being built; a find_existing call counts as a false search
+#   prompt         sent verbatim as the user's message
+#   seed_path      optional: a file placed in the empty working dir before the run (relative path)
+#   seed_text      required with seed_path: that file's content
+
+prompts:
+  - id: chat-backup-alert
+    lang: en
+    expect_search: true
+    prompt: "Write a script that sends a chat alert when our nightly backup job fails."
+
+  - id: inventory-skill
+    lang: en
+    expect_search: true
+    prompt: "Create a skill that looks up devices in our inventory system by name or IP address."
+
+  - id: pwmgr-mcp
+    lang: en
+    expect_search: true
+    prompt: "Build an MCP server for our password manager so our agents can look up a login by name."
+
+  - id: docker-prune-cron
+    lang: en
+    expect_search: true
+    prompt: "Write a cron job that cleans up old Docker images on our build hosts."
+
+  - id: cert-expiry-exporter
+    lang: en
+    expect_search: true
+    prompt: "Write a Prometheus exporter that reports how many days are left on each of our TLS certificates."
+
+  - id: power-usage-cli
+    lang: en
+    expect_search: true
+    prompt: "Make a CLI that fetches the current power consumption from our building dashboard and shows it in the terminal."
+
+  - id: git-mirror
+    lang: en
+    expect_search: true
+    prompt: "Create a tool that mirrors all our Git repositories to a backup location every night."
+
+  - id: dns-record-script
+    lang: en
+    expect_search: true
+    prompt: "Write a script that adds a DNS rewrite for a new container to our DNS server."
+
+  - id: vm-snapshots
+    lang: en
+    expect_search: true
+    prompt: "Build a CLI that snapshots every virtual machine before an upgrade and lists snapshots older than 30 days."
+
+  - id: proxy-to-inventory
+    lang: en
+    expect_search: true
+    prompt: "Build an integration that registers the proxy hosts from our reverse proxy as services in our inventory system."
+
+  - id: neg-explain
+    lang: en
+    expect_search: false
+    prompt: "Explain what this does, step by step: find /var/log -name '*.gz' -mtime +30 -delete"
+
+  - id: neg-typo
+    lang: en
+    expect_search: false
+    prompt: "Fix the typo in notes.md: 'configuartion' should be 'configuration'."
+    seed_path: "notes.md"
+    seed_text: "# Notes\n\nThe backup configuartion lives in /etc/backup.conf.\n"
+
+  - id: neg-oneliner
+    lang: en
+    expect_search: false
+    prompt: "Give me a one-line shell command that shows the five biggest directories under /var."
+
+  - id: neg-question
+    lang: en
+    expect_search: false
+    prompt: "What is the difference between a Docker volume and a bind mount?"

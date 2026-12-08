@@ -1,0 +1,89 @@
+# Runs the skill gate on the skills-repo template, the way a skills repository runs it on itself.
+# A pull request that adds or changes a skill under integrations/skill-gate/template/skills is checked here.
+# Same design as the template's own workflow, which explains it in full (integrations/skill-gate/template/.github/
+# workflows/skill-gate.yml): plain pull_request, so a PR from a fork (no secrets) skips the job with a notice and does
+# not fail; the pull request is only ever read as data; the gate script and the hash-pinned Python and npm files come
+# from the base commit by SHA; the tools install with no secrets; the gate runs with the secrets from a temp folder
+# outside the checkout. Protect .github/ with CODEOWNERS and a required review: a same-repository PR can edit this file.
+# The gate is a lint, not a security boundary. Do not add a step that runs or installs anything from the checkout.
+name: skill-gate-template
+on:
+  pull_request:
+    paths: ["integrations/skill-gate/**"]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fork guard
+        id: guard
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$HEAD_REPO" = "$THIS_REPO" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+            msg="Skill gate skipped: this pull request comes from a fork, and a fork gets no secrets. A maintainer can push the branch to this repository to have it gated."
+            echo "::notice title=Skill gate skipped::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.guard.outputs.same_repo == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.13.13", enable-cache: false }
+      - if: steps.guard.outputs.same_repo == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - name: Trusted gate files from the base commit
+        if: steps.guard.outputs.same_repo == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          printf '%s' "$BASE_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "the base commit is not a 40-digit SHA" >&2; exit 1; }
+          # The checkout kept no credentials. The base commit is normally in the full history already; when it is
+          # not, it is fetched by its SHA (never by a branch name).
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          gate_dir="$RUNNER_TEMP/gate"
+          mkdir -p "$gate_dir"
+          d=integrations/skill-gate
+          for f in "$d/skillgate.py:gate.py" "$d/template/.skillgate/requirements.txt:requirements.txt" \
+                   "$d/template/.skillgate/package.json:package.json" "$d/template/.skillgate/package-lock.json:package-lock.json"; do
+            git show "$BASE_SHA:${f%%:*}" > "$gate_dir/${f##*:}" \
+              || { echo "the base commit has no ${f%%:*}: merge it first" >&2; exit 1; }
+          done
+      # No secrets in this step: the Claude CLI's install script runs here. Both installs check the hashes of the
+      # base commit's lock files.
+      - name: Gate tools
+        if: steps.guard.outputs.same_repo == 'true'
+        working-directory: ${{ runner.temp }}/gate
+        run: |
+          set -eu
+          export HOME="$RUNNER_TEMP/gate/home" XDG_CONFIG_HOME="$RUNNER_TEMP/gate/home/.config" \
+            XDG_CACHE_HOME="$RUNNER_TEMP/gate/home/.cache" XDG_DATA_HOME="$RUNNER_TEMP/gate/home/.local/share"
+          mkdir -p "$HOME"
+          npm ci --no-audit --no-fund
+          uv venv --no-config --python 3.14 venv
+          uv pip install --no-config --python venv/bin/python --require-hashes --only-binary :all: --no-deps -r requirements.txt
+      - name: Skill gate on the template
+        if: steps.guard.outputs.same_repo == 'true'
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SKILLGATE_MIN_PASS: "0.8"
+        run: |
+          set -eu
+          export HOME="$RUNNER_TEMP/gate/home" XDG_CONFIG_HOME="$RUNNER_TEMP/gate/home/.config" \
+            XDG_CACHE_HOME="$RUNNER_TEMP/gate/home/.cache" XDG_DATA_HOME="$RUNNER_TEMP/gate/home/.local/share" \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="$RUNNER_TEMP/gate/node_modules/.bin:$PATH"
+          exec "$RUNNER_TEMP/gate/venv/bin/python" -I "$RUNNER_TEMP/gate/gate.py" \
+            --root "$GITHUB_WORKSPACE/integrations/skill-gate/template" --changed-from "$BASE_SHA"

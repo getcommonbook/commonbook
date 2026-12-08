@@ -1,0 +1,17 @@
+{
+  "min_pass": 0.8,
+  "cases": [
+    {
+      "prompt": "Write a change note: we raised the Grafana memory limit from 512 MB to 1 GB because dashboards timed out. Ticket CN-0412.",
+      "expect": {"regex": ["^CHANGE grafana:", "^WHY:", "^ROLLBACK:", "^REF: CN-0412$"]}
+    },
+    {
+      "prompt": "Change note please: Postgres was upgraded from 16.4 to 16.6 for the security fixes.",
+      "expect": {"regex": ["^CHANGE postgres:", "^ROLLBACK:", "^REF: CN-0000$"]}
+    },
+    {
+      "prompt": "Summarise this for the team channel: the old Qdrant volumes were deleted to free 40 GB of disk.",
+      "expect": {"regex": ["^CHANGE qdrant:", "^ROLLBACK:", "^REF: CN-\\d{4}$"]}
+    }
+  ]
+}

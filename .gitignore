@@ -1,0 +1,18 @@
+.env
+*.env.local
+__pycache__/
+*.pyc
+.venv/
+data/
+.pytest_cache/
+dist/
+sbom.*.json
+
+# Indexer cache and output
+.commonbook/
+
+# Core dumps and token files
+# (anchored to the repo root and numeric, so a package or module called core.py is not hidden)
+/core
+/core.[0-9]*
+*.token

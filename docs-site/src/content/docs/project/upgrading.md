@@ -1,0 +1,35 @@
+---
+title: Upgrading
+description: What changes when you upgrade, and the one-time full reindex.
+---
+## From a version before index format 3
+
+The security release changes the index format to version 3. Nothing to do by hand, but expect this on the first
+sync after you pull and rebuild:
+
+- **One full reindex.** The sync job notices that its saved state has another format, throws away the old index
+  output and clones and reads every repository again. On a large organisation that takes as long as the very first
+  sync, and the `sync` container uses the CPU and the embedding model for that time. Searches keep answering from
+  the database in the meantime.
+- **Symlinks are ignored.** Checkouts use `core.symlinks=false`, so a symlink in a repository is a plain file and its
+  target is never read. An index written by an older version could hold text from outside a repository; the
+  reindex removes it. Existing clones in the cache that were made without this setting are deleted and cloned again.
+- **Plain `http://` forge URLs are refused.** Add `allow_http: true` to a source if its forge has no TLS and you accept
+  that. See [Configure](../../guides/configure/).
+- **Search texts are pruned.** Searches older than `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30) are deleted
+  after each sync cycle. If you want to keep everything, set it to `0` before you upgrade. Search counts in `/metrics`
+  do not drop: deleted searches stay counted.
+- **`/metrics` stays open by default.** Set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` to ask for a bearer token.
+- **`/hint` is stricter.** It accepts at most 16 KiB of `application/json` and refuses requests with an `Origin`
+  header. The hook installed by `install.sh` already complies; run the installer again to get the new hook.
+- **Installer.** A non-loopback `http://` URL needs `--allow-insecure-http`.
+- **Skill gate.** Repositories that use the template should copy the new `.skillgate/skillgate.py` and workflow. The
+  workflow now owns `SKILLGATE_MIN_PASS`, and `allow_no_gain` in an eval file only counts with
+  `SKILLGATE_ALLOW_NO_GAIN=1`.
+- **A repository that fails its first reindex.** It keeps its old rows only when they are proven free of symlinked
+  sources: its cached clone must still be at the commit those rows came from, and no symlink may sit among its
+  artifacts' paths or CODEOWNERS locations. Otherwise it is absent from search until its next successful run. The sync
+  log lists kept repositories under `index.kept` and `db.stale`.
+
+In the sync log, a repository that fails to read or load is now listed under `failed` and does not stop the others,
+and `searches_pruned` reports the retention. See [The sync log](../../guides/production/#the-sync-log).

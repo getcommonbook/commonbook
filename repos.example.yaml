@@ -1,0 +1,16 @@
+# Which repositories to index (M1). Copy to repos.yaml.
+sources:
+  - type: github
+    org: your-org            # or user:
+    include: ["*"]
+  - type: gitea
+    url: https://gitea.example.com
+    owner: your-user
+    include: ["*"]
+    # allow_http: true       # only if url is plain http://
+#
+# Run:  commonbook-index -c repos.yaml        (tokens from GITHUB_TOKEN / GITEA_TOKEN)
+# Options per source: include / exclude (glob on the repo name), archived: true, token_env: OTHER_VAR.
+# Forge URLs must be https://. For a forge on a trusted network without TLS, add `allow_http: true` to that source only.
+# Symlinks inside repositories are ignored.
+# A second run only re-reads repositories whose head commit changed.

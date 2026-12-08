@@ -1,0 +1,58 @@
+---
+title: How it works
+description: The three parts of Commonbook and what happens when an agent asks whether something already exists.
+---
+Every engineer now has several agents, and each one only sees what its own owner tried or built. Teams end up
+building the same scripts, skills and tools again. Commonbook gives every agent one place to ask first:
+*does this already exist here, and who owns it?*
+
+## The three parts
+
+1. **Sync** reads the repositories you list in `repos.yaml` on GitHub or Gitea, read-only. It finds four kinds of
+   work in them and loads short descriptions into Postgres with pgvector. Every 15 minutes it fetches again, and it
+   only re-reads repositories whose head commit changed.
+2. **The MCP server** answers the agent. `find_existing` takes a sentence about what the agent is about to do and
+   returns the closest existing work, with owner, version and age. `report_outcome` records what the agent then
+   decided.
+3. **Claude Code integration**: a skill that tells the agent when to search, and a small hook that puts the closest
+   hits into the agent's context on every task, so it sees them even when it forgets to ask.
+
+## What it finds
+
+Nothing has to be registered. Commonbook detects work from files that already exist:
+
+| Kind | Detected from |
+|---|---|
+| `skill` | a folder with a `SKILL.md` (Claude Code and Agent Skills); name and description from its frontmatter |
+| `mcp` | a `package.json` or `pyproject.toml` that depends on an MCP SDK |
+| `tool` | an executable script with a shebang in a place like `bin/`, `scripts/` or `tools/` |
+| `doc` | `README.md` files and Markdown under `docs/` |
+
+The owner comes from `CODEOWNERS` when the repository has one, otherwise from the repository owner.
+
+## How a search works
+
+The search combines meaning and words. Each description is embedded with a small multilingual model that runs on
+the CPU, and is also indexed for keyword search (BM25). Both result lists are fused (reciprocal rank fusion), and a
+very close match on meaning is kept near the top even when its words differ. Copies of the same work in several
+repositories are grouped into one hit.
+
+## Reuse, extend or build
+
+After a search the agent picks one of three outcomes and reports it:
+
+- **reused**: it used what exists as it is;
+- **extended**: it was close, so the agent added to it or asked the owner to;
+- **built**: nothing fitted, and the agent says why.
+
+Those reports are how you see whether Commonbook saves anything.
+
+## What it does not do
+
+- It never blocks an agent. It gives advice at the right moment; the agent and you decide.
+- It does not rank people. It does keep a log of searches and outcomes, per agent or team token, in your own
+  Postgres (see [What is stored](../../guides/production/#what-is-stored)); there is no list of who built what twice.
+- It sends nothing to anyone but your own agents. There is no telemetry: the image switches off the usage reporting of its libraries (`ORT_DISABLE_TELEMETRY`, `HF_HUB_DISABLE_TELEMETRY`). The only outbound traffic is to your forges and, once, the embedding model download from Hugging Face.
+- Hits carry metadata and a short quoted summary, never the full text of a file, and they are marked as data. That
+  reduces the risk that text in an indexed repository steers your agent, but it does not remove it: indexed text is
+  untrusted, so index repositories you trust (see [Configure](../../guides/configure/#sources-reposyaml)).

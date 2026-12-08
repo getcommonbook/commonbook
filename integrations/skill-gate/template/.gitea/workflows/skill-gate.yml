@@ -1,0 +1,119 @@
+# The Commonbook skill gate: structure, security, and an eval with and without each changed skill.
+# Same file for GitHub Actions (.github/workflows) and Gitea Actions (.gitea/workflows).
+# The eval needs one secret: ANTHROPIC_API_KEY (pay per token), or CLAUDE_CODE_OAUTH_TOKEN (a Claude subscription:
+# run `claude setup-token` once). Without either the eval is skipped and only structure and security block.
+#
+# Trigger: plain `pull_request`. A pull request from a fork gets no secrets, so the gate runs only for a PR from a
+# branch of this same repository; for a fork PR the first step says so in a notice and the rest of the job is skipped
+# (the job is green, not failed). Nothing from the pull request is ever EXECUTED: its files are read as data, and the
+# gate, the Python packages and the Claude CLI all come from the base commit.
+# Do not add a step that runs, builds, installs or sources anything from the checkout.
+#
+# What this trigger costs: the workflow file comes from the pull request, so a same-repository PR can edit THIS file
+# and read the secrets. Protect `.github/`, `.gitea/` and `.skillgate/` with CODEOWNERS and branch protection (a
+# required review from the code owners), and give write access only to people you trust with the secrets.
+#
+# Opt-in alternative, to gate fork PRs too: `pull_request_target`. The workflow is then read from the BASE branch (a PR
+# cannot edit it), but the secrets are also present for a PR from a fork, and anyone who can open a PR can spend your
+# eval tokens (at most 20 cases, twice, per changed skill). Keep the secrets in an environment with required reviewers
+# (uncomment `environment:` below). To switch, replace the `on:` block with the snippet below, add
+# `ref: refs/pull/${{ github.event.pull_request.number }}/head` to the checkout step (the default checkout is then the
+# base branch), and remove the fork guard (its `if:` lines and the "Fork guard" step). Gitea needs 1.21 or newer.
+#   on:
+#     pull_request_target:
+#       paths: ["skills/**", "evals/**", ".skillgate/**"]
+#
+# What runs, in order, and what it can reach:
+#  1. The fork guard: a PR from another repository has no secrets, so the job ends here, green, with a notice.
+#  2. uv is installed before any pull-request file is in the workspace (so no uv.toml of the PR is read).
+#  3. The pull request (its merge commit) is checked out as data: no tags (a tag called like a branch must not win a
+#     name lookup), no stored credentials.
+#  4. The trusted files are read from the base commit BY SHA (never by a branch or tag name): the gate script, and
+#     the hash-pinned Python and npm dependency files next to it. They go to a temp folder outside the checkout.
+#  5. The tools (Node 22 or newer is needed on the runner) are installed from those files with hashes checked, with no secrets, in that temp folder, with
+#     HOME and XDG_* in a temp folder and uv's config discovery off (--no-config).
+#  6. The gate runs with the secrets, from the temp folder (never from inside the checkout), reads the checkout
+#     only through --root, and the interpreter is started with -I (no PYTHONPATH, no script directory on sys.path).
+# The gate is a lint, not a security boundary. Settings the workflow owns (an eval file cannot lower them):
+# SKILLGATE_MIN_PASS is the lowest pass rate an eval may ask for; add SKILLGATE_ALLOW_NO_GAIN: "1" only if skills
+# that add nothing over no skill may pass.
+name: skill-gate
+on:
+  pull_request:
+    paths: ["skills/**", "evals/**", ".skillgate/**"]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    # environment: skill-gate   # uncomment to keep the secrets in an environment with required reviewers
+    steps:
+      - name: Fork guard
+        id: guard
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$HEAD_REPO" = "$THIS_REPO" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+            msg="Skill gate skipped: this pull request comes from a fork, and a fork gets no secrets. A maintainer can push the branch to this repository to have it gated."
+            echo "::notice title=Skill gate skipped::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.guard.outputs.same_repo == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.13.13", enable-cache: false }
+      - if: steps.guard.outputs.same_repo == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - name: Trusted gate files from the base commit
+        if: steps.guard.outputs.same_repo == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          printf '%s' "$BASE_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "the base commit is not a 40-digit SHA" >&2; exit 1; }
+          # The checkout kept no credentials. The base commit is normally in the full history already; when it is
+          # not, it is fetched by its SHA (never by a branch name).
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          gate_dir="$RUNNER_TEMP/gate"
+          mkdir -p "$gate_dir"
+          for f in skillgate.py:gate.py requirements.txt package.json package-lock.json; do
+            git show "$BASE_SHA:.skillgate/${f%%:*}" > "$gate_dir/${f##*:}" \
+              || { echo "the base commit has no .skillgate/${f%%:*}: merge the gate first, then open skill PRs" >&2; exit 1; }
+          done
+      # No secrets in this step: the Claude CLI's install script runs here (it puts the native binary in place, so
+      # scripts are not switched off). Both installs check the hashes of the base commit's lock files.
+      - name: Gate tools
+        if: steps.guard.outputs.same_repo == 'true'
+        working-directory: ${{ runner.temp }}/gate
+        run: |
+          set -eu
+          export HOME="$RUNNER_TEMP/gate/home" XDG_CONFIG_HOME="$RUNNER_TEMP/gate/home/.config" \
+            XDG_CACHE_HOME="$RUNNER_TEMP/gate/home/.cache" XDG_DATA_HOME="$RUNNER_TEMP/gate/home/.local/share"
+          mkdir -p "$HOME"
+          npm ci --no-audit --no-fund
+          uv venv --no-config --python 3.14 venv
+          uv pip install --no-config --python venv/bin/python --require-hashes --only-binary :all: --no-deps -r requirements.txt
+      - name: Skill gate
+        if: steps.guard.outputs.same_repo == 'true'
+        working-directory: ${{ runner.temp }}/gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SKILLGATE_MIN_PASS: "0.8"
+        run: |
+          set -eu
+          export HOME="$RUNNER_TEMP/gate/home" XDG_CONFIG_HOME="$RUNNER_TEMP/gate/home/.config" \
+            XDG_CACHE_HOME="$RUNNER_TEMP/gate/home/.cache" XDG_DATA_HOME="$RUNNER_TEMP/gate/home/.local/share" \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="$RUNNER_TEMP/gate/node_modules/.bin:$PATH"
+          exec "$RUNNER_TEMP/gate/venv/bin/python" -I "$RUNNER_TEMP/gate/gate.py" \
+            --root "$GITHUB_WORKSPACE" --changed-from "$BASE_SHA"

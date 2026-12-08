@@ -1,0 +1,140 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+# Every action is pinned to a full commit SHA (the tag is in the comment); dependabot (.github/dependabot.yml) proposes updates.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # pinned by digest (multi-arch index of 0.8.7-pg16); dependabot's docker ecosystem does not read workflow files, bump it by hand
+        image: pgvector/pgvector:0.8.7-pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+        env: { POSTGRES_USER: cb, POSTGRES_PASSWORD: cb, POSTGRES_DB: cbtest }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U cb" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.13.13" }
+      - run: uv sync --locked --extra server
+      - name: Tests (store tests against the pgvector service)
+        run: |
+          # GitHub runs the job on the host (service on localhost); Gitea/act runs it in a container (service by name).
+          h=127.0.0.1; getent hosts postgres >/dev/null && h=postgres
+          COMMONBOOK_TEST_DSN="host=$h port=5432 dbname=cbtest user=cb password=cb" uv run --locked --extra server pytest -q -rs
+  no-enterprise-code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Block ee/ and enterprise/ directories
+        run: |
+          if find . -path ./.git -prune -o -type d \( -name ee -o -name enterprise \) -print | grep -q .; then
+            echo "ee/ or enterprise/ directory found: not allowed in v0.x"; exit 1; fi
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.13.13" }
+      - name: Dependency license check
+        # LGPL-3.0: psycopg, a library used unmodified; compatible with AGPL-3.0.
+        # py_rust_stemmers is MIT (github.com/qdrant/py-rust-stemmers) but publishes no license metadata.
+        run: |
+          uv sync --locked --extra server
+          uv run --locked --extra server --with pip-licenses pip-licenses --partial-match \
+            --allow-only="MIT;Apache;BSD;ISC;PostgreSQL;Python Software Foundation;PSF-2.0;MPL-2.0;LGPL-3.0" \
+            --ignore-packages commonbook pip-licenses prettytable wcwidth py_rust_stemmers
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: "1.4.5" }
+      - name: Dependency license check (docs-site, npm)
+        # The docs site is a build tool, not shipped in the image; the check still keeps a copyleft dependency from sneaking in.
+        # LGPL-3.0-or-later: sharp's prebuilt libvips (@img/sharp-libvips-*), build-time only, used unmodified.
+        # OFL-1.1: the @fontsource fonts. The checker is pinned to an exact version.
+        working-directory: docs-site
+        run: |
+          bun install --frozen-lockfile
+          bun x license-checker-rseidelsohn@5.0.1 --production --summary \
+            --onlyAllow "MIT;ISC;BSD-2-Clause;BSD-3-Clause;Apache-2.0;BlueOak-1.0.0;OFL-1.1;MPL-2.0;CC0-1.0;LGPL-3.0-or-later"
+  image-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Trivy as a pinned container instead of aquasecurity/trivy-action: the action downloads its install script
+      # from github.com with the job token, which fails on Gitea runners. This form works on both.
+      TRIVY_IMAGE: aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e
+      # Syft the same way (v1.57.2, index digest from the Docker Hub registry API); dependabot's docker ecosystem does not read
+      # workflow files, bump both by hand. The image is distroless (no shell), so files go in and out with docker cp or stdout.
+      SYFT_IMAGE: anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # SBOM of the source, from the lockfiles only (uv.lock, docs-site/bun.lock), taken before the image build and
+      # before any install step so no build-time node_modules or .venv can leak in. Only the lockfiles and the
+      # manifests are copied into the Syft container (docker cp: on a Gitea runner the job's working directory is not a host path).
+      - name: SBOM of the source (Syft, lockfiles only)
+        run: |
+          mkdir -p sbom stage
+          cp --parents pyproject.toml uv.lock docs-site/package.json docs-site/bun.lock stage/
+          cid=$(docker create "$SYFT_IMAGE" scan dir:/src --source-name commonbook-source --source-version "$GITHUB_SHA" -o cyclonedx-json@1.6)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp stage "$cid:/src"
+          docker start -a "$cid" > sbom/commonbook-source.cdx.json
+          rm -rf stage
+      - name: Build the image
+        run: docker build -t commonbook:ci .
+      # Fails on a fixable CRITICAL or HIGH finding. Unfixed ones are skipped; won't-fix ones are listed in .trivyignore (review by 2027-03-01).
+      - name: Trivy scan of the Commonbook image
+        # The ignore file goes in on stdin: on a Gitea runner the job's working directory is not a host path,
+        # so a bind mount of it would be empty.
+        run: >-
+          docker run --rm -i -v /var/run/docker.sock:/var/run/docker.sock --entrypoint sh "$TRIVY_IMAGE"
+          -c 'cat > /tmp/trivyignore && trivy image --quiet --ignore-unfixed --severity CRITICAL,HIGH --exit-code 1
+          --ignorefile /tmp/trivyignore commonbook:ci' < .trivyignore
+      # SBOMs of the image that ships, OS packages (deb) included: CycloneDX (also what Trivy scans below) and SPDX.
+      # CycloneDX is pinned to 1.6: Syft's default 1.7 is rejected by Trivy 0.70 ("invalid specification version").
+      # Written to stdout and redirected to a file in the job, because the Syft container cannot see the job's working directory.
+      - name: SBOM of the Commonbook image (Syft, CycloneDX and SPDX)
+        run: |
+          mkdir -p sbom
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$SYFT_IMAGE" scan docker:commonbook:ci \
+            --source-name commonbook --source-version "$GITHUB_SHA" -o cyclonedx-json@1.6 > sbom/commonbook-image.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$SYFT_IMAGE" scan docker:commonbook:ci \
+            --source-name commonbook --source-version "$GITHUB_SHA" -o spdx-json > sbom/commonbook-image.spdx.json
+          ls -l sbom
+          if command -v jq >/dev/null; then
+            for f in sbom/*.cdx.json; do
+              echo "$f: $(jq '.components | length' "$f") components"
+              jq -r '[.components[].type] | group_by(.) | map("  \(.[0]): \(length)") | .[]' "$f"
+            done
+            echo "sbom/commonbook-image.spdx.json: $(jq '.packages | length' sbom/commonbook-image.spdx.json) packages"
+          fi
+      # Second, independent check: Trivy reads the CycloneDX file (not the image) and applies the same gate and .trivyignore.
+      # The two files go in with docker cp, as the image scan feeds .trivyignore on stdin: no bind mount of the job directory.
+      - name: Trivy scan of the image SBOM
+        run: |
+          cid=$(docker create --entrypoint trivy "$TRIVY_IMAGE" sbom --quiet --ignore-unfixed --severity CRITICAL,HIGH \
+            --exit-code 1 --ignorefile /tmp/trivyignore /tmp/sbom.cdx.json)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp .trivyignore "$cid:/tmp/trivyignore"
+          docker cp sbom/commonbook-image.cdx.json "$cid:/tmp/sbom.cdx.json"
+          docker start -a "$cid"
+      # Keep the SBOMs. TODO(release workflow, not written yet): attach sbom/*.json to the release and to the GHCR image
+      # (syft attest, then cosign) so a user can check what a published image contains.
+      # Gitea Actions has no artifact v4 API, so the upload runs on GitHub only; on Gitea the summary above is the record.
+      - name: Upload the SBOMs
+        if: github.server_url == 'https://github.com'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/
+          if-no-files-found: error
+      # Report only: the pgvector image comes from upstream (for example its gosu build), so a finding here is not ours to fix.
+      - name: Trivy scan of the pgvector image (report only)
+        run: >-
+          docker run --rm "$TRIVY_IMAGE" image --quiet --ignore-unfixed --severity CRITICAL,HIGH --exit-code 0
+          pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd

@@ -1,0 +1,52 @@
+---
+title: Environment variables
+description: Every setting Commonbook reads, with its default.
+---
+## Compose (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POSTGRES_PASSWORD` | required | the database password |
+| `COMMONBOOK_MCP_TOKEN` | required in compose | one raw bearer token, identity `default`, at least 32 characters |
+| `COMMONBOOK_MCP_TOKENS` | empty | one token per agent: `name:sha256hex,...` from `commonbook-mcp --hash-token` |
+| `GITHUB_TOKEN` | empty | read-only GitHub token for `type: github` sources |
+| `GITEA_TOKEN` | empty | read-only Gitea token for `type: gitea` sources |
+| `COMMONBOOK_SYNC_INTERVAL` | `900` | seconds between sync cycles |
+| `COMMONBOOK_SEARCH_RETENTION_DAYS` | `30` | days to keep search texts; `0` keeps them forever. Pruned searches stay counted in `/metrics` |
+| `COMMONBOOK_METRICS_TOKEN_REQUIRED` | off | `1`, `true` or `yes` makes `GET /metrics` require a bearer token like `/mcp` |
+
+## Server and sync
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMMONBOOK_DSN` | set by compose | Postgres connection string |
+| `COMMONBOOK_INDEX_REPO_TIMEOUT` | `120` | seconds the indexer may spend reading one repository (detect and CODEOWNERS, after its checkout). A repository over it is listed under `index.failed`, keeps its previous index output and is tried again next cycle. A value that is not a number above `0` is an error |
+| `COMMONBOOK_EVAL_GOLD` | empty | gold set the sync scores after each change and at least daily |
+| `COMMONBOOK_DENSE_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | embedding model (changing it means a full reload) |
+| `COMMONBOOK_SPARSE_MODEL` | `Qdrant/bm25` | keyword model |
+| `COMMONBOOK_THREADS` | `2` | CPU threads for embedding |
+| `COMMONBOOK_EMBED_BATCH` | `16` | texts per embedding batch |
+| `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
+| `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
+| `COMMONBOOK_AGENT` | empty | identity for outcomes over stdio |
+| `FASTEMBED_CACHE_PATH` | set by compose | where the models are cached |
+
+## Claude Code hook
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMMONBOOK_HINT` | on | `0` switches the hook off |
+| `COMMONBOOK_HINT_CONFIG` | `~/.claude/commonbook/hint.json` | where the hook reads the hint URL and token file |
+| `COMMONBOOK_HINT_MIN_SIM` | `0.40` | the least similarity a hit needs to be shown |
+| `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp:/var/tmp:/dev/shm` | folders where new files never get a reminder |
+
+## Skill gate
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | empty | run the eval on the Claude API |
+| `CLAUDE_CODE_OAUTH_TOKEN` | empty | run the eval on a Claude subscription, through the `claude` CLI |
+| `SKILLGATE_BACKEND` | `auto` | `api`, `cli` or `auto` |
+| `SKILLGATE_MODEL` | `claude-opus-5-5` | the model the eval uses |
+| `SKILLGATE_MIN_PASS` | `0.8` | the lowest pass rate an eval file may ask for; set it in the workflow, a pull request cannot lower it |
+| `SKILLGATE_ALLOW_NO_GAIN` | off | `1` lets skills that add nothing over no skill pass; only the workflow can set it, `allow_no_gain` in an eval file is ignored otherwise |

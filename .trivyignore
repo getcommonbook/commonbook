@@ -1,0 +1,7 @@
+# Trivy ignore list for the image scan in .github/workflows/ci.yml.
+# Only findings Debian marks "won't fix" belong here. Review every entry by 2027-03-01: drop it once Debian ships a fix.
+# libcurl4t64 (Debian trixie): no fix planned by the Debian security team.
+CVE-2026-9079
+CVE-2026-10536
+CVE-2026-11856
+CVE-2026-19931
