@@ -26,6 +26,11 @@ RESCUE_SIM = float(os.environ.get("COMMONBOOK_RESCUE_SIM", "0.50"))  # above 1 t
 DSN = os.environ.get("COMMONBOOK_DSN", "host=127.0.0.1 port=5432 dbname=commonbook user=commonbook")  # password: PGPASSWORD
 KINDS = ("skill", "mcp", "tool", "doc")
 OUTCOMES = ("reused", "extended", "built")  # must match the CHECK on events.outcome
+# Reuse signals from the Claude Code hook (POST /signal): a hit it showed, and a hit the agent then used.
+SIGNAL_EVENTS = ("shown", "used")  # must match the CHECK on hint_signals.event
+SIGNAL_VIAS = ("read", "bash", "skill", "webfetch", "mcp", "other")  # the tool family of a "used" signal
+_SESSION_HASH = re.compile(r"[0-9a-f]{16}")
+_ANY_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")  # a signal field is one line: no tab or newline either
 
 
 SEARCH_HITS_KEPT = 3
@@ -103,6 +108,10 @@ def retention_days() -> int:
     return days
 
 
+def _ratio(used: int, shown: int) -> float | None:
+    return round(used / shown, 3) if shown else None
+
+
 def check_event(intent: str, outcome: str, kind: str | None = None, reason: str | None = None) -> tuple[str, str | None]:
     """Validate an outcome event before it is written. Returns the cleaned (intent, reason).
 
@@ -119,6 +128,82 @@ def check_event(intent: str, outcome: str, kind: str | None = None, reason: str 
     if outcome == "built" and reason is None:
         raise ValueError("outcome 'built' needs a reason: why did nothing that exists fit?")
     return intent, reason
+
+
+SIGNAL_HITS_MAX = 5  # hits per signal; the hook shows at most 3 per prompt
+SIGNAL_REPO_MAX = 500  # as report_outcome's repo
+SIGNAL_PATH_MAX = 1000  # as report_outcome's path
+SIGNAL_SECONDS_MAX = 7 * 24 * 3600  # shown -> used; the hook forgets a hit after 24 hours
+
+
+def _signal_text(value: object, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit or value != value.strip() or _ANY_CONTROL.search(value):
+        raise ValueError(f"{field} must be a trimmed string of 1 to {limit} characters without control characters")
+    return value
+
+
+def check_signal(event: object, session: object, hits: object, via: object = None) -> list[dict]:
+    """Validate one reuse signal. Returns the hits in the same shape ({repo, kind, path}, plus seconds for "used"),
+    duplicates removed, so the result passes this check again; raises ValueError with a message that quotes nothing
+    from the input.
+
+    event: "shown" or "used". session: 16 lower-case hex characters (a hash the hook makes of its session id).
+    hits: 1 to SIGNAL_HITS_MAX objects with repo, kind and path, plus seconds (0 to SIGNAL_SECONDS_MAX) for "used"
+    and nothing else. via: one of SIGNAL_VIAS for "used", absent for "shown".
+    """
+    if event not in SIGNAL_EVENTS:
+        raise ValueError(f"event must be one of {', '.join(SIGNAL_EVENTS)}")
+    if not isinstance(session, str) or not _SESSION_HASH.fullmatch(session):
+        raise ValueError("session must be 16 lower-case hex characters")
+    used = event == "used"
+    if used and via not in SIGNAL_VIAS:
+        raise ValueError(f"via must be one of {', '.join(SIGNAL_VIAS)} for a used signal")
+    if not used and via is not None:
+        raise ValueError("via is only for a used signal")
+    if not isinstance(hits, list) or not 1 <= len(hits) <= SIGNAL_HITS_MAX:
+        raise ValueError(f"hits must be a list of 1 to {SIGNAL_HITS_MAX} objects")
+    allowed = {"repo", "kind", "path", "seconds"} if used else {"repo", "kind", "path"}
+    out: dict[tuple[str, str, str], dict] = {}
+    for hit in hits:
+        if not isinstance(hit, dict) or not set(hit) <= allowed:
+            raise ValueError(f"each hit must be an object with only {', '.join(sorted(allowed))}")
+        repo = _signal_text(hit.get("repo"), "repo", SIGNAL_REPO_MAX)
+        path = _signal_text(hit.get("path"), "path", SIGNAL_PATH_MAX)
+        kind = hit.get("kind")
+        if kind not in KINDS:
+            raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+        seconds = hit.get("seconds")
+        if used and (isinstance(seconds, bool) or not isinstance(seconds, int) or not 0 <= seconds <= SIGNAL_SECONDS_MAX):
+            raise ValueError(f"seconds must be a whole number from 0 to {SIGNAL_SECONDS_MAX} for a used signal")
+        item = {"repo": repo, "kind": kind, "path": path}
+        if used:
+            item["seconds"] = seconds
+        out.setdefault((repo, kind, path), item)
+    return list(out.values())
+
+
+def _create_signal_tables(c) -> None:
+    # Reuse signals: one row per (event, session, hit). No text of the prompt or the tool call: the hit's id, a hash of
+    # the session id, the tool family and the seconds between shown and used.
+    c.execute(f"""CREATE TABLE IF NOT EXISTS hint_signals (
+        id      bigserial PRIMARY KEY,
+        at      timestamptz NOT NULL DEFAULT now(),
+        event   text NOT NULL CHECK (event IN {SIGNAL_EVENTS}),
+        agent   text,
+        session text NOT NULL,
+        repo    text NOT NULL,
+        kind    text NOT NULL,
+        path    text NOT NULL,
+        via     text,
+        seconds int,
+        UNIQUE (event, session, repo, kind, path))""")
+    c.execute("CREATE INDEX IF NOT EXISTS hint_signals_at ON hint_signals (at)")
+    # Signals deleted by the retention, per agent ('' for none) and event, so /metrics counts never go down.
+    c.execute("""CREATE TABLE IF NOT EXISTS hint_signal_totals (
+        agent  text NOT NULL,
+        event  text NOT NULL,
+        pruned bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent, event))""")
 
 
 class Store:
@@ -208,6 +293,13 @@ class Store:
                 gold_sha  text NOT NULL,
                 artifacts int NOT NULL,
                 report    jsonb NOT NULL)""")
+            _create_signal_tables(c)
+
+    def ensure_signal_tables(self):
+        """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
+        work right after an upgrade, before the sync job's next cycle runs ensure()."""
+        with self.pool.connection() as c:
+            _create_signal_tables(c)
 
     # ---------- loading ----------
     def loaded_versions(self) -> dict[str, tuple[str, int | None]]:
@@ -299,6 +391,11 @@ class Store:
         except Exception as e:  # the search log is housekeeping, never a reason to fail the load
             stats["searches_pruned"] = None
             stats["failed"].append(f"search log retention: {type(e).__name__}: {str(e)[:300]}")
+        try:
+            stats["signals_pruned"] = self.prune_hint_signals()
+        except Exception as e:  # same: housekeeping
+            stats["signals_pruned"] = None
+            stats["failed"].append(f"signal retention: {type(e).__name__}: {str(e)[:300]}")
         return stats
 
     def prune_searches(self, days: int | None = None) -> int:
@@ -319,6 +416,25 @@ class Store:
                              ON CONFLICT (agent) DO UPDATE SET pruned = search_totals.pruned + EXCLUDED.pruned""",
                           (agent, int(n)))
         return sum(int(n) for _, n in rows)
+
+    def prune_hint_signals(self, days: int | None = None) -> int:
+        """Delete reuse signals older than `days` (default: retention_days(), the same as the search log; 0 deletes
+        nothing). The deleted rows are first added to hint_signal_totals, so usage() keeps counting them."""
+        days = retention_days() if days is None else days
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise ValueError(f"days must be 0 or a positive whole number, not {days!r}")
+        if days == 0:
+            return 0
+        with self.pool.connection() as c, c.transaction():
+            rows = c.execute(
+                """WITH gone AS (DELETE FROM hint_signals WHERE at < now() - make_interval(days => %s::int)
+                                 RETURNING agent, event)
+                   SELECT coalesce(agent, ''), event, count(*) FROM gone GROUP BY 1, 2""", (days,)).fetchall()
+            for agent, event, n in rows:
+                c.execute("""INSERT INTO hint_signal_totals (agent, event, pruned) VALUES (%s, %s, %s)
+                             ON CONFLICT (agent, event) DO UPDATE SET pruned = hint_signal_totals.pruned + EXCLUDED.pruned""",
+                          (agent, event, int(n)))
+        return sum(int(n) for _, _, n in rows)
 
     # ---------- outcomes ----------
     def record_event(self, intent: str, outcome: str, repo: str | None = None, kind: str | None = None,
@@ -350,6 +466,55 @@ class Store:
                 (agent, intent, int(k), kinds, json.dumps(top), int(ms))).fetchone()
         return int(row[0])
 
+    def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
+                            agent: str | None = None) -> int:
+        """Record one reuse signal from the hook; returns how many hits were new. Idempotent: a hit counts once per
+        (event, session). A used hit also counts as shown, so used never exceeds shown when a shown signal was lost.
+
+        `agent` is the caller identity from the transport (token name), never from the request body.
+        """
+        hits = check_signal(event, session, hits, via)
+        agent = _CONTROL.sub("", agent or "").strip() or None
+        rows = [(event, h, via, h.get("seconds")) for h in hits]
+        if event == "used":
+            rows += [("shown", h, None, None) for h in hits]
+        new = 0
+        with self.pool.connection() as c:
+            for ev, h, v, seconds in rows:
+                row = c.execute(
+                    """INSERT INTO hint_signals (event, agent, session, repo, kind, path, via, seconds)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (event, session, repo, kind, path) DO NOTHING RETURNING id""",
+                    (ev, agent, session, h["repo"], h["kind"], h["path"], v, seconds)).fetchone()
+                if row is not None and ev == event:
+                    new += 1
+        return new
+
+    def hint_report(self, days: int = 7, top: int = 10) -> dict:
+        """Reuse over the last `days` days: hits shown and used per agent and in total, and the `top` most used
+        artifacts with how often each was shown. `ratio` is used/shown, None when nothing was shown."""
+        for name, value in (("days", days), ("top", top)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive whole number, not {value!r}")
+        with self.pool.connection() as c:
+            per_agent = c.execute(
+                """SELECT coalesce(agent, ''), count(*) FILTER (WHERE event = 'shown'), count(*) FILTER (WHERE event = 'used')
+                   FROM hint_signals WHERE at >= now() - make_interval(days => %s::int) GROUP BY 1 ORDER BY 1""",
+                (days,)).fetchall()
+            most_used = c.execute(
+                """SELECT repo, kind, path, count(*) FILTER (WHERE event = 'used') AS used,
+                          count(*) FILTER (WHERE event = 'shown') AS shown
+                   FROM hint_signals WHERE at >= now() - make_interval(days => %s::int)
+                   GROUP BY repo, kind, path HAVING count(*) FILTER (WHERE event = 'used') > 0
+                   ORDER BY used DESC, shown DESC, repo, kind, path LIMIT %s""", (days, top)).fetchall()
+        agents = [{"agent": a or "unknown", "shown": int(s), "used": int(u), "ratio": _ratio(int(u), int(s))}
+                  for a, s, u in per_agent]
+        shown, used = sum(a["shown"] for a in agents), sum(a["used"] for a in agents)
+        return {"days": days, "agents": agents,
+                "total": {"shown": shown, "used": used, "ratio": _ratio(used, shown)},
+                "top_used": [{"repo": r, "kind": k, "path": p, "used": int(u), "shown": int(s)}
+                             for r, k, p, u, s in most_used]}
+
     def record_eval(self, report: dict) -> int:
         """Store one eval run with the number of artifacts it ran against."""
         with self.pool.connection() as c:
@@ -370,7 +535,8 @@ class Store:
 
     def usage(self) -> dict:
         """Totals for /metrics: artifacts per kind, searches per agent (hook calls end in ':hook'), outcomes per
-        agent. Searches removed by the retention still count (search_totals), so the counts only grow."""
+        agent, and reuse signals per agent and event. Searches and signals removed by the retention still count
+        (search_totals, hint_signal_totals), so the counts only grow."""
         with self.pool.connection() as c:
             kinds = c.execute("SELECT kind, count(*) FROM artifacts GROUP BY kind").fetchall()
             searches = c.execute(
@@ -378,9 +544,14 @@ class Store:
                        SELECT coalesce(agent, '') AS agent, count(*) AS n FROM searches GROUP BY 1
                        UNION ALL SELECT agent, pruned FROM search_totals) u GROUP BY agent""").fetchall()
             events = c.execute("SELECT coalesce(agent, ''), outcome, count(*) FROM events GROUP BY 1, 2").fetchall()
+            signals = c.execute(
+                """SELECT agent, event, sum(n) FROM (
+                       SELECT coalesce(agent, '') AS agent, event, count(*) AS n FROM hint_signals GROUP BY 1, 2
+                       UNION ALL SELECT agent, event, pruned FROM hint_signal_totals) u GROUP BY agent, event""").fetchall()
         return {"artifacts": {k: int(n) for k, n in kinds},
                 "searches": {a: int(n) for a, n in searches},
-                "outcomes": [(a, o, int(n)) for a, o, n in events]}
+                "outcomes": [(a, o, int(n)) for a, o, n in events],
+                "hint_signals": [(a, e, int(n)) for a, e, n in signals]}
 
     def outcome_stats(self, days: int = 28) -> dict[str, int]:
         """Events per outcome over the last `days` days; every outcome is present, zero when absent."""

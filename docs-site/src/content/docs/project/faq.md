@@ -37,7 +37,7 @@ files. It does not scan for secrets, so do not index repositories that hold them
 
 Code search finds lines of code when you know what to look for. A service catalogue needs every team to register and
 keep their entries up to date. Commonbook puts one index over every kind of reusable work in your git without anyone
-registering anything, shows the owner per hit, and measures whether agents actually reuse.
+registering anything, shows the owner per hit, and counts how often agents use what they were shown.
 
 ### Why AGPL-3.0?
 

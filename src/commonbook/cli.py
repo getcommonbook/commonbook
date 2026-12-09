@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Command-line entry points: commonbook-load (index output -> database), commonbook-search and commonbook-eval."""
+"""Command-line entry points: commonbook-load (index output -> database), commonbook-search, commonbook-eval and
+commonbook-report."""
 from __future__ import annotations
 
 import argparse
@@ -97,4 +98,42 @@ def eval_(argv: list[str] | None = None) -> int:
     if a.min_recall5 is not None and report["recall_at_5"] < a.min_recall5:
         print(f"FAIL: recall@5 {report['recall_at_5']:.2f} < {a.min_recall5:.2f}", file=sys.stderr)
         return 1
+    return 0
+
+
+def format_report(report: dict) -> str:
+    """The reuse report as plain text: shown, used and used/shown per agent and in total, then the most used hits."""
+    def ratio(value: float | None) -> str:
+        return "-" if value is None else f"{value:.2f}"
+
+    lines = [f"Hook hits, last {report['days']} days (shown: put in an agent's context; used: the agent then read, ran "
+             "or called it)", f"{'agent':<24} {'shown':>7} {'used':>7} {'used/shown':>11}"]
+    for row in report["agents"]:
+        lines.append(f"{row['agent']:<24} {row['shown']:>7} {row['used']:>7} {ratio(row['ratio']):>11}")
+    total = report["total"]
+    lines.append(f"{'total':<24} {total['shown']:>7} {total['used']:>7} {ratio(total['ratio']):>11}")
+    if report["top_used"]:
+        lines.append("Most used:")
+        for row in report["top_used"]:
+            lines.append(f"  {row['used']:>4} used / {row['shown']:>4} shown  [{row['kind']}] {row['repo']}/{row['path']}")
+    else:
+        lines.append("Most used: none in this period")
+    return "\n".join(lines)
+
+
+def report(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="commonbook-report",
+                                 description="Did agents use what the hook showed them? Hits shown and used per agent.")
+    ap.add_argument("--days", type=int, default=7, help="look back this many days (default 7)")
+    ap.add_argument("--top", type=int, default=10, help="list this many most used hits (default 10)")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.days < 1 or a.top < 1:
+        ap.error("--days and --top must be 1 or more")
+    st = Store()
+    try:
+        data = st.hint_report(a.days, a.top)
+    finally:
+        st.close()
+    print(json.dumps(data, ensure_ascii=False, indent=1) if a.json else format_report(data))
     return 0

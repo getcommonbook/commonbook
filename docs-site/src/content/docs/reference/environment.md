@@ -12,8 +12,8 @@ description: Every setting Commonbook reads, with its default.
 | `GITHUB_TOKEN` | empty | read-only GitHub token for `type: github` sources |
 | `GITEA_TOKEN` | empty | read-only Gitea token for `type: gitea` sources |
 | `COMMONBOOK_SYNC_INTERVAL` | `900` | seconds between sync cycles |
-| `COMMONBOOK_SEARCH_RETENTION_DAYS` | `30` | days to keep search texts; `0` keeps them forever. Pruned searches stay counted in `/metrics` |
-| `COMMONBOOK_METRICS_TOKEN_REQUIRED` | off | `1`, `true` or `yes` makes `GET /metrics` require a bearer token like `/mcp` |
+| `COMMONBOOK_SEARCH_RETENTION_DAYS` | `30` | days to keep search texts (the hook's prompt text included) and the hook's reuse signals; `0` keeps them forever, so use `1` for the shortest. Pruned rows stay counted in `/metrics` |
+| `COMMONBOOK_METRICS_TOKEN_REQUIRED` | off | `1`, `true` or `yes` makes `GET /metrics` require a bearer token like `/mcp`. Set it when the server is reachable beyond localhost: `/metrics` shows the agent names with their search and hit counts (see [Running it for a team](../../guides/production/#metrics-and-who-can-read-it)) |
 
 ## Server and sync
 
@@ -28,17 +28,20 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_EMBED_BATCH` | `16` | texts per embedding batch |
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
 | `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
-| `COMMONBOOK_AGENT` | empty | identity for outcomes over stdio |
+| `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off |
+| `COMMONBOOK_AGENT` | empty | identity for searches and outcomes over stdio |
 | `FASTEMBED_CACHE_PATH` | set by compose | where the models are cached |
 
 ## Claude Code hook
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `COMMONBOOK_HINT` | on | `0` switches the hook off |
+| `COMMONBOOK_HINT` | on | `0` switches the hook off, hints and signals both. It is the way to stop prompt text leaving the machine (see [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine)) |
 | `COMMONBOOK_HINT_CONFIG` | `~/.claude/commonbook/hint.json` | where the hook reads the hint URL and token file |
 | `COMMONBOOK_HINT_MIN_SIM` | `0.40` | the least similarity a hit needs to be shown |
 | `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp:/var/tmp:/dev/shm` | folders where new files never get a reminder |
+| `COMMONBOOK_HINT_SIGNALS` | on | `0` stops the reuse signals and the state file; the hints stay |
+| `COMMONBOOK_HINT_STATE_DIR` | `~/.claude/commonbook/state` | where the hook remembers the hits it showed per session |
 
 ## Skill gate
 

@@ -5,12 +5,27 @@ description: Reach the server from other machines, safely.
 The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other machines and agents reach it:
 
 1. **Put a reverse proxy with TLS in front of it** (Caddy, Traefik, nginx or your load balancer), and proxy
-   `/mcp`, `/hint`, `/healthz` and `/metrics` to port 8080.
+   `/mcp`, `/hint`, `/signal`, `/healthz` and `/metrics` to port 8080.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
-3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` and `/metrics` answer without a
-   token; they carry no search texts or secrets, but there is no reason to expose them to the internet. Set
-   `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` to make `/metrics` ask for a token too.
+3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does
+   `/metrics`, unless you protect it: see the next section.
+
+## Metrics and who can read it
+
+`GET /metrics` answers without a token by default, like `/healthz`. The server listens on `127.0.0.1` by default, so
+on one machine that is fine. **When the server is reachable beyond localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`
+in `.env`** (any valid token then works, so give your Prometheus its own), **or block `/metrics` at the proxy.**
+
+What `/metrics` reveals to anyone who can read it:
+
+- the names of your agent tokens (people, teams, bots), each with how many searches it ran, through the hook or the
+  tool, how many outcomes it reported, and how many hook hits were shown and used for it;
+- how many artifacts of each kind are indexed;
+- the latest eval scores, how many tasks the gold set holds and how many it missed.
+
+It never shows a search text, a repository name, a path or a token. Counts per agent still say who uses the tool and
+how much, so treat them as internal.
 
 ## Resources
 
@@ -34,8 +49,10 @@ searches (not rebuilt). Back up the `pgdata` volume if you want to keep the meas
 - **Search texts are visible to whoever can read the database.** Each search and hook call is stored with the name of
   the token that made it. Anyone with access to Postgres, or to a backup of it, can read what your agents asked.
   Treat the `pgdata` volume and its backups as sensitive.
-- **The hook sends task text to the server.** With the Claude Code hook on, the first part of each task prompt (code blocks
-  removed) goes to `/hint`, and is stored like any other search. Use `COMMONBOOK_HINT=0` where that is not acceptable.
+- **The hook sends task text to the server.** With the Claude Code hook on, the first 1000 characters of each task
+  prompt (code blocks removed) go to `/hint`, and are stored like any other search. The hook does not scan for secrets.
+  Use `COMMONBOOK_HINT=0` where that is not acceptable, and `COMMONBOOK_SEARCH_RETENTION_DAYS` to keep it shorter (see
+  [What leaves your machine](../claude-code/#what-leaves-your-machine)).
 - **Indexed text is untrusted.** Anyone who can push to an indexed repository can put text in front of your agents.
   Commonbook marks hits as data and shows short quoted summaries, which reduces the risk of prompt injection and does
   not remove it. List trusted repositories with `include` instead of `"*"` for organisations you do not control.
@@ -50,6 +67,12 @@ what happened, including:
 - `failed`: repositories that could not be read (`index.failed`) or loaded (`db.failed`), each with the reason. One
   failing repository does not stop the others; it is retried next cycle. Forge tokens are redacted from these lines.
   A failing retention step is listed here too.
+- `artifacts` (in `db`): the artifacts written to the database **in this cycle**, not the total. A cycle where no
+  repository changed shows `"loaded": 0` and `"artifacts": 0`, for example right after a restart, even when the
+  index holds hundreds of items. For the totals, read `index.kinds` (artifacts per kind, from the last index run) or
+  `commonbook_artifacts` on `/metrics`.
+- `loaded`, `unchanged` and `dropped` (in `db`): repositories written, left alone because their commit did not
+  change, and removed because they left the configuration.
 - `searches_pruned` (in `db`): how many old searches the retention deleted in this cycle; `null` when pruning failed.
 - `kept` (in `index`): repositories whose rows from an older index version the database keeps after a failed
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
@@ -71,7 +94,8 @@ Everything lives in your own Postgres. Nothing is sent anywhere else.
 |---|---|---|
 | Index | per repository the head commit; per artifact its kind, path, name, summary, owners, version, last change, link, the indexed text and the embedding | until the repository changes or disappears; rebuilt by the next sync |
 | Searches | time, token name (`name:hook` for hook calls), the search text, the hits returned and the time taken | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, default 30; `0` keeps them forever. Pruned searches stay counted per agent in `search_totals`, so `/metrics` never goes down |
-| Outcomes | time, token name, the search text, the work reused or extended, `reused`, `extended` or `built`, and the reason | kept until you delete them (Commonbook never prunes them) |
+| Reuse signals | time, token name, `shown` or `used`, a 16-character sha256 prefix of the Claude Code session id, the hit's repository, kind and path, and for `used` the tool family and the seconds since it was shown. No prompt or tool text | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, like searches; pruned signals stay counted in `hint_signal_totals` |
+| Outcomes | time, token name, the search text, the work reused or extended, `reused`, `extended` or `built`, and the reason. Only when an agent calls the optional `report_outcome` | kept until you delete them (Commonbook never prunes them) |
 | Eval runs | the scores and cases of the retrieval eval | kept |
 
 The forge tokens are not stored in the database. `/metrics` exposes counts and scores per agent, never a search text.

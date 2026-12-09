@@ -12,8 +12,8 @@ building the same scripts, skills and tools again. Commonbook gives every agent 
    work in them and loads short descriptions into Postgres with pgvector. Every 15 minutes it fetches again, and it
    only re-reads repositories whose head commit changed.
 2. **The MCP server** answers the agent. `find_existing` takes a sentence about what the agent is about to do and
-   returns the closest existing work, with owner, version and age. `report_outcome` records what the agent then
-   decided.
+   returns the closest existing work that is close enough to count, with owner, version and age. `report_outcome`
+   can record what the agent then decided; it is optional.
 3. **Claude Code integration**: a skill that tells the agent when to search, and a small hook that puts the closest
    hits into the agent's context on every task, so it sees them even when it forgets to ask.
 
@@ -39,19 +39,26 @@ repositories are grouped into one hit.
 
 ## Reuse, extend or build
 
-After a search the agent picks one of three outcomes and reports it:
+After a search the agent has three honest options:
 
-- **reused**: it used what exists as it is;
-- **extended**: it was close, so the agent added to it or asked the owner to;
-- **built**: nothing fitted, and the agent says why.
+- **reuse** what exists, as it is;
+- **extend** it, because it was close: the agent adds to it or asks the owner to;
+- **build**, because nothing fitted.
 
-Those reports are how you see whether Commonbook saves anything.
+Commonbook is designed to make the first two happen more often, by putting what exists in front of the agent before it
+starts. It does not assume that this works for you: it measures it. The Claude Code hook counts every hit it shows
+(`shown`) and every hit the agent then clearly uses (`used`), per agent. `commonbook-report` and `/metrics` give you the
+numbers, so your team can see for itself whether agents reuse what they are shown (see
+[Was the hit used?](../../guides/claude-code/#was-the-hit-used)). An agent can also say what it decided with the
+optional `report_outcome`, with a reason for `built`.
 
 ## What it does not do
 
 - It never blocks an agent. It gives advice at the right moment; the agent and you decide.
-- It does not rank people. It does keep a log of searches and outcomes, per agent or team token, in your own
-  Postgres (see [What is stored](../../guides/production/#what-is-stored)); there is no list of who built what twice.
+- It does not rank people. It does keep a log of searches, reuse signals and any outcomes, per agent or team token,
+  in your own Postgres (see [What is stored](../../guides/production/#what-is-stored)); there is no list of who built
+  what twice. With the Claude Code hook on, the log includes the first 1000 characters of each task prompt: see
+  [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine).
 - It sends nothing to anyone but your own agents. There is no telemetry: the image switches off the usage reporting of its libraries (`ORT_DISABLE_TELEMETRY`, `HF_HUB_DISABLE_TELEMETRY`). The only outbound traffic is to your forges and, once, the embedding model download from Hugging Face.
 - Hits carry metadata and a short quoted summary, never the full text of a file, and they are marked as data. That
   reduces the risk that text in an indexed repository steers your agent, but it does not remove it: indexed text is

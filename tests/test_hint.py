@@ -123,8 +123,23 @@ def test_build_intent_rejects_non_strings():
 
 def test_prompt_hint_is_short_and_complete():
     assert len(hint.PROMPT_HINT) <= 400
-    for needle in ("find_existing", "report_outcome", "commonbook", "unreachable", hint.PROMPT_MARKER):
+    for needle in ("find_existing", "reuse it or extend it with its owner", "commonbook", "unreachable",
+                   hint.PROMPT_MARKER):
         assert needle in hint.PROMPT_HINT
+    assert "report_outcome" not in hint.PROMPT_HINT  # the hook measures reuse itself
+
+
+@pytest.mark.parametrize("name", ["TASK_HINT", "PROMPT_HINT", "WRITE_HINT", "PLAN_HINT"])
+def test_no_hint_asks_for_report_outcome(name):
+    text = getattr(hint, name)
+    assert "report_outcome" not in text
+    assert "find_existing" in text
+
+
+@pytest.mark.parametrize("name", ["PROMPT_HINT", "WRITE_HINT", "PLAN_HINT"])
+def test_build_hints_still_say_reuse_or_extend_with_the_owner(name):
+    text = getattr(hint, name).lower()
+    assert "reuse" in text and "extend" in text and "owner" in text
 
 
 def test_script_is_stdlib_only_and_python39_syntax():
@@ -137,7 +152,7 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"json", "os", "re", "sys", "typing", "urllib"}
+    assert imported <= {"hashlib", "json", "os", "re", "sys", "time", "typing", "urllib"}
 
 
 # --- end to end ------------------------------------------------------------------------------------------
@@ -207,7 +222,8 @@ def test_write_new_shell_script_prints_hint(tmp_path, transcript):
     assert out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
     context = out["hookSpecificOutput"]["additionalContext"]
     assert context.startswith(hint.WRITE_MARKER)
-    assert "backup.sh" in context and "find_existing" in context and "report_outcome" in context
+    assert "backup.sh" in context and "find_existing" in context and "report_outcome" not in context
+    assert "reuse or extend a fitting hit with its owner" in context
     assert "permissionDecision" not in out["hookSpecificOutput"]
 
 
@@ -416,8 +432,9 @@ def plan_event(plan, transcript_path):
 def test_exit_plan_with_build_intent_prints_hint(transcript):
     out = run_hook(plan_event(BUILD_PLAN, transcript))
     assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hint.PLAN_HINT}}
-    for needle in ("find_existing", "report_outcome", "unreachable", hint.PLAN_MARKER):
+    for needle in ("find_existing", "reuse or", "with its owner", "unreachable", hint.PLAN_MARKER):
         assert needle in hint.PLAN_HINT
+    assert "report_outcome" not in hint.PLAN_HINT
 
 
 def test_exit_plan_in_dutch_prints_hint(transcript):
@@ -610,7 +627,7 @@ def test_hits_keep_coming_after_find_existing(transcript, hint_server):
         handle.write(tool_use_line("mcp__commonbook__find_existing") + "\n")
     out = run_hook(task_event("beoordeel de PBS-melding van vannacht", transcript), hint_server["env"])
     assert "triage.ts" in out["hookSpecificOutput"]["additionalContext"]
-    assert len(hint_server["seen"]) == 1
+    assert [s["path"] for s in hint_server["seen"]] == ["/hint", "/signal"]  # one search, then the shown signal
 
 
 def test_no_plain_fallback_after_find_existing(tmp_path, transcript):

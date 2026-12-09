@@ -85,9 +85,9 @@ def test_age_days_default_now_and_naive_timestamp():
 def test_no_hits_advice():
     res = present([], "parse a pdf")
     assert res["hits"] == []
-    assert "building is fine" in res["advice"] and "report" in res["advice"]
+    assert "building is fine" in res["advice"] and "report" not in res["advice"]
     md = to_markdown(res)
-    assert "No similar work found." in md and "report_outcome" in md
+    assert "No similar work found." in md and "report_outcome is optional" in md
 
 
 def test_advice_names_three_outcomes():
@@ -109,7 +109,8 @@ def test_markdown_content():
     assert "also in: 4 copies (" in md and "+1 more" in md
     assert md.count("r2/") == 1
     assert "x" * 201 not in md and "..." in md
-    assert "Then call report_outcome with reused, extended or built." in md
+    assert "report_outcome is optional: call it once with reused, extended or built" in md
+    assert "Then call report_outcome" not in md
     assert md.rstrip().endswith("If you were only looking up what exists, no report is needed.")
 
 
@@ -211,7 +212,7 @@ def test_markdown_fence_wraps_the_hits_and_the_advice_comes_after_it():
     assert "**mermaid**" in inside and "**other**" in inside
     assert results_mod.ADVICE_HITS not in inside and "report_outcome" not in inside
     outside_after = "\n".join(lines[end + 1:])
-    assert results_mod.ADVICE_HITS in outside_after and "Then call report_outcome" in outside_after
+    assert results_mod.ADVICE_HITS in outside_after and "report_outcome is optional" in outside_after
     assert results_mod.ADVICE_HITS not in "\n".join(lines[:begin])
 
 
@@ -259,3 +260,32 @@ def test_fence_markers_appear_exactly_once_for_randomised_hostile_fields():
         body = "\n".join(ln for ln in md.splitlines() if not ln.startswith("   - link: "))
         body = body.replace(FENCE_BEGIN, "").replace(FENCE_END, "")
         assert "---" not in body and not re.search(r"(?i)\b(begin|end)\s+quoted\b", body), evil
+
+
+# --- find_existing's similarity floor: the answer when nothing is left ------------------------------------------------
+
+
+def test_below_floor_result_renders_only_the_numbers():
+    res = present([], "rotate logs", now=NOW)
+    res["below_floor"] = {"best": 0.3712, "floor": 0.4}
+    md = to_markdown(res)
+    assert md == ("# Commonbook: rotate logs\n\n"
+                  "Nothing in the index matched strongly enough, so building is fine "
+                  "(best similarity 0.371, floor 0.4).\n"
+                  "\n" + results_mod.REPORT_NOTE + "\n")
+
+
+@pytest.mark.parametrize("below", [None, {}, {"best": "0.3", "floor": 0.4}, {"best": 0.3}, {"best": True, "floor": 0.4},
+                                   {"best": float("nan"), "floor": 0.4}, "0.3"])
+def test_a_malformed_below_floor_falls_back_to_no_similar_work(below):
+    res = present([], "x", now=NOW)
+    res["below_floor"] = below
+    md = to_markdown(res)
+    assert "No similar work found." in md and results_mod.ADVICE_NONE in md and "matched strongly enough" not in md
+
+
+def test_below_floor_is_ignored_when_there_are_hits():
+    res = present(group([hit()], 5), "x", now=NOW)
+    res["below_floor"] = {"best": 0.2, "floor": 0.4}
+    md = to_markdown(res)
+    assert FENCE_BEGIN in md and "matched strongly enough" not in md and results_mod.ADVICE_HITS in md

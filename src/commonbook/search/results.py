@@ -4,12 +4,14 @@
 find()        the one search path of find_existing, the hook and the eval: overfetch, then group().
 group()       merges copies of the same artifact found in several repositories.
 present()     adds age and owner and the advice about reuse, extend or build.
-to_markdown() renders the presented result as compact Markdown for an agent.
+to_markdown() renders the presented result as compact Markdown for an agent; a result with "below_floor" (set by
+              find_existing when its similarity floor left nothing) says so with the best score only.
 clean_text()  the render-time sanitiser every indexed field goes through (a second layer after the indexer).
 sanitize_hit() one hit with every indexed field cleaned and capped; present(), to_markdown() and /hint use it.
 """
 from __future__ import annotations
 
+import math
 import posixpath
 import re
 import unicodedata
@@ -166,10 +168,22 @@ ADVICE_HITS = (
     "Extend: it is close but misses something, so ask the owner or add to it. "
     "Build: only when nothing here fits, and say why."
 )
-ADVICE_NONE = (
-    "Nothing similar was found, so building is fine. "
-    "Still report the outcome so the search can be checked later."
-)
+ADVICE_NONE = "Nothing similar was found, so building is fine."
+REPORT_NOTE = ("report_outcome is optional: call it once with reused, extended or built if you want your decision "
+               "recorded. If you were only looking up what exists, no report is needed.")
+
+
+def _below_floor_line(below) -> str | None:
+    """The answer when every hit was under find_existing's similarity floor: only the best score and the floor, as
+    numbers, never a name or path of the weak hits. None when `below` is not {"best": number, "floor": number}."""
+    if not isinstance(below, dict):
+        return None
+    best, floor = below.get("best"), below.get("floor")
+    numbers = [v for v in (best, floor) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)]
+    if len(numbers) != 2:
+        return None
+    return (f"Nothing in the index matched strongly enough, so building is fine "
+            f"(best similarity {round(best, 3):g}, floor {round(floor, 3):g}).")
 
 
 def present(groups: list[dict], intent: str, *, now: datetime | None = None) -> dict:
@@ -213,8 +227,13 @@ def to_markdown(result: dict) -> str:
     comes after the fence, so nothing a repository wrote can pose as advice."""
     lines = [f"# Commonbook: {clean_text(result.get('intent', ''), INTENT_MAX)}".rstrip(), ""]
     hits = result.get("hits", [])
+    advice = result.get("advice", "")
+    below = None if hits else _below_floor_line(result.get("below_floor"))
     if hits:
         lines.append(FENCE_BEGIN)
+    elif below:
+        lines.append(below)
+        advice = ""  # the floor line already says building is fine
     else:
         lines.append("No similar work found.")
     for i, raw in enumerate(hits, 1):
@@ -241,7 +260,7 @@ def to_markdown(result: dict) -> str:
             lines.append(f"   - {also}")
     if hits:
         lines.append(FENCE_END)
-    lines += ["", result.get("advice", ""), "",
-              "Then call report_outcome with reused, extended or built. "
-              "If you were only looking up what exists, no report is needed."]
+    if advice:
+        lines += ["", advice]
+    lines += ["", REPORT_NOTE]
     return "\n".join(lines) + "\n"

@@ -26,7 +26,8 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
-        c.execute("DROP TABLE IF EXISTS search_totals, searches, events, artifact_terms, artifacts, repos, cb_meta CASCADE")
+        c.execute("DROP TABLE IF EXISTS hint_signal_totals, hint_signals, search_totals, searches, events, artifact_terms, "
+                  "artifacts, repos, cb_meta CASCADE")
     s.ensure()
     yield s
     s.close()
@@ -43,7 +44,7 @@ def test_sync_search_and_incremental(store, tmp_path):
     (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
     assert store.sync(tmp_path) == {"loaded": 1, "unchanged": 0, "dropped": 0, "artifacts": 4, "failed": [], "stale": [],
-                                  "searches_pruned": 0}
+                                  "searches_pruned": 0, "signals_pruned": 0}
     assert store.sync(tmp_path)["unchanged"] == 1
 
     hits = store.search("parse a pdf invoice", k=2)
@@ -220,3 +221,79 @@ def test_a_kept_repository_keeps_its_rows_and_others_are_dropped(store, tmp_path
         assert c.execute("SELECT repo, name FROM artifacts").fetchall() == [("git.example/a/kept", "k")]
     (tmp_path / "state.json").write_text(json.dumps({"_version": 3, "repos": {}}))  # not kept any more
     assert store.sync(tmp_path)["dropped"] == 1
+
+
+# ---------- reuse signals from the hook ----------
+SESSION = "0123456789abcdef"
+TOOL = {"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh"}
+SKILL = {"repo": "git.example/acme/tools", "kind": "skill", "path": "skills/pdf"}
+
+
+def test_hint_signals_are_idempotent_and_used_implies_shown(store):
+    store.ensure()  # idempotent with the signal tables
+    assert store.record_hint_signals("shown", SESSION, [TOOL, SKILL], agent="alice") == 2
+    assert store.record_hint_signals("shown", SESSION, [TOOL], agent="alice") == 0
+    assert store.record_hint_signals("used", SESSION, [{**TOOL, "seconds": 12}], via="bash", agent="alice") == 1
+    assert store.record_hint_signals("used", SESSION, [{**TOOL, "seconds": 99}], via="read", agent="alice") == 0
+    # a used signal whose shown signal was lost still counts as shown
+    assert store.record_hint_signals("used", "fedcba9876543210", [{**SKILL, "seconds": 0}], via="skill", agent="bob") == 1
+    with store.pool.connection() as c:
+        rows = c.execute("SELECT event, agent, session, kind, via, seconds FROM hint_signals ORDER BY id").fetchall()
+    assert rows == [("shown", "alice", SESSION, "tool", None, None), ("shown", "alice", SESSION, "skill", None, None),
+                    ("used", "alice", SESSION, "tool", "bash", 12),
+                    ("used", "bob", "fedcba9876543210", "skill", "skill", 0),
+                    ("shown", "bob", "fedcba9876543210", "skill", None, None)]
+    signals = sorted(store.usage()["hint_signals"])
+    assert signals == [("alice", "shown", 2), ("alice", "used", 1), ("bob", "shown", 1), ("bob", "used", 1)]
+    report = store.hint_report(7, 10)
+    assert report["total"] == {"shown": 3, "used": 2, "ratio": 0.667}
+    assert report["agents"] == [{"agent": "alice", "shown": 2, "used": 1, "ratio": 0.5},
+                                {"agent": "bob", "shown": 1, "used": 1, "ratio": 1.0}]
+    # skills/pdf was shown to alice and to bob (implied by bob's use): more often shown, so listed first at equal use
+    assert [(r["path"], r["used"], r["shown"]) for r in report["top_used"]] == [("skills/pdf", 1, 2),
+                                                                               ("scripts/backup.sh", 1, 1)]
+
+
+def test_hint_signal_retention_keeps_usage_counts(store, tmp_path, monkeypatch):
+    store.record_hint_signals("shown", SESSION, [TOOL, SKILL], agent="alice")
+    store.record_hint_signals("used", SESSION, [{**TOOL, "seconds": 5}], via="read")
+    with store.pool.connection() as c:
+        c.execute("UPDATE hint_signals SET at = now() - interval '40 days' WHERE kind = 'tool'")
+    before = sorted(store.usage()["hint_signals"])
+    assert store.hint_report(7)["total"] == {"shown": 1, "used": 0, "ratio": 0.0}  # the tool rows are 40 days old
+    monkeypatch.setenv("COMMONBOOK_SEARCH_RETENTION_DAYS", "30")
+    _index(tmp_path, {})
+    assert store.sync(tmp_path)["signals_pruned"] == 2  # the tool's shown (alice) and used (no agent) rows
+    with store.pool.connection() as c:
+        assert c.execute("SELECT count(*) FROM hint_signals").fetchone()[0] == 1
+    assert sorted(store.usage()["hint_signals"]) == before
+    assert store.prune_hint_signals(0) == 0
+
+
+def test_every_hit_carries_a_cosine_so_the_find_floor_applies_to_keyword_hits_too(store, tmp_path):
+    """find_existing's floor reads `sim`. The store computes it from the artifact's own embedding for every fused hit,
+    whichever list (vector, keyword, rescue) brought it in, so a keyword hit is floored on its real cosine and an
+    exact name in the intent keeps it (names_exactly)."""
+    pytest.importorskip("mcp")
+    from commonbook.mcp import server as srv
+    from commonbook.search import results
+
+    rows = [
+        _row("tool", "scripts/zqxwv-relay.sh", "zqxwv-relay.sh", "Turns the kitchen lights off at night."),
+        _row("tool", "scripts/backup.sh", "backup.sh", "Back up Postgres volumes to S3 every night.", ("@ops",)),
+        _row("doc", "docs/deploy.md", "Deploying", "How we deploy services with Docker Compose."),
+    ]
+    (tmp_path / "state.json").write_text(json.dumps({"_version": 2, "repos": {"git.example/acme/tools": "a" * 40}}))
+    (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    store.sync(tmp_path)
+
+    intent = "where is zqxwv-relay.sh"
+    groups = results.find(store, intent, 3)
+    assert groups and all(isinstance(g["sim"], float) and -1.0 <= g["sim"] <= 1.0 for g in groups)
+    named = next(g for g in groups if g["name"] == "zqxwv-relay.sh")
+    # A floor above every similarity: only the hit the intent names survives.
+    floor = min(max(g["sim"] for g in groups) + 0.01, 1.0)
+    kept, best = srv.above_floor(groups, intent, floor)
+    assert [g["name"] for g in kept] == ["zqxwv-relay.sh"]
+    others = [g["sim"] for g in groups if g is not named]
+    assert best == (max(others) if others else None)

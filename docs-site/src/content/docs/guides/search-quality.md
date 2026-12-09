@@ -50,7 +50,10 @@ volumes:
 
 ## Metrics
 
-`GET /metrics` on the MCP server gives Prometheus text without a token: the latest eval scores and their age,
-artifacts per kind, and searches and outcomes per agent. It holds counts and scores only, never a search text or a
-token. Scrape it and alert when `commonbook_eval_score{metric="recall_at_5"}` drops, or when
+`GET /metrics` on the MCP server gives Prometheus text, without a token unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`
+(see [Running it for a team](../production/#metrics-and-who-can-read-it)): the latest eval scores and their age,
+artifacts per kind, searches per agent, outcomes per agent (only from agents that call the optional `report_outcome`),
+and the hook's hits shown and used per agent (`commonbook_hint_hits_total`, see
+[Claude Code](../claude-code/#was-the-hit-used)). It holds counts and scores only, never a search text or a token.
+Scrape it and alert when `commonbook_eval_score{metric="recall_at_5"}` drops, or when
 `commonbook_eval_last_run_timestamp_seconds` gets old.

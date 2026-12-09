@@ -89,7 +89,8 @@ COMMONBOOK_SYNC_INTERVAL=600
 Search texts are stored in your Postgres so you can see what agents ask. Searches older than
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default `30`) are deleted at the end of each sync cycle; `0` keeps them
 forever. Deleted searches are first added to a per-agent running total (the `search_totals` table), so the search
-counts in `/metrics` keep growing and never drop after a prune. The sync log shows how many were deleted, as
+counts in `/metrics` keep growing and never drop after a prune. The hook's reuse signals follow the same retention
+(running totals in `hint_signal_totals`). The sync log shows how many were deleted, as
 `searches_pruned` (see [The sync log](../production/#the-sync-log)). Outcomes are not pruned.
 
 ## One token per agent

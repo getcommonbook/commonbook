@@ -2,8 +2,12 @@
 """MCP server: lets a coding agent ask "does this already exist in my organisation?" before it builds.
 
 Tools:
-- find_existing   hybrid search over the index, grouped and rendered as Markdown for the agent.
-- report_outcome  records whether the agent reused, extended or built (built needs a reason), and who reported it.
+- find_existing   hybrid search over the index, grouped and rendered as Markdown for the agent. Hits whose cosine
+                  similarity to the intent is below COMMONBOOK_FIND_MIN_SIM (default 0.40, the hook's floor; 0 turns
+                  it off) are left out, unless the intent names the hit exactly (see names_exactly). When none is
+                  left, the answer says so and gives only the best similarity.
+- report_outcome  optional: records whether the agent reused, extended or built (built needs a reason), and who
+                  reported it. The Claude Code hook measures reuse itself (POST /signal), so agents are not asked to.
 
 Transports: stdio (default, for a local Claude Code) and streamable HTTP on /mcp.
 
@@ -11,17 +15,23 @@ HTTP also serves POST /hint for the Claude Code hook: {"intent": str, "k": 1..5}
 so the hook can put what already exists into the agent's context without the agent having to call a tool.
 It is logged like find_existing, with agent "<name>:hook".
 
-POST /hint takes at most HINT_BODY_MAX bytes (413 above it, also without a Content-Length header) and only
-Content-Type application/json (415 otherwise).
+POST /signal takes the hook's reuse signals: {"event": "shown"|"used", "session": 16 hex, "via": tool family (used
+only), "hits": [{"repo", "kind", "path", "seconds" (used only)}]}. Stored in hint_signals, once per event, session
+and hit (a repeat answers {"recorded": 0}). Never any text of a prompt or a tool call: the body is checked field by
+field and anything else is refused.
+
+POST /hint and POST /signal take at most HINT_BODY_MAX bytes (413 above it, also without a Content-Length header) and
+only Content-Type application/json (415 otherwise).
 
 GET /metrics (no token by default, like /healthz) gives Prometheus text: the latest retrieval eval (recall, MRR,
-share the hook shows, false alarms, age), artifacts per kind, and searches and outcomes per agent. Only counts and
-scores, never an intent or a token. The text is rendered at most once per METRICS_CACHE_SECONDS. Set
-COMMONBOOK_METRICS_TOKEN_REQUIRED=1 and /metrics needs a valid bearer token too.
+share the hook shows, false alarms, age), artifacts per kind, searches and outcomes per agent, and the hook's hits
+shown and used per agent. Only counts and scores, never an intent or a token. The text is rendered at most once per
+METRICS_CACHE_SECONDS. Set COMMONBOOK_METRICS_TOKEN_REQUIRED=1 and /metrics needs a valid bearer token too.
 
-/hint and /metrics get the Host and Origin checks the SDK only applies to /mcp (see RouteGuard): when the server
-listens on 127.0.0.1, localhost or ::1, the Host must be one of those and a browser Origin must be a loopback origin;
-on any other host a request that carries an Origin header is refused, because no browser client uses these routes.
+/hint, /signal and /metrics get the Host and Origin checks the SDK only applies to /mcp (see RouteGuard): when the
+server listens on 127.0.0.1, localhost or ::1, the Host must be one of those and a browser Origin must be a loopback
+origin; on any other host a request that carries an Origin header is refused, because no browser client uses these
+routes.
 
 HTTP auth, bearer tokens, every path except GET /healthz and GET /metrics (unless COMMONBOOK_METRICS_TOKEN_REQUIRED=1).
 A request with more than one Authorization header is always refused with 401.
@@ -44,6 +54,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -62,7 +73,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .. import __version__
-from ..db.store import KINDS, OUTCOMES, Store, check_event
+from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
 from ..search import embed, results
 
 log = logging.getLogger("commonbook.mcp")
@@ -76,6 +87,8 @@ HINT_K_MAX = 5
 HINT_SUMMARY_MAX = 160
 HINT_INTENT_MAX = 1000
 HINT_BODY_MAX = 16 * 1024  # bytes; a hint is {"intent": <=1000 chars, "k": n}
+SIGNAL_PATH = "/signal"
+SIGNAL_KEYS = frozenset({"event", "session", "via", "hits"})
 METRICS_CACHE_SECONDS = 30.0
 METRICS_TOKEN_ENV = "COMMONBOOK_METRICS_TOKEN_REQUIRED"
 TOKEN_ENV = "COMMONBOOK_MCP_TOKEN"
@@ -84,6 +97,9 @@ AGENT_ENV = "COMMONBOOK_AGENT"
 DEFAULT_AGENT = "default"  # identity of the single COMMONBOOK_MCP_TOKEN
 AGENT_SCOPE_KEY = "commonbook.agent"  # set by BearerAuth in the ASGI scope; the SDK hands the request to the tool
 K_MAX = 20
+FIND_MIN_SIM_ENV = "COMMONBOOK_FIND_MIN_SIM"
+# Cosine similarity of a hit to the intent, the same `sim` the hook filters on (its DEFAULT_MIN_SIM, evals.MIN_SIM).
+FIND_MIN_SIM_DEFAULT = 0.40
 
 Kind = Literal["skill", "mcp", "tool", "doc"]
 Outcome = Literal["reused", "extended", "built"]
@@ -95,7 +111,7 @@ INSTRUCTIONS = (
     "Commonbook indexes the skills, MCP servers, tools, scripts and docs in this organisation's git. "
     "Call find_existing at the start of a task that touches tooling: before you do steps by hand that a "
     "script, skill or runbook may already cover, and before you write a new script, skill, MCP server, CLI or "
-    "tool. When you were about to build, call report_outcome once after you decide to reuse, extend or build."
+    "tool. Reuse what fits, or extend it with its owner. report_outcome is optional."
 )
 FIND_EXISTING_DESCRIPTION = (
     "Search this organisation's git for skills, MCP servers, tools, scripts and docs that already do what you "
@@ -105,9 +121,10 @@ FIND_EXISTING_DESCRIPTION = (
     "its owner, or build your own."
 )
 REPORT_OUTCOME_DESCRIPTION = (
-    "Record what you decided after find_existing: reused (used an existing artifact as it is), extended "
-    "(added to one, or asked its owner to), or built (wrote something new). Call it once per intent, after "
-    "you have decided. For reused and extended, pass the repo, kind and path of the artifact. "
+    "Optional: record what you decided after find_existing: reused (used an existing artifact as it is), "
+    "extended (added to one, or asked its owner to), or built (wrote something new). You do not need to call it: "
+    "the Commonbook hook measures reuse by itself. If you do, call it once per intent, after you have decided. "
+    "For reused and extended, pass the repo, kind and path of the artifact. "
     "For built, a reason is required: why nothing that exists fits."
 )
 UNAVAILABLE = "Commonbook is unavailable right now: its store could not be opened. Continue without it."
@@ -132,6 +149,9 @@ class CommonbookStore(Protocol):
 
     def record_search(self, intent: str, k: int, kinds: list[str] | None, hits: list[dict], ms: int,
                       agent: str | None = None) -> int: ...
+
+    def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
+                            agent: str | None = None) -> int: ...
 
     def close(self) -> None: ...
 
@@ -166,9 +186,15 @@ class OneStore:
 
 
 def open_store() -> Store:
-    """Open the database pool and load both embedding models now, while OneStore holds its lock."""
+    """Open the database pool, create the reuse-signal tables if they are missing, and load both embedding models now,
+    while OneStore holds its lock. A failure to create the tables is logged, not fatal: searches still work, and
+    /signal and /metrics answer 503 until the sync job's next cycle creates them."""
     store = Store()
     try:
+        try:
+            store.ensure_signal_tables()
+        except Exception as e:
+            log.warning("could not create the reuse-signal tables (the next sync cycle will): %s", e)
         embed.embed_query("warm up")
     except Exception:
         store.close()
@@ -191,11 +217,83 @@ def caller_identity(ctx: Context, local_agent: str | None) -> str | None:
     return scope.get(AGENT_SCOPE_KEY) if scope is not None else None
 
 
-def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None) -> MCPServer:
+def find_min_sim(raw: str | None = None) -> float:
+    """COMMONBOOK_FIND_MIN_SIM (or `raw`): the lowest cosine similarity a find_existing hit needs. Unset or blank is
+    FIND_MIN_SIM_DEFAULT; 0 turns the floor off. Anything but a number from 0 to 1 is logged as a warning and the
+    default is used, so a typo cannot take the server down or let every weak hit through."""
+    value = os.environ.get(FIND_MIN_SIM_ENV) if raw is None else raw
+    text = (value or "").strip()
+    if not text:
+        return FIND_MIN_SIM_DEFAULT
+    try:
+        floor = float(text)
+    except ValueError:
+        floor = math.nan
+    if not (math.isfinite(floor) and 0 <= floor <= 1):
+        log.warning("%s must be a number from 0 to 1 (0 turns the floor off), not %r; using %s",
+                    FIND_MIN_SIM_ENV, text[:40], FIND_MIN_SIM_DEFAULT)
+        return FIND_MIN_SIM_DEFAULT
+    return floor
+
+
+def _similarity(hit: dict) -> float | None:
+    """The hit's cosine similarity, or None when it has none (missing, not a number, NaN or infinite)."""
+    sim = hit.get("sim")
+    if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(sim):
+        return None
+    return float(sim)
+
+
+# An identifier-like name: no whitespace, and at least one '-', '_', '.' or digit ("talk.sh", "netbox-sync",
+# "pdf_tools", "s3sync"). A plain word ("backup", "Usage") or a title ("Getting started") is too common to count.
+_IDENTIFIER_NAME = re.compile(r"[\w.-]*[-_.\d][\w.-]*")
+
+
+def names_exactly(hit: dict, intent: str) -> bool:
+    """True when the intent contains the hit's identifier-like name as a whole term ("is there a talk.sh?" names
+    talk.sh, "my-talk.sh" and "talk.shell" do not). Such a hit is the one the agent asked about, however low its
+    cosine similarity; dropping it would tell the agent to build what it just named."""
+    name = hit.get("name")
+    if not isinstance(name, str):
+        return False
+    name = name.strip().casefold()
+    if len(name) < 3 or not _IDENTIFIER_NAME.fullmatch(name):
+        return False
+    # Before the name: no word character, '-' or '.'; after it: no word character or '-', and no '.' that goes on
+    # with a word character (a sentence may end right after the name).
+    term = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)")
+    return term.search(intent.casefold()) is not None
+
+
+def above_floor(groups: list[dict], intent: str, min_sim: float) -> tuple[list[dict], float | None]:
+    """(kept, best_below): the groups at or above `min_sim` in their order, and the best similarity among the ones
+    left out (None when none was left out).
+
+    The floor reads the same `sim` as the hook: the cosine similarity between the intent and the artifact, which the
+    store computes for every hit, also for one that only the keyword list found or that the rescue lifted. Two
+    exceptions keep a hit: one without a usable `sim` (the hook counts that as close too) and one whose name the
+    intent contains exactly (names_exactly). A floor of 0 or less keeps everything."""
+    if min_sim <= 0:
+        return list(groups), None
+    kept: list[dict] = []
+    best_below: float | None = None
+    for g in groups:
+        sim = _similarity(g)
+        if sim is None or sim >= min_sim or names_exactly(g, intent):
+            kept.append(g)
+        else:
+            best_below = sim if best_below is None else max(best_below, sim)
+    return kept, best_below
+
+
+def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None,
+                 min_sim: float | None = None) -> MCPServer:
     """The MCP server with both tools and the health route.
 
-    `get_store` returns the process's one store; `local_agent` is the identity for stdio (COMMONBOOK_AGENT).
+    `get_store` returns the process's one store; `local_agent` is the identity for stdio (COMMONBOOK_AGENT);
+    `min_sim` is find_existing's similarity floor (None: COMMONBOOK_FIND_MIN_SIM, read once here).
     """
+    floor = find_min_sim() if min_sim is None else min_sim
     server = MCPServer(name="commonbook", title="Commonbook", version=__version__, instructions=INSTRUCTIONS)
 
     @server.tool(
@@ -216,13 +314,16 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         wanted = list(dict.fromkeys(kinds)) if kinds else None
         started = time.monotonic()
         store = get_store()
-        groups = results.find(store, intent, k, wanted)
+        groups, best_below = above_floor(results.find(store, intent, k, wanted), intent, floor)
         ms = round((time.monotonic() - started) * 1000)
         try:  # the log is for us; the agent gets its answer even when writing it fails
             store.record_search(intent, k, wanted, groups, ms, agent=caller_identity(ctx, local_agent))
         except Exception as e:
             log.warning("could not record a search: %s", e)
-        text = results.to_markdown(results.present(groups, intent))
+        result = results.present(groups, intent)
+        if not groups and best_below is not None:
+            result["below_floor"] = {"best": best_below, "floor": floor}
+        text = results.to_markdown(result)
         if not isinstance(text, str):
             raise TypeError(f"results.to_markdown returned {type(text).__name__}, not str")
         return f"{QUOTED_NOTICE}\n{text}"
@@ -271,22 +372,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
     @server.custom_route(HINT_PATH, methods=["POST"], include_in_schema=False)
     async def hint(request: Request) -> Response:
-        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
-        declared = request.headers.get("content-length")
-        if declared is not None:
-            if not declared.isascii() or not declared.isdigit():
-                return JSONResponse({"error": "invalid Content-Length"}, status_code=400)
-            if int(declared) > HINT_BODY_MAX:
-                return JSONResponse({"error": f"body is larger than {HINT_BODY_MAX} bytes"}, status_code=413)
-        raw = await _read_capped(request, HINT_BODY_MAX)  # a body without Content-Length is capped as it streams in
-        if raw is None:
-            return JSONResponse({"error": f"body is larger than {HINT_BODY_MAX} bytes"}, status_code=413)
-        try:
-            body = json.loads(raw)
-        except (ValueError, RecursionError):  # ValueError covers bad UTF-8 and bad JSON; deep nesting recurses
-            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+        body, refusal = await _json_body(request, HINT_BODY_MAX)
+        if refusal is not None:
+            return refusal
         intent = body.get("intent") if isinstance(body, dict) else None
         k = body.get("k", 3) if isinstance(body, dict) else None
         if not isinstance(intent, str) or not intent.strip():
@@ -301,7 +389,67 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
         return JSONResponse({"notice": QUOTED_NOTICE, "hits": [hint_hit(g) for g in groups]})
 
+    @server.custom_route(SIGNAL_PATH, methods=["POST"], include_in_schema=False)
+    async def signal(request: Request) -> Response:
+        body, refusal = await _json_body(request, HINT_BODY_MAX)
+        if refusal is not None:
+            return refusal
+        try:
+            event, session, via, hits = parse_signal(body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        agent = request.scope.get(AGENT_SCOPE_KEY) or local_agent
+        try:
+            recorded = await run_in_threadpool(_record_signal, get_store, event, session, hits, via, agent)
+        except ToolError:
+            return JSONResponse({"error": UNAVAILABLE}, status_code=503)
+        return JSONResponse({"recorded": recorded})
+
     return server
+
+
+async def _json_body(request: Request, limit: int) -> tuple[object, Response | None]:
+    """The parsed JSON body, or a refusal: 415 for another Content-Type, 413 above `limit` bytes (with or without a
+    Content-Length header), 400 for a bad Content-Length or a body that is not JSON."""
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "application/json":
+        return None, JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        if not declared.isascii() or not declared.isdigit():
+            return None, JSONResponse({"error": "invalid Content-Length"}, status_code=400)
+        if int(declared) > limit:
+            return None, JSONResponse({"error": f"body is larger than {limit} bytes"}, status_code=413)
+    raw = await _read_capped(request, limit)  # a body without Content-Length is capped as it streams in
+    if raw is None:
+        return None, JSONResponse({"error": f"body is larger than {limit} bytes"}, status_code=413)
+    try:
+        return json.loads(raw), None
+    except (ValueError, RecursionError):  # ValueError covers bad UTF-8 and bad JSON; deep nesting recurses
+        return None, JSONResponse({"error": "body must be JSON"}, status_code=400)
+
+
+def parse_signal(body: object) -> tuple[str, str, str | None, list[dict]]:
+    """(event, session, via, hits) of a POST /signal body, or ValueError. Only the four known fields are accepted,
+    so no text of a prompt or tool call can ride along; check_signal validates each one."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    if not set(body) <= SIGNAL_KEYS:
+        raise ValueError(f"unknown field; allowed: {', '.join(sorted(SIGNAL_KEYS))}")
+    event, session, via, hits = body.get("event"), body.get("session"), body.get("via"), body.get("hits")
+    return event, session, via, check_signal(event, session, hits, via)
+
+
+def _record_signal(get_store: Callable[[], CommonbookStore], event: str, session: str, hits: list[dict],
+                   via: str | None, agent: str | None) -> int:
+    """Store one signal. ToolError when the store cannot be opened or the write fails: the hook gets 503 and drops
+    it."""
+    store = get_store()
+    try:
+        return store.record_hint_signals(event, session, hits, via=via, agent=agent)
+    except Exception as e:
+        log.warning("could not record a reuse signal: %s", e)
+        raise ToolError(UNAVAILABLE) from e
 
 
 async def _read_capped(request: Request, limit: int) -> bytes | None:
@@ -381,6 +529,9 @@ def _metrics_text(get_store: Callable[[], CommonbookStore]) -> str:
     metric("commonbook_searches_total", "counter", "Searches per agent, via the hook or the find_existing tool.", searches)
     metric("commonbook_outcomes_total", "counter", "report_outcome calls per agent and outcome.",
            [({"agent": a or "unknown", "outcome": o}, n) for a, o, n in sorted(usage["outcomes"])])
+    metric("commonbook_hint_hits_total", "counter",
+           "Hits the hook showed (event=shown) and hits the agent then used (event=used), once per hit per session.",
+           [({"agent": a or "unknown", "event": e}, n) for a, e, n in sorted(usage["hint_signals"])])
     if last:
         r = last["report"]
         metric("commonbook_eval_last_run_timestamp_seconds", "gauge", "When the latest retrieval eval ran.",
@@ -551,7 +702,7 @@ def _matches(value: str, allowed: Sequence[str]) -> bool:
 
 
 class RouteGuard:
-    """ASGI wrapper: Host and Origin checks for /hint and /metrics.
+    """ASGI wrapper: Host and Origin checks for /hint, /signal and /metrics.
 
     The SDK's DNS-rebinding protection covers /mcp only, and only when the server is bound to loopback. These custom
     routes get the same rule: bound to loopback, the Host must be a loopback name and an Origin header must be a
@@ -560,7 +711,8 @@ class RouteGuard:
     Other paths pass through; /healthz answers "ok" and nothing else.
     """
 
-    def __init__(self, app: ASGIApp, host: str, guarded: frozenset[str] = frozenset({HINT_PATH, METRICS_PATH})):
+    def __init__(self, app: ASGIApp, host: str,
+                 guarded: frozenset[str] = frozenset({HINT_PATH, SIGNAL_PATH, METRICS_PATH})):
         self.app = app
         self.loopback = may_run_tokenless(host)
         self.guarded = guarded

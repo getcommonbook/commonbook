@@ -2,6 +2,14 @@
 title: First search
 description: Search the index from the command line, then connect Claude Code.
 ---
+## What you need
+
+- `jq` and `python3` on the machine where you run the Claude Code step below. `integrations/claude-code/install.sh`
+  stops with an error without `jq`, and the hook runs as `python3`. On Debian and Ubuntu:
+  `sudo apt install jq python3`.
+- The commands on this page run from the `commonbook` directory (where `.env` and `compose.yaml` are), unless they
+  say otherwise.
+
 ## From the command line
 
 Run a search in a one-off container with the same settings as the sync:
@@ -10,14 +18,24 @@ Run a search in a one-off container with the same settings as the sync:
 docker compose run --rm --no-deps sync commonbook-search "parse a pdf invoice"
 ```
 
-You get the closest skills, tools, MCP servers and docs, each with its repository, path and owner. Try a sentence
-about something you know exists in your repositories.
+You get the closest skills, tools, MCP servers and docs, each with its repository, path and owner. Ask about
+something you know exists in your repositories: a script, a runbook or a skill of your own.
+
+:::caution
+With a small index (a handful of repositories), the closest hits can look odd. The command line search and
+`find_existing` always return the closest items they have, even when none of them fits; they do not say "nothing
+found". The example sentence above may therefore return unrelated documents on your index. This is normal: judge the
+search with a question you know the answer to. (The Claude Code hook is stricter: it hides hits below a similarity
+of 0.40 by default, see [Claude Code](../../guides/claude-code/).)
+:::
 
 ## From Claude Code
 
-Write the server token to a file that only you can read, then run the installer from the repository:
+Write the server token to a file that only you can read, then run the installer from the repository. The first
+line only works from the `commonbook` directory, because it reads `.env` there:
 
 ```sh
+cd commonbook      # the directory with .env; skip if you are already there
 umask 077 && grep '^COMMONBOOK_MCP_TOKEN=' .env | cut -d= -f2- > ~/.commonbook.token
 integrations/claude-code/install.sh --url http://127.0.0.1:8080/mcp --token-file ~/.commonbook.token
 ```

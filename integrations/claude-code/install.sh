@@ -33,7 +33,7 @@ Options:
   --allow-insecure-http
                       accept a non-loopback http:// URL anyway (the token then crosses the network in clear text)
   --dry-run           show what would change, change nothing
-  --uninstall         remove the hook entries, hook file, skill copy and MCP server
+  --uninstall         remove the hook entries, hook file, hook state, skill copy and MCP server
   -h, --help          this text
 
 Target directory: ${CLAUDE_CONFIG_DIR:-$HOME/.claude}
@@ -148,6 +148,9 @@ SETTINGS="$CFG/settings.json"
 HOOK_CMD="python3 \"$DST_HOOK\""
 MCP_MARKER="$CFG/commonbook/.mcp-added-by-installer"
 HINT_CONFIG="$CFG/commonbook/hint.json"
+STATE_DIR="$CFG/commonbook/state"  # the hook's per-session list of hits it showed (reuse signals)
+PRE_MATCHER="Write|Bash|ExitPlanMode"
+POST_MATCHER="Read|Bash|Skill|WebFetch|mcp__.*"
 MCP_JSON_FILE="$CFG/commonbook/mcp-add.json"
 
 # Octal permission bits of a file (GNU stat, then BSD stat).
@@ -171,10 +174,11 @@ JQ_INSTALL="$JQ_COMMON"'
 def present(ev): any((.hooks[ev]? // [])[]?; any((.hooks? // [])[]?; ours));
 def add(ev; entry): if present(ev) then . else .hooks[ev] = ((.hooks[ev]? // []) + [entry]) end;
 add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
-| add("PreToolUse"; {matcher: "Write|Bash|ExitPlanMode", hooks: [{type: "command", command: $cmd, timeout: 5}]})
+| add("PreToolUse"; {matcher: $pre, hooks: [{type: "command", command: $cmd, timeout: 5}]})
+| add("PostToolUse"; {matcher: $post, hooks: [{type: "command", command: $cmd, timeout: 5}]})
 # Upgrade: an entry of ours (only our command in it) from an older install gets the current matcher.
-| .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours))
-                            then .matcher = "Write|Bash|ExitPlanMode" else . end)
+| .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $pre else . end)
+| .hooks.PostToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $post else . end)
 '
 
 JQ_UNINSTALL="$JQ_COMMON"'
@@ -430,6 +434,16 @@ uninstall_hint_config() {
   note_change "hint: $PREFIX remove $HINT_CONFIG"
 }
 
+uninstall_state() {
+  if [ -L "$STATE_DIR" ]; then
+    note_info "state: $STATE_DIR is a symlink, left alone"
+    return
+  fi
+  [ -d "$STATE_DIR" ] || return 0
+  if [ "$DRY" -eq 0 ]; then rm -rf "$STATE_DIR"; fi
+  note_change "state: $PREFIX remove $STATE_DIR"
+}
+
 uninstall_mcp() {
   if [ -f "$MCP_JSON_FILE" ]; then
     if [ "$DRY" -eq 0 ]; then rm -f "$MCP_JSON_FILE"; fi
@@ -470,6 +484,7 @@ cleanup_dirs() {
 if [ "$UNINSTALL" -eq 1 ]; then
   uninstall_skill
   uninstall_hint_config
+  uninstall_state
   uninstall_hook
   if settings_has_ours; then
     if apply_settings "$JQ_UNINSTALL"; then
@@ -483,8 +498,8 @@ else
   install_skill
   install_hook
   install_hint_config
-  if apply_settings --arg cmd "$HOOK_CMD" "$JQ_INSTALL"; then
-    note_change "settings: $PREFIX add UserPromptSubmit and PreToolUse(Write|Bash|ExitPlanMode) hooks in $SETTINGS"
+  if apply_settings --arg cmd "$HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
+    note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER) and PostToolUse($POST_MATCHER) hooks in $SETTINGS"
   fi
   install_mcp
 fi

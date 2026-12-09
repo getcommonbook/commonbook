@@ -110,6 +110,9 @@ def test_fresh_install(env):
     assert s["hooks"]["PreToolUse"] == [
         {"matcher": "Write|Bash|ExitPlanMode", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
     ]
+    assert s["hooks"]["PostToolUse"] == [
+        {"matcher": "Read|Bash|Skill|WebFetch|mcp__.*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+    ]
     assert not list(cfg.glob("settings.json.bak-commonbook-*")), "no backup when there was no settings.json"
     assert not list(cfg.glob(".settings.json.commonbook.*")), "temp file left behind"
 
@@ -128,7 +131,7 @@ def test_second_run_is_idempotent(env):
     assert sorted(p.name for p in cfg.glob("settings.json.bak-commonbook-*")) == baks
     assert sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*")) == tree
     assert "nothing to change" in r.stdout
-    assert len(hook_commands(load(cfg))) == 2
+    assert len(hook_commands(load(cfg))) == 3
 
 
 def test_existing_hooks_and_keys_preserved_with_backup(env):
@@ -154,7 +157,7 @@ def test_existing_hooks_and_keys_preserved_with_backup(env):
     assert s["hooks"]["PreToolUse"][0] == original["hooks"]["PreToolUse"][0]
     assert len(s["hooks"]["UserPromptSubmit"]) == 2
     assert len(s["hooks"]["PreToolUse"]) == 2
-    assert len(hook_commands(s)) == 2
+    assert len(hook_commands(s)) == 3
 
     baks = list(cfg.glob("settings.json.bak-commonbook-*"))
     assert len(baks) == 1
@@ -354,7 +357,7 @@ def test_hook_path_with_spaces_is_quoted(env, tmp_path):
     env["env"]["CLAUDE_CONFIG_DIR"] = str(spaced)
     assert run(env).returncode == 0
     cmds = hook_commands(load(spaced))
-    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 2
+    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 3
     # the command must survive a shell: python3 receives the path as one argument
     out = subprocess.run(cmds[0].replace("python3", "printf '%s\\n'", 1), shell=True,
                          capture_output=True, text=True)
@@ -371,7 +374,7 @@ def test_settings_symlink_is_written_through(env, tmp_path):
     assert run(env).returncode == 0
     assert (cfg / "settings.json").is_symlink()
     assert json.loads(real.read_text())["model"] == "opus"
-    assert len(hook_commands(json.loads(real.read_text()))) == 2
+    assert len(hook_commands(json.loads(real.read_text()))) == 3
 
     assert run(env, "--uninstall").returncode == 0
     assert (cfg / "settings.json").is_symlink()
@@ -609,3 +612,76 @@ def test_clean_loopback_urls_are_accepted_over_http(env, url):
     r = run(env, "--url", url, "--token-file", str(env["token_file"]))
     assert r.returncode == 0, r.stderr
     assert "clear text" not in r.stderr
+
+
+# --- PostToolUse (reuse signals) and the hook's state folder --------------------------------------------------------
+
+POST = "Read|Bash|Skill|WebFetch|mcp__.*"
+
+
+def test_upgrade_adds_post_tool_use_and_fixes_an_old_matcher(env):
+    cfg = env["cfg"]
+    hook = cfg / "commonbook" / "hooks" / "commonbook_hint.py"
+    cmd = f'python3 "{hook}"'
+    old = {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+                     "PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+                     "PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]}]}}
+    (cfg / "settings.json").write_text(json.dumps(old))
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    s = load(cfg)
+    assert s["hooks"]["PreToolUse"][0]["matcher"] == "Write|Bash|ExitPlanMode"
+    assert s["hooks"]["PostToolUse"] == [
+        {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]},
+        {"matcher": POST, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]},
+    ]
+    assert "PostToolUse(" in r.stdout
+
+
+def test_an_old_post_tool_use_entry_of_ours_gets_the_current_matcher(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    s = load(cfg)
+    s["hooks"]["PostToolUse"][0]["matcher"] = "Read"
+    (cfg / "settings.json").write_text(json.dumps(s))
+    assert run(env).returncode == 0
+    assert load(cfg)["hooks"]["PostToolUse"][0]["matcher"] == POST
+    assert len(load(cfg)["hooks"]["PostToolUse"]) == 1
+
+
+def test_uninstall_removes_post_tool_use_and_the_state_folder(env):
+    cfg = env["cfg"]
+    (cfg / "settings.json").write_text(json.dumps(
+        {"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+    assert run(env).returncode == 0
+    state = cfg / "commonbook" / "state"
+    state.mkdir(mode=0o700)
+    (state / "session-1.json").write_text("{}")
+    r = run(env, "--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert load(cfg) == {"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]}]}}
+    assert not state.exists() and not (cfg / "commonbook").exists()
+    assert "state: did remove" in r.stdout
+
+
+def test_uninstall_leaves_a_symlinked_state_folder_alone(env, tmp_path):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep.json").write_text("{}")
+    (cfg / "commonbook" / "state").symlink_to(elsewhere)
+    r = run(env, "--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert (elsewhere / "keep.json").is_file()
+    assert "is a symlink, left alone" in r.stdout
+
+
+def test_dry_run_uninstall_keeps_the_state_folder(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    state = cfg / "commonbook" / "state"
+    state.mkdir()
+    r = run(env, "--uninstall", "--dry-run")
+    assert r.returncode == 0 and "state: would remove" in r.stdout
+    assert state.is_dir()

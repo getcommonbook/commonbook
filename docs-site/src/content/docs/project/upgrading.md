@@ -2,6 +2,14 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## Reuse signals
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook: it installs the new hook script and
+registers a `PostToolUse` hook (matcher `Read|Bash|Skill|WebFetch|mcp__.*`) next to the existing two. Until then the
+old hook keeps working and sends no signals. The MCP server creates the `hint_signals` and `hint_signal_totals` tables
+when it first opens the database (and the sync job on its next cycle). What the signals hold is in
+[Claude Code](../../guides/claude-code/#what-is-stored).
+
 ## From a version before index format 3
 
 The security release changes the index format to version 3. Nothing to do by hand, but expect this on the first

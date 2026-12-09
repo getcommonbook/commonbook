@@ -5,6 +5,46 @@
 Upgrade note: the index format is now 3, so the first sync after the upgrade does **one full reindex** of every
 repository. See `docs-site/src/content/docs/project/upgrading.md`.
 
+- `find_existing` has a relevance floor: `COMMONBOOK_FIND_MIN_SIM` (default 0.40, the same cosine similarity as the
+  hook's `COMMONBOOK_HINT_MIN_SIM`; `0` switches it off). Hits below it are not returned, and when nothing passes the
+  answer says so explicitly and names the best score, so a weak match no longer looks like an answer. Fewer than `k`
+  results can come back.
+- The hook no longer asks agents to call `report_outcome`. The tool stays and is optional. It got no real call in 180
+  searches on the reference install; reuse is measured by the hook's shown/used signals (`POST /signal`,
+  `commonbook-report`, `commonbook_hint_hits_total`).
+- Docs, privacy: the Claude Code guide now opens with "What leaves your machine": the first 1000 characters of each task
+  prompt (code blocks removed), the token name, what the server stores and for how long, and how to turn each part off
+  or shorten retention (`COMMONBOOK_HINT=0`, install without `--url`, `COMMONBOOK_HINT_SIGNALS=0`,
+  `COMMONBOOK_SEARCH_RETENTION_DAYS`). README and SECURITY.md say the same in short. The hook does not scan prompts
+  for secrets; this is now stated.
+- Docs, `/metrics`: when the server is reachable beyond localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block
+  `/metrics` at the proxy. The guides, the environment and MCP references and SECURITY.md say what it reveals: agent
+  names with their search, outcome and hook hit counts, artifacts per kind and eval scores, never a search text.
+- Docs, tone: Commonbook no longer claims a measured saving. How it works, the README and the home page describe reuse
+  as what the tool is designed for, and point to shown/used as the way a team checks it on its own work. Corrected
+  `COMMONBOOK_AGENT` (identity for searches too, not only outcomes) and a dead "retention above" reference in
+  SECURITY.md.
+- Docs: the install guide now covers a clean Debian or Ubuntu machine (packages for Docker, Compose, buildx and git,
+  the `docker` group, `chmod 600 .env`), uses measured build, sync, size and memory figures, shows the real sync log
+  line and how to stop `logs -f`, and names `jq` and `python3` as requirements of the Claude Code step. New: a curl
+  example for `find_existing` and `/hint` in the MCP reference, a note on odd hits from a small index, and what
+  `db.artifacts` in the sync log means (written in this cycle, not the total).
+- Reuse signals: the Claude Code hook now tells the server which hits it showed and which of them the agent then
+  used, without the agent calling `report_outcome`. The hook remembers the hits it showed per session in
+  `~/.claude/commonbook/state/<session>.json` (mode 600, at most 20 hits, 24 hours) and, on a new `PostToolUse` hook
+  (matcher `Read|Bash|Skill|WebFetch|mcp__.*`), reports a hit as used when a tool call refers to it by a
+  repository-qualified path, its URL, its skill or MCP server name, or a distinctive script name. Only the hit's
+  repo, kind and path, a 16-character sha256 prefix of the session id, the tool family and the seconds since it was
+  shown are sent: never the prompt, the tool input or its output. `COMMONBOOK_HINT_SIGNALS=0` switches the signals
+  off and keeps the hints. Re-run `integrations/claude-code/install.sh` to register the new hook.
+- `POST /signal`: the endpoint for those signals, with the same token, Host/Origin checks and 16 KiB /
+  `application/json` limits as `/hint`; any field outside the fixed shape is refused. Stored in the new
+  `hint_signals` table, once per event, session and hit; signals follow `COMMONBOOK_SEARCH_RETENTION_DAYS` and pruned
+  ones stay counted in `hint_signal_totals`. The sync log reports `signals_pruned`.
+- `/metrics`: `commonbook_hint_hits_total{agent, event="shown"|"used"}`, so a dashboard can show used/shown per agent.
+- `commonbook-report [--days 7] [--top 10] [--json]`: hits shown and used per agent and in total, and the most used
+  artifacts.
+- The hook imports `urllib.request` only when it sends a request (about 25 ms less on every hooked tool call).
 - Docs: no paid consultancy is offered; support is community support only. Contact is commonbook@rutjes.online.
   Donations go through Buy Me a Coffee (https://buymeacoffee.com/basjes).
 - Symlinks in repositories are ignored (`core.symlinks=false`); text fields are cleaned before indexing.

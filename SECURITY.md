@@ -33,6 +33,10 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
 - **Static bearer tokens, no rate limiting.** Use long random tokens (`openssl rand -hex 32`); the server refuses
   shorter ones. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond one host, a firewall
   rule or rate limit. Revoking a token means removing it from the configuration and restarting the server.
+- **`/metrics` is open by default.** `GET /metrics` needs no token unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`. It
+  shows counts and scores, never a search text, but it names your agents (token names) with how much each searches
+  and how many hook hits were shown and used. The default bind is `127.0.0.1`. When the server is reachable beyond
+  localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block `/metrics` at the proxy.
 - **Every token sees all indexed metadata.** There is no per-agent or per-team scoping. Any valid token can search
   everything the sync job indexed: names, summaries, paths and owners of the work in every repository you list. Index
   only what every holder of a token may know exists. Per-agent tokens give you attribution and revocation, not
@@ -48,6 +52,22 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
 - **The skill gate is a lint, not a security boundary.** `skill-gate` checks that a skill is findable and well formed.
   It does not stop a determined author, and it does not scan skills for malicious content.
+
+## What the Claude Code hook sends
+
+On every task prompt of four words or more the hook sends the first 1000 characters of the prompt (fenced code
+blocks removed) to `POST /hint`, with your bearer token, which names the agent. The hook does not scan that text for
+secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits) and deletes it after
+`COMMONBOOK_SEARCH_RETENTION_DAYS` days: default 30, `0` keeps it forever, `1` is the shortest. Anyone who can read the
+database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or `install.sh --uninstall`. Without a
+`hint.json` (install without `--url`) it calls no server and shows only the plain hint. For reuse signals (`POST /signal`) it sends only the id of each hit it showed or that the agent
+used (repository, kind, path), a 16-character sha256 prefix of the Claude Code session id, the tool family (`read`,
+`bash`, `skill`, `webfetch`, `mcp` or `other`) and the seconds between showing and use. It never sends the tool's
+input or output, file contents, paths outside the hit, or the session id itself, and the server refuses any field
+outside that shape. Locally the hook keeps the hits it showed per session in `~/.claude/commonbook/state/` (mode
+600, at most 20 hits, deleted after 24 hours); those are the same names, paths and links the agent already saw.
+`COMMONBOOK_HINT_SIGNALS=0` turns the signals and the state file off. More in the docs:
+`docs-site/src/content/docs/guides/claude-code.md`, section "What leaves your machine".
 
 ## Image scanning in CI
 

@@ -16,6 +16,7 @@ commonbook-search = "commonbook.cli:search"
 commonbook-mcp = "commonbook.mcp.server:main"
 commonbook-sync = "commonbook.sync:main"
 commonbook-eval = "commonbook.cli:eval_"
+commonbook-report = "commonbook.cli:report"
 
 [project.optional-dependencies]
 # Store and search: embeddings on CPU and Postgres. Needs glibc (onnxruntime has no musl wheels).

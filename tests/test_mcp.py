@@ -53,6 +53,18 @@ class FakeStore:
         self.logged.append(dict(intent=intent, k=k, kinds=kinds, hits=hits, ms=ms, agent=agent))
         return len(self.logged)
 
+    def record_hint_signals(self, event, session, hits, via=None, agent=None):
+        if getattr(self, "fail_signal", False):
+            raise RuntimeError("db down")
+        hits = store_mod.check_signal(event, session, hits, via)
+        self.signals = getattr(self, "signals", [])
+        before = len(self.signals)
+        for h in hits:
+            row = (event, session, h["repo"], h["kind"], h["path"])
+            if row not in [s[:5] for s in self.signals]:
+                self.signals.append(row + (via, h.get("seconds"), agent))
+        return len(self.signals) - before
+
     def close(self):
         self.closed = True
 
@@ -94,6 +106,8 @@ async def test_tools_registered_with_when_to_call_descriptions():
     find, report = tools["find_existing"], tools["report_outcome"]
     assert "before you write a new script, skill, MCP server, CLI or tool" in find.description
     assert "after find_existing" in report.description and "once per intent" in report.description
+    assert report.description.startswith("Optional:") and "measures reuse by itself" in report.description
+    assert "report_outcome is optional" in srv.INSTRUCTIONS and "call report_outcome once" not in srv.INSTRUCTIONS
     for d in (find.description, report.description, srv.INSTRUCTIONS):
         assert not [w for w in BANNED if w in d.lower()], d
 
@@ -728,7 +742,8 @@ class MetricsStore(FakeStore):
     def usage(self):
         return {"artifacts": {"tool": 165, "skill": 75},
                 "searches": {"alice": 3, "alice:hook": 9, "bob:hook": 1, "": 2},
-                "outcomes": [("alice", "reused", 2), ("", "built", 1)]}
+                "outcomes": [("alice", "reused", 2), ("", "built", 1)],
+                "hint_signals": [("alice", "shown", 12), ("alice", "used", 3), ("", "shown", 1)]}
 
     def last_eval(self):
         return self._last
@@ -753,6 +768,10 @@ def test_metrics_needs_no_token_and_carries_scores_and_usage():
     assert 'commonbook_outcomes_total{agent="unknown",outcome="built"} 1' in text
     assert 'commonbook_artifacts{kind="tool"} 165' in text
     assert "# TYPE commonbook_searches_total counter" in text
+    assert 'commonbook_hint_hits_total{agent="alice",event="shown"} 12' in text
+    assert 'commonbook_hint_hits_total{agent="alice",event="used"} 3' in text
+    assert 'commonbook_hint_hits_total{agent="unknown",event="shown"} 1' in text
+    assert "# TYPE commonbook_hint_hits_total counter" in text
 
 
 def test_metrics_before_the_first_eval_has_no_eval_series():
@@ -856,7 +875,7 @@ def test_hint_json_content_types_are_accepted(content_type):
 
 
 # Host / Origin on the custom routes
-@pytest.mark.parametrize("path, method", [("/hint", "POST"), ("/metrics", "GET")])
+@pytest.mark.parametrize("path, method", [("/hint", "POST"), ("/signal", "POST"), ("/metrics", "GET")])
 @pytest.mark.parametrize("origin", ["https://evil.example", "http://evil.example:8080", "null", "http://localhost.evil.example"])
 def test_bad_origin_is_refused_on_custom_routes_when_bound_to_loopback(path, method, origin):
     st = MetricsStore(hits=HINT_HITS)
@@ -1089,3 +1108,463 @@ def test_hint_with_nul_in_the_intent_is_logged():
                         headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200, r.text
     assert len(pool.executed) == 1 and pool.executed[0][1][1] == "find the backup script"
+
+
+# ---------- POST /signal (reuse signals from the hook) ----------
+SESSION = "0123456789abcdef"
+SHOWN = {"event": "shown", "session": SESSION,
+         "hits": [{"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh"},
+                  {"repo": "git.example/acme/tools", "kind": "skill", "path": "skills/pdf"}]}
+USED = {"event": "used", "session": SESSION, "via": "bash",
+        "hits": [{"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh", "seconds": 42}]}
+
+
+def test_signal_records_shown_and_used_with_the_token_name():
+    st = FakeStore()
+    with TestClient(_hint_app(st)) as client:
+        r1 = client.post("/signal", json=SHOWN, headers=AUTH_ALICE)
+        r2 = client.post("/signal", json=USED, headers=AUTH_ALICE)
+    assert (r1.status_code, r1.json()) == (200, {"recorded": 2})
+    assert (r2.status_code, r2.json()) == (200, {"recorded": 1})
+    assert st.signals[0] == ("shown", SESSION, "git.example/acme/tools", "tool", "scripts/backup.sh", None, None, "alice")
+    assert st.signals[-1] == ("used", SESSION, "git.example/acme/tools", "tool", "scripts/backup.sh", "bash", 42, "alice")
+
+
+def test_signal_is_idempotent_per_session_and_hit():
+    st = FakeStore()
+    with TestClient(_hint_app(st)) as client:
+        assert client.post("/signal", json=USED, headers=AUTH_ALICE).json() == {"recorded": 1}
+        assert client.post("/signal", json=USED, headers=AUTH_ALICE).json() == {"recorded": 0}
+        other = dict(USED, session="fedcba9876543210")
+        assert client.post("/signal", json=other, headers=AUTH_ALICE).json() == {"recorded": 1}
+
+
+def test_signal_needs_the_token():
+    st = FakeStore()
+    with TestClient(_hint_app(st)) as client:
+        assert client.post("/signal", json=USED).status_code == 401
+        assert client.post("/signal", json=USED, headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert getattr(st, "signals", []) == []
+
+
+def _hit(**kw):
+    return {"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh", "seconds": 1, **kw}
+
+
+@pytest.mark.parametrize("body", [
+    None, [], "used", {},
+    {**USED, "prompt": "the user's prompt"},  # no other field may ride along
+    {**USED, "tool_input": {"command": "cat /etc/passwd"}},
+    {**USED, "event": "reused"}, {**USED, "event": None},
+    {**USED, "session": "0123456789ABCDEF"}, {**USED, "session": "0123456789abcde"}, {**USED, "session": "../../x"},
+    {**USED, "session": 123}, {**USED, "via": "write"}, {k: v for k, v in USED.items() if k != "via"},
+    {**SHOWN, "via": "read"},
+    {**USED, "hits": []}, {**USED, "hits": [_hit()] * 6}, {**USED, "hits": {"repo": "x"}},
+    {**USED, "hits": [_hit(kind="script")]}, {**USED, "hits": [_hit(repo="")]}, {**USED, "hits": [_hit(path=" x")]},
+    {**USED, "hits": [_hit(path="a\nb")]}, {**USED, "hits": [_hit(repo="r\x00")]}, {**USED, "hits": [_hit(path="p" * 1001)]},
+    {**USED, "hits": [_hit(seconds=-1)]}, {**USED, "hits": [_hit(seconds=8 * 24 * 3600)]},
+    {**USED, "hits": [_hit(seconds=True)]}, {**USED, "hits": [_hit(seconds="5")]},
+    {**USED, "hits": [{k: v for k, v in _hit().items() if k != "seconds"}]},
+    {**USED, "hits": [_hit(summary="text")]}, {**SHOWN, "hits": [_hit()]},
+])
+def test_signal_rejects_anything_but_the_exact_shape(body):
+    st = FakeStore()
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/signal", content=json.dumps(body) if body is not None else "not json", headers=JSON_HEADERS)
+    assert r.status_code == 400, r.text
+    assert getattr(st, "signals", []) == []
+
+
+def test_signal_error_messages_quote_nothing_from_the_body():
+    secret = "ghp_" + "S" * 36
+    with TestClient(_hint_app(FakeStore())) as client:
+        for body in ({**USED, secret: 1}, {**USED, "via": secret}, {**USED, "hits": [_hit(kind=secret)]},
+                     {**USED, "hits": [_hit(path=secret + "\n")]}):
+            r = client.post("/signal", content=json.dumps(body), headers=JSON_HEADERS)
+            assert r.status_code == 400 and secret not in r.text
+
+
+def test_signal_duplicate_hits_in_one_body_count_once():
+    st = FakeStore()
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/signal", json={**USED, "hits": [_hit(), _hit(seconds=9)]}, headers=AUTH_ALICE)
+    assert r.json() == {"recorded": 1}
+    assert st.signals[0][6] == 1  # the first one wins
+
+
+def test_signal_shares_the_hint_body_limits():
+    with TestClient(_hint_app(FakeStore())) as client:
+        big = json.dumps({**USED, "pad": "y" * srv.HINT_BODY_MAX})
+        assert client.post("/signal", content=big, headers=JSON_HEADERS).status_code == 413
+        assert client.post("/signal", content=json.dumps(USED),
+                           headers={**AUTH_ALICE, "Content-Type": "text/plain"}).status_code == 415
+        assert client.post("/signal", content="[" * 8000 + "]" * 8000, headers=JSON_HEADERS).status_code == 400
+
+
+def test_signal_store_down_or_write_failure_is_503():
+    def broken():
+        raise RuntimeError("db down")
+    app = srv.http_app(srv.build_server(srv.OneStore(broken).get), "0.0.0.0", srv.load_tokens(None, TOKENS))
+    with TestClient(app) as client:
+        assert client.post("/signal", json=USED, headers=AUTH_ALICE).status_code == 503
+    st = FakeStore()
+    st.fail_signal = True
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/signal", json=USED, headers=AUTH_ALICE)
+    assert r.status_code == 503 and r.json()["error"] == srv.UNAVAILABLE
+
+
+def test_signal_bad_host_is_421_when_bound_to_loopback():
+    with TestClient(_loopback_app(FakeStore()), base_url="http://127.0.0.1:8080") as client:
+        r = client.post("/signal", json=USED, headers={**AUTH_ALICE, "Host": "evil.example"})
+        assert r.status_code == 421
+        assert client.post("/signal", json=USED, headers=AUTH_ALICE).status_code == 200
+
+
+def test_signal_without_tokens_records_the_local_agent():
+    st = FakeStore()
+    app = srv.http_app(srv.build_server(lambda: st, local_agent="laptop"), "127.0.0.1", [])
+    with TestClient(app, base_url="http://127.0.0.1:8080") as client:
+        assert client.post("/signal", json=USED).status_code == 200
+    assert st.signals[0][-1] == "laptop"
+
+
+# ---------- store: reuse signals (fake pool, no Postgres) ----------
+class SignalPool(FakePool):
+    """Returns an id for the first insert of each (event, session, repo, kind, path), None after: ON CONFLICT."""
+
+    def __init__(self, fetchall=None):
+        super().__init__(fetchall=fetchall)
+        self.keys = set()
+
+    def connection(self):
+        pool = self
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params=None):
+                pool.executed.append((sql, params))
+                key = params[:1] + params[2:6] if params and sql.lstrip().startswith("INSERT INTO hint_signals") else None
+                new = key is not None and key not in pool.keys
+                if new:
+                    pool.keys.add(key)
+                return SimpleNamespace(fetchone=lambda: (len(pool.keys),) if new else None,
+                                       fetchall=lambda: pool._all)
+
+        return Conn()
+
+
+def test_record_hint_signals_used_also_counts_as_shown():
+    pool = SignalPool()
+    st = _store_with(pool)
+    assert st.record_hint_signals("used", SESSION, USED["hits"], via="read", agent=" alice ") == 1
+    rows = [p for sql, p in pool.executed]
+    assert rows == [("used", "alice", SESSION, "git.example/acme/tools", "tool", "scripts/backup.sh", "read", 42),
+                    ("shown", "alice", SESSION, "git.example/acme/tools", "tool", "scripts/backup.sh", None, None)]
+    assert all("ON CONFLICT (event, session, repo, kind, path) DO NOTHING" in sql for sql, _ in pool.executed)
+    assert st.record_hint_signals("used", SESSION, USED["hits"], via="read", agent="alice") == 0
+    assert st.record_hint_signals("shown", SESSION, SHOWN["hits"], agent="alice") == 1  # backup.sh was already shown
+
+
+def test_record_hint_signals_validates_before_writing():
+    pool = SignalPool()
+    with pytest.raises(ValueError):
+        _store_with(pool).record_hint_signals("used", SESSION, USED["hits"])  # no via
+    with pytest.raises(ValueError):
+        _store_with(pool).record_hint_signals("shown", "nothex", SHOWN["hits"])
+    assert pool.executed == []
+
+
+def test_hint_report_shapes_ratio_and_top_list():
+    pool = FakePool(fetchall=[])
+    st = _store_with(pool)
+
+    calls = iter([[("alice", 8, 2), ("", 2, 0)], [("git.example/a/t", "tool", "scripts/x.sh", 2, 3)]])
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            pool.executed.append((sql, params))
+            rows = next(calls)
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    pool.connection = Conn
+    report = st.hint_report(7, 5)
+    assert report == {"days": 7,
+                      "agents": [{"agent": "alice", "shown": 8, "used": 2, "ratio": 0.25},
+                                 {"agent": "unknown", "shown": 2, "used": 0, "ratio": 0.0}],
+                      "total": {"shown": 10, "used": 2, "ratio": 0.2},
+                      "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
+                                    "shown": 3}]}
+    assert pool.executed[0][1] == (7,) and pool.executed[1][1] == (7, 5)
+
+
+@pytest.mark.parametrize("days, top", [(0, 5), (7, 0), (True, 5), (7, "3"), (-1, 1)])
+def test_hint_report_rejects_bad_arguments(days, top):
+    with pytest.raises(ValueError):
+        _store_with(FakePool()).hint_report(days, top)
+
+
+def test_hint_report_ratio_is_none_without_shown_hits():
+    from commonbook.cli import format_report
+    report = {"days": 7, "agents": [], "total": {"shown": 0, "used": 0, "ratio": None}, "top_used": []}
+    text = format_report(report)
+    assert "total" in text and " -" in text and "none in this period" in text
+
+
+def test_format_report_lists_agents_and_most_used():
+    from commonbook.cli import format_report
+    text = format_report({"days": 7, "agents": [{"agent": "alice", "shown": 8, "used": 2, "ratio": 0.25}],
+                          "total": {"shown": 8, "used": 2, "ratio": 0.25},
+                          "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
+                                        "shown": 3}]})
+    assert "last 7 days" in text and "alice" in text and "0.25" in text
+    assert "2 used /    3 shown  [tool] git.example/a/t/scripts/x.sh" in text
+
+
+def test_ensure_creates_the_signal_tables(monkeypatch):
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
+    pool = FakePool(fetchone=(store_mod.embed.DENSE_MODEL, store_mod.embed.SPARSE_MODEL, 384))
+    _store_with(pool).ensure()
+    sqls = [" ".join(sql.split()) for sql, _ in pool.executed]
+    table = next(s for s in sqls if s.startswith("CREATE TABLE IF NOT EXISTS hint_signals "))
+    assert "CHECK (event IN ('shown', 'used'))" in table and "UNIQUE (event, session, repo, kind, path)" in table
+    assert any(s.startswith("CREATE TABLE IF NOT EXISTS hint_signal_totals") for s in sqls)
+
+
+@pytest.mark.parametrize("days", [-1, 2.5, True, "30"])
+def test_prune_hint_signals_rejects_bad_days(days):
+    with pytest.raises(ValueError):
+        _store_with(FakePool()).prune_hint_signals(days)
+
+
+def test_prune_hint_signals_zero_keeps_everything():
+    pool = FakePool()
+    assert _store_with(pool).prune_hint_signals(0) == 0 and pool.executed == []
+
+
+class _OpenedStore:
+    def __init__(self, fail_tables=False):
+        self.fail_tables, self.tables, self.closed = fail_tables, 0, False
+
+    def ensure_signal_tables(self):
+        if self.fail_tables:
+            raise RuntimeError("permission denied for schema public")
+        self.tables += 1
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("fail_tables", [False, True])
+def test_open_store_creates_the_signal_tables_and_survives_a_failure(monkeypatch, caplog, fail_tables):
+    opened = _OpenedStore(fail_tables)
+    monkeypatch.setattr(srv, "Store", lambda: opened)
+    monkeypatch.setattr(srv.embed, "embed_query", lambda q: None)
+    assert srv.open_store() is opened and not opened.closed
+    assert opened.tables == (0 if fail_tables else 1)
+    assert ("reuse-signal tables" in caplog.text) is fail_tables
+
+
+def test_open_store_closes_the_pool_when_the_models_do_not_load(monkeypatch):
+    opened = _OpenedStore()
+    monkeypatch.setattr(srv, "Store", lambda: opened)
+
+    def no_model(q):
+        raise RuntimeError("model download failed")
+
+    monkeypatch.setattr(srv.embed, "embed_query", no_model)
+    with pytest.raises(RuntimeError):
+        srv.open_store()
+    assert opened.closed
+
+
+def test_ensure_signal_tables_runs_only_the_signal_ddl():
+    pool = FakePool()
+    _store_with(pool).ensure_signal_tables()
+    sqls = [" ".join(sql.split()) for sql, _ in pool.executed]
+    assert len(sqls) == 3 and all("hint_signal" in s for s in sqls)
+
+
+# ---------- find_existing relevance floor (COMMONBOOK_FIND_MIN_SIM) ----------
+def _floor_hit(name, sim, path=None, kind="tool"):
+    return {"score": 0.03, "repo": "git.example/acme/tools", "kind": kind, "path": path or f"scripts/{name}",
+            "name": name, "summary": f"About {name}.", "owners": ["@ops"], "owner_source": "codeowners",
+            "version": None, "last_commit": None, "commit_sha": "a" * 40, "web_url": None, "sim": sim}
+
+
+def _load_hook():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks" / "commonbook_hint.py"
+    spec = importlib.util.spec_from_file_location("commonbook_hint_for_floor", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_find_floor_default_is_the_hook_and_eval_threshold():
+    from commonbook import evals
+
+    assert srv.FIND_MIN_SIM_DEFAULT == evals.MIN_SIM == _load_hook().DEFAULT_MIN_SIM == 0.40
+    assert srv.FIND_MIN_SIM_ENV == "COMMONBOOK_FIND_MIN_SIM"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, 0.40), ("", 0.40), ("   ", 0.40), ("0.55", 0.55), (" 0.3 ", 0.3), ("0", 0.0), ("1", 1.0), ("0.0", 0.0),
+])
+def test_find_min_sim_parses_valid_values(monkeypatch, caplog, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(srv.FIND_MIN_SIM_ENV, raising=False)
+    else:
+        monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
+    assert srv.find_min_sim() == expected
+    assert srv.FIND_MIN_SIM_ENV not in caplog.text
+
+
+@pytest.mark.parametrize("raw", ["abc", "0,5", "-0.1", "1.01", "nan", "inf", "-inf", "40%"])
+def test_find_min_sim_invalid_value_is_the_default_with_a_warning(monkeypatch, caplog, raw):
+    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
+    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+        assert srv.find_min_sim() == srv.FIND_MIN_SIM_DEFAULT
+    assert srv.FIND_MIN_SIM_ENV in caplog.text and "using 0.4" in caplog.text
+
+
+def test_find_min_sim_raw_argument_wins_over_the_environment(monkeypatch):
+    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.9")
+    assert srv.find_min_sim("0.2") == 0.2
+
+
+def test_build_server_reads_the_floor_once_and_warns_at_startup(monkeypatch, caplog):
+    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "high")
+    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+        srv.build_server(lambda: FakeStore())
+    assert caplog.text.count(srv.FIND_MIN_SIM_ENV) == 1
+
+
+@pytest.mark.anyio
+async def test_find_existing_leaves_out_hits_below_the_floor():
+    st = FakeStore(hits=[_floor_hit("strong.sh", 0.61), _floor_hit("weak.sh", 0.31), _floor_hit("edge.sh", 0.40)])
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    text = _text(r)
+    assert not r.is_error, text
+    assert "strong.sh" in text and "edge.sh" in text and "weak.sh" not in text  # at the floor counts as above it
+    assert results.FENCE_BEGIN in text and "matched strongly enough" not in text
+    assert [h["name"] for h in st.logged[0]["hits"]] == ["strong.sh", "edge.sh"]  # the log holds what was shown
+
+
+@pytest.mark.anyio
+async def test_find_existing_says_nothing_matched_strongly_enough_with_only_the_best_score():
+    st = FakeStore(hits=[_floor_hit("weak.sh", 0.3712), _floor_hit("weaker.sh", 0.12), _floor_hit("worst.sh", -0.05)])
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    text = _text(r)
+    assert not r.is_error, text
+    assert text.startswith(srv.QUOTED_NOTICE + "\n# Commonbook: rotate the nightly logs\n")
+    assert ("Nothing in the index matched strongly enough, so building is fine "
+            "(best similarity 0.371, floor 0.4).") in text
+    for absent in ("weak.sh", "weaker.sh", "worst.sh", "scripts/", "@ops", results.FENCE_BEGIN,
+                   "No similar work found.", results.ADVICE_NONE):
+        assert absent not in text
+    assert "report_outcome is optional" in text
+    assert st.logged[0]["hits"] == []
+
+
+@pytest.mark.anyio
+async def test_find_existing_with_an_empty_index_still_says_no_similar_work():
+    async with Client(srv.build_server(lambda: FakeStore(), min_sim=0.40)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    text = _text(r)
+    assert "No similar work found." in text and "matched strongly enough" not in text
+
+
+@pytest.mark.anyio
+async def test_find_existing_floor_zero_turns_it_off(monkeypatch):
+    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0")
+    st = FakeStore(hits=[_floor_hit("weak.sh", 0.05), _floor_hit("negative.sh", -0.2)])
+    async with Client(srv.build_server(lambda: st)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    text = _text(r)
+    assert "weak.sh" in text and "negative.sh" in text and "matched strongly enough" not in text
+
+
+@pytest.mark.anyio
+async def test_find_existing_floor_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.7")
+    st = FakeStore(hits=[_floor_hit("good.sh", 0.65)])
+    async with Client(srv.build_server(lambda: st)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    assert "good.sh" not in _text(r) and "floor 0.7)" in _text(r)
+
+
+@pytest.mark.anyio
+async def test_find_existing_keeps_a_keyword_hit_the_intent_names_exactly():
+    # A hit only the keyword list found still carries its real cosine (the store computes it for every hit); a low one
+    # does not drop a hit whose identifier-like name the intent spells out.
+    st = FakeStore(hits=[_floor_hit("talk.sh", 0.18), _floor_hit("backup", 0.2, path="skills/backup", kind="skill"),
+                         _floor_hit("other.sh", 0.1)])
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        r = await client.call_tool("find_existing", {"intent": "Is there a talk.sh for a backup message?"})
+    text = _text(r)
+    assert "**talk.sh**" in text
+    assert "skills/backup" not in text and "other.sh" not in text  # a plain word is too common to count as exact
+
+
+@pytest.mark.anyio
+async def test_find_existing_keeps_a_hit_without_a_similarity():
+    st = FakeStore(hits=[_floor_hit("nosim.sh", None), _floor_hit("weak.sh", 0.1)])
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
+    text = _text(r)
+    assert "nosim.sh" in text and "weak.sh" not in text
+
+
+def test_above_floor_keeps_order_and_reports_the_best_left_out():
+    groups = [_floor_hit("a", 0.2), _floor_hit("b", 0.5), _floor_hit("c", 0.35), _floor_hit("d", None),
+              _floor_hit("e", float("nan")), _floor_hit("f", True)]
+    kept, best = srv.above_floor(groups, "x", 0.4)
+    assert [g["name"] for g in kept] == ["b", "d", "e", "f"]  # no usable sim (None, NaN, a bool) counts as close
+    assert best == 0.35
+    assert srv.above_floor(groups, "x", 0.0) == (groups, None)
+    assert srv.above_floor([], "x", 0.4) == ([], None)
+
+
+@pytest.mark.parametrize("name, intent, expected", [
+    ("talk.sh", "is there a talk.sh?", True),
+    ("talk.sh", "use talk.sh.", True),
+    ("talk.sh", "run ./scripts/talk.sh now", True),
+    ("Netbox-Sync", "sync devices like netbox-sync does", True),
+    ("pdf_tools", "extend PDF_TOOLS with a merge", True),
+    ("s3sync", "is s3sync still used", True),
+    ("talk.sh", "my-talk.sh is broken", False),
+    ("talk.sh", "see talk.shell", False),
+    ("talk.sh", "talk.sh2 exists", False),
+    ("backup", "write a backup script", False),
+    ("Getting started", "getting started with alloy", False),
+    ("v2", "use v2 of it", False),
+    (None, "anything", False),
+    ("x.py", "x.py", True),
+])
+def test_names_exactly(name, intent, expected):
+    assert srv.names_exactly({"name": name}, intent) is expected
+
+
+def test_hint_is_not_floored_by_find_existing():
+    st = FakeStore(hits=[_floor_hit("weak.sh", 0.05)])
+    app = srv.http_app(srv.build_server(lambda: st, min_sim=0.9), "0.0.0.0", srv.load_tokens(None, TOKENS))
+    with TestClient(app) as client:
+        r = client.post("/hint", json={"intent": "rotate logs", "k": 1}, headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 200, r.text
+    assert [h["name"] for h in r.json()["hits"]] == ["weak.sh"]  # the hook applies its own COMMONBOOK_HINT_MIN_SIM

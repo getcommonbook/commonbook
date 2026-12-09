@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Claude Code hook: remind the agent to ask Commonbook what already exists, before it works by hand or builds.
 
-One stdlib-only script (Python 3.9+) for two hook events, dispatched on ``hook_event_name``:
+One stdlib-only script (Python 3.9+) for three hook events, dispatched on ``hook_event_name``:
 
 - UserPromptSubmit: when the prompt asks to build a new script, tool, skill, MCP server, CLI and the like
   (English or Dutch), add a short hint to call ``find_existing`` first. Any other task prompt gets a task
@@ -11,6 +11,8 @@ One stdlib-only script (Python 3.9+) for two hook events, dispatched on ``hook_e
   like a reusable artifact (with Write, or with a shell redirect or ``tee``), or to leave plan mode with a
   plan that builds new tooling, and has not called ``find_existing`` in this session, add a hint. One hint
   per new file, at most MAX_WRITE_HINTS per session; files under temp folders and scratchpads never count.
+- PostToolUse (matcher ``Read|Bash|Skill|WebFetch|mcp__.*``): when the tool call refers to a hit the hook showed
+  earlier in this session, tell the server once per hit per session that the hit was used (see "Reuse signals").
 
 On a prompt the hook also asks the Commonbook server itself (POST /hint, at most HINT_TIMEOUT seconds) and
 puts the closest existing tools, skills, scripts and docs into the agent's context, so the agent knows what
@@ -25,17 +27,27 @@ token only goes over https, or over http to a loopback host (``"allow_insecure_h
 overrides that), and redirects are never followed. "Already hinted" markers only count in entries the hook
 itself produced (hook attachments and system entries), never in tool results or file contents the agent read.
 
+Reuse signals: the hits shown on a prompt are remembered in ``<state dir>/<session>.json`` (mode 600, folder 700; at
+most STATE_HITS_MAX hits, each for STATE_TTL_SECONDS; files older than that are deleted) and reported to POST
+/signal as ``shown``. A later Read, Bash, Skill, WebFetch or MCP call that refers to one of them by a
+repository-qualified path, its URL, its skill or MCP server name, or a distinctive script name is reported as
+``used``. Only the hit's repo, kind and path, a sha256 prefix of the session id, the tool family and the seconds
+since the hit was shown go to the server: never the prompt, the tool input or its output. The state dir is
+``state`` next to hint.json (``COMMONBOOK_HINT_STATE_DIR`` overrides it); ``COMMONBOOK_HINT_SIGNALS=0`` switches the
+signals off and keeps the hints.
+
 The hook never blocks, never prints anything on stderr and always exits 0. Anything unexpected (bad JSON,
 missing fields, an unreadable transcript, a failed request, any exception) means the plain hint or no output.
 Set ``COMMONBOOK_HINT=0`` to switch it off.
 """
+import hashlib
 import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
-from typing import Any, Dict, List, Optional, Sequence
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PROMPT_MARKER = "[commonbook]"
 TASK_MARKER = "[commonbook:task]"
@@ -45,27 +57,26 @@ PLAN_MARKER = "[commonbook:plan-check]"
 TASK_HINT = (
     TASK_MARKER + " Before you work this task by hand or build anything for it, call find_existing (commonbook"
     " MCP server) with the task in one sentence: it shows which tools, skills, scripts and runbooks already"
-    " exist for it. Use what fits. Call report_outcome only if you then build. If find_existing is not in your"
-    " tools, say so in one line and continue."
+    " exist for it. Use what fits. If find_existing is not in your tools, say so in one line and continue."
 )
 
 PROMPT_HINT = (
     PROMPT_MARKER + " Before writing new code, call find_existing (commonbook MCP server) with the intent in one"
-    " sentence. If a hit fits, reuse it or extend it with its owner. After deciding, call report_outcome once"
-    " (reused, extended or built). If commonbook is unreachable, say so in one line and continue."
+    " sentence. If a hit fits, reuse it or extend it with its owner. If commonbook is unreachable, say so in one"
+    " line and continue."
 )
 WRITE_HINT = (
     WRITE_MARKER + " {name} is a new file that looks like a reusable script or tool, and find_existing has not"
     " been called in this session. If this is new tooling, call find_existing (commonbook MCP server) with its"
-    " intent in one sentence first; reuse or extend a fitting hit with its owner, then call report_outcome once."
+    " intent in one sentence first; reuse or extend a fitting hit with its owner."
     " If commonbook is unreachable, say so in one line and continue."
 )
 PLAN_HINT = (
     PLAN_MARKER + " This plan builds new tooling, and find_existing has not been called in this session. Before"
     " writing new code, call find_existing (commonbook MCP server) with the intent in one sentence; reuse or"
-    " extend a fitting hit with its owner, then call report_outcome once (reused, extended or built)."
-    " If commonbook is unreachable, say so in one line and continue."
+    " extend a fitting hit with its owner. If commonbook is unreachable, say so in one line and continue."
 )
+# None of the hints asks for report_outcome: the hook measures reuse itself (shown and used signals, see below).
 
 TRANSCRIPT_TAIL_BYTES = 5 * 1024 * 1024
 HINT_TIMEOUT = 2.0  # seconds for the whole /hint request; the hook itself has 5
@@ -493,11 +504,22 @@ def _url_scheme_host(url: str) -> Optional[tuple]:
     return match.group(1).lower(), (hostport.group(1) or hostport.group(2)).lower()
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would send the bearer token to whatever host the answer names: treat any 3xx as an error."""
+def _post_json(url: str, token: str, body: Dict[str, Any], timeout: float, limit: int) -> bytes:
+    """POST ``body`` as JSON with the bearer token and return at most ``limit`` bytes of a 2xx answer. Any other
+    answer, a redirect included (it would send the token to whatever host it names), a timeout or a refused
+    connection raises. urllib.request is imported here and not at the top: most hook runs (every Read and Bash)
+    send nothing, and importing it costs about 25 ms."""
+    import urllib.request
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+            return None
+
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+        return response.read(limit)
 
 
 def _hint_config() -> Optional[Dict[str, str]]:
@@ -537,12 +559,9 @@ def fetch_hits(prompt: str) -> Optional[List[Dict[str, Any]]]:
     intent = " ".join(_CODE_FENCE.sub(" ", prompt).split())[:HINT_INTENT_CHARS]
     if not intent:
         return None
-    request = urllib.request.Request(
-        config["url"], data=json.dumps({"intent": intent, "k": HINT_K}).encode("utf-8"), method="POST",
-        headers={"Authorization": "Bearer " + config["token"], "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=HINT_TIMEOUT) as response:
-            data = json.loads(response.read(256 * 1024).decode("utf-8"))
+        raw = _post_json(config["url"], config["token"], {"intent": intent, "k": HINT_K}, HINT_TIMEOUT, 256 * 1024)
+        data = json.loads(raw.decode("utf-8"))
     except Exception:  # timeouts, refused connections, HTTP errors, bad JSON: all mean "no hits from the server"
         return None
     hits = data.get("hits") if isinstance(data, dict) else None
@@ -650,6 +669,386 @@ def render_hits(hits: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# --- reuse signals: was a hit the hook showed used afterwards? --------------------------------------------
+
+SIGNAL_TIMEOUT = 1.5  # seconds per POST /signal; the hook itself has 5, and /hint takes at most HINT_TIMEOUT of them
+SIGNAL_TRIES = 2  # per hit: a server that did not take the signal twice is not asked again for that hit
+SIGNAL_HITS_MAX = 5  # per request; the server refuses more
+STATE_HITS_MAX = 20  # remembered hits per session, newest kept
+STATE_TTL_SECONDS = 24 * 3600  # a hit counts as "used" only within this time; state files older than it are deleted
+STATE_BYTES_MAX = 64 * 1024  # a larger state file is not read
+STATE_PRUNE_MAX = 500  # folder entries looked at per prune
+USE_SCAN_CHARS = 16 * 1024  # of a tool input's text, looked at for paths, URLs and names
+KINDS = ("skill", "mcp", "tool", "doc")
+_REPO_MAX, _PATH_MAX, _NAME_MAX = 200, 200, 120  # what the server's hits are capped to (search/results.py)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}")
+_URL_IN_TEXT = re.compile(r"https?://[^\s'\"<>()`\[\]{}|\\^]+", re.I)
+_WORD_SPLIT = re.compile(r"[\s'\"`;|&()<>=,]+")
+# Hyphenated names that many repositories carry and many commands contain: never evidence of one hit.
+_GENERIC_TOOL_NAMES = frozenset(
+    "docker-compose docker-entrypoint pre-commit post-commit pre-push post-merge apt-get git-lfs run-tests run_tests"
+    " run-all build-all install-deps setup-env".split()
+)
+_VIA = {"Read": "read", "Bash": "bash", "Skill": "skill", "WebFetch": "webfetch"}
+
+
+def signals_on() -> bool:
+    return os.environ.get("COMMONBOOK_HINT_SIGNALS", "").strip() != "0"
+
+
+def _state_dir() -> str:
+    return os.environ.get("COMMONBOOK_HINT_STATE_DIR") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state")
+
+
+def state_file(session_id: Any) -> Optional[str]:
+    """The state file of a session, or None without a session id. An id that is not a plain ``[A-Za-z0-9_-]`` name
+    (Claude Code's are UUIDs) is replaced by its sha256, so no id can point outside the state folder."""
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    name = session_id if _SESSION_ID.fullmatch(session_id) else hashlib.sha256(
+        session_id.encode("utf-8", "replace")).hexdigest()
+    return os.path.join(_state_dir(), name + ".json")
+
+
+def session_hash(session_id: str) -> str:
+    """What the server gets instead of the session id: enough to count a hit once per session, nothing more."""
+    return hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _plain(value: Any, limit: int) -> Optional[str]:
+    """``value`` when it is a non-empty, trimmed, one-line string of at most ``limit`` characters with no invisible
+    or control characters; None otherwise."""
+    if isinstance(value, str) and 0 < len(value) <= limit and value == value.strip() and not _INVISIBLE.search(value):
+        return value
+    return None
+
+
+def _record(hit: Dict[str, Any], shown: int) -> Optional[Dict[str, Any]]:
+    """What the state file keeps of one hit: its id (repo, kind, path), the name and URL it can be recognised by,
+    when it was shown, and whether it was reported as used. None for a hit without a usable id."""
+    repo, path, kind = _plain(hit.get("repo"), _REPO_MAX), _plain(hit.get("path"), _PATH_MAX), hit.get("kind")
+    if repo is None or path is None or kind not in KINDS:
+        return None
+    return {"repo": repo, "kind": kind, "path": path, "name": _plain(hit.get("name"), _NAME_MAX) or "",
+            "url": _url(hit.get("web_url")), "shown": shown, "tries": 0, "sent": False}
+
+
+def _hit_id(record: Dict[str, Any]) -> Tuple[str, str, str]:
+    return record["repo"], record["kind"], record["path"]
+
+
+def _stored_record(raw: Any, now: float) -> Optional[Dict[str, Any]]:
+    """A record read back from a state file, validated field by field; None when malformed or expired."""
+    if not isinstance(raw, dict):
+        return None
+    shown, tries = raw.get("shown"), raw.get("tries")
+    if not _is_int(shown) or not now - STATE_TTL_SECONDS <= shown <= now + 60:
+        return None
+    record = _record({"repo": raw.get("repo"), "kind": raw.get("kind"), "path": raw.get("path"),
+                      "name": raw.get("name"), "web_url": raw.get("url")}, shown)
+    if record is None:
+        return None
+    record["tries"] = tries if _is_int(tries) and tries >= 0 else SIGNAL_TRIES
+    record["sent"] = raw.get("sent") is True
+    return record
+
+
+def load_state(path: str, now: float) -> List[Dict[str, Any]]:
+    """The session's remembered hits that are still within STATE_TTL_SECONDS. A missing, oversized, unreadable or
+    malformed file, or a symlink, reads as no hits."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(STATE_BYTES_MAX + 1)
+    except OSError:
+        return []
+    if len(data) > STATE_BYTES_MAX:
+        return []
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):  # bad UTF-8 and bad JSON are ValueErrors; deep nesting recurses
+        return []
+    hits = raw.get("hits") if isinstance(raw, dict) else None
+    if not isinstance(hits, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in hits[-STATE_HITS_MAX:]:
+        record = _stored_record(item, now)
+        if record is not None and _hit_id(record) not in seen:
+            seen.add(_hit_id(record))
+            out.append(record)
+    return out
+
+
+def save_state(path: str, records: List[Dict[str, Any]]) -> None:
+    """Write the newest STATE_HITS_MAX records atomically: a mode-600 temp file next to it, then a rename. The
+    folder is created mode 700. Raises OSError when it cannot write (the callers swallow it)."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    data = json.dumps({"v": 1, "hits": records[-STATE_HITS_MAX:]}, separators=(",", ":")).encode("utf-8")
+    tmp = "{}.tmp-{}".format(path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # a leftover temp file keeps its old mode through O_CREAT
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def prune_state_dir(now: float) -> None:
+    """Delete state files and leftover temp files not written for STATE_TTL_SECONDS. Symlinks and other files in
+    the folder are left alone; at most STATE_PRUNE_MAX entries are looked at per call."""
+    try:
+        with os.scandir(_state_dir()) as entries:
+            for count, entry in enumerate(entries):
+                if count >= STATE_PRUNE_MAX:
+                    break
+                if not (entry.name.endswith(".json") or ".json.tmp-" in entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and \
+                            entry.stat(follow_symlinks=False).st_mtime < now - STATE_TTL_SECONDS:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def _signal_url(hint_url: str) -> Optional[str]:
+    """POST /signal next to the configured /hint; None when the hint URL does not end in /hint."""
+    return hint_url[: -len("/hint")] + "/signal" if hint_url.endswith("/hint") else None
+
+
+def send_signal(event_name: str, session: str, records: List[Dict[str, Any]], now: float,
+                via: Optional[str] = None) -> bool:
+    """POST one signal (``shown`` or ``used``) for at most SIGNAL_HITS_MAX records. Same URL, token, http and
+    redirect rules as /hint. True only when the server answered 2xx; every failure is False, never an exception."""
+    config = _hint_config()
+    url = _signal_url(config["url"]) if config else None
+    if url is None or not records:
+        return False
+    hits = []
+    for record in records[:SIGNAL_HITS_MAX]:
+        hit: Dict[str, Any] = {"repo": record["repo"], "kind": record["kind"], "path": record["path"]}
+        if event_name == "used":
+            hit["seconds"] = max(0, min(int(now) - record["shown"], STATE_TTL_SECONDS))
+        hits.append(hit)
+    body: Dict[str, Any] = {"event": event_name, "session": session, "hits": hits}
+    if via is not None:
+        body["via"] = via
+    try:
+        _post_json(url, config["token"], body, SIGNAL_TIMEOUT, 4096)
+        return True
+    except Exception:  # timeouts, refused connections, HTTP errors: the signal is lost, the agent is not slowed
+        return False
+
+
+def track_shown(event: Dict[str, Any], hits: List[Dict[str, Any]], now: Optional[float] = None) -> None:
+    """Remember the hits just shown in the session's state file and report the new ones as ``shown``. Never raises."""
+    if not signals_on():
+        return
+    try:
+        now = time.time() if now is None else now
+        session_id = event.get("session_id")
+        path = state_file(session_id)
+        if path is None:
+            return
+        records = load_state(path, now)
+        known = {_hit_id(r) for r in records}
+        new = []
+        for hit in hits:
+            record = _record(hit, int(now))
+            if record is not None and _hit_id(record) not in known:
+                known.add(_hit_id(record))
+                new.append(record)
+        if new:
+            save_state(path, records + new)
+            send_signal("shown", session_hash(session_id), new, now)
+        prune_state_dir(now)
+    except Exception:  # the hint is already decided; remembering it is a bonus
+        return
+
+
+def _segments(path: str) -> List[str]:
+    return [s for s in re.split(r"[\\/]+", path) if s and s != "."]
+
+
+def _contains(seq: Sequence[str], sub: Sequence[str], start: int = 0) -> bool:
+    n = len(sub)
+    return n > 0 and any(list(seq[i : i + n]) == list(sub) for i in range(start, len(seq) - n + 1))
+
+
+def _repo_parts(repo: str) -> Optional[Tuple[str, List[str], str]]:
+    """(host, owner segments, name) of a repository key ``host/owner/name``; None for anything shorter."""
+    parts = _segments(repo)
+    if len(parts) < 3:
+        return None
+    return parts[0].lower(), parts[1:-1], parts[-1]
+
+
+def _local_segments(word: str, cwd: Any) -> Optional[List[str]]:
+    """The path segments of a word that looks like a path (it holds a slash), relative ones resolved against cwd."""
+    if "/" not in word and "\\" not in word:
+        return None
+    path = os.path.expanduser(word)
+    if not os.path.isabs(path) and isinstance(cwd, str) and os.path.isabs(cwd):
+        path = os.path.join(cwd, path)
+    return _segments(os.path.normpath(path)) or None
+
+
+def _path_refers_to(record: Dict[str, Any], segments: List[str]) -> bool:
+    """A local path names the hit when it holds ``<repo name>/<hit path>`` (a clone of the repository), or, for a
+    skill, ``skills/<skill name>`` (an installed copy). A bare file name never counts: README.md is everywhere."""
+    hit = _segments(record["path"])
+    parts = _repo_parts(record["repo"])
+    if hit and parts and _contains(segments, [parts[2]] + hit):
+        return True
+    if record["kind"] != "skill":
+        return False
+    names = {n for n in (record["name"], hit[-1] if hit else "") if _SKILL_NAME.fullmatch(n)}
+    return any(segments[i] == "skills" and segments[i + 1] in names for i in range(len(segments) - 1))
+
+
+def _url_refers_to(record: Dict[str, Any], url: str) -> bool:
+    """A URL names the hit when it is (inside) the hit's own web URL, or when it is on the repository's host under
+    ``/<owner>/<name>/`` and holds the hit's path further on (blob, raw and tree views of any branch)."""
+    shown = record["url"].rstrip("/")
+    if shown and (url.rstrip("/") == shown or any(url.startswith(shown + c) for c in "/?#")):
+        return True
+    parts, hit = _repo_parts(record["repo"]), _segments(record["path"])
+    if parts is None or not hit:
+        return False
+    try:
+        split = urllib.parse.urlsplit(url)
+        hosts = {(split.hostname or "").lower(), split.netloc.lower()}
+    except ValueError:
+        return False
+    host, owner, name = parts
+    if host not in hosts and not (host == "github.com" and "raw.githubusercontent.com" in hosts):
+        return False
+    segments = _segments(urllib.parse.unquote(split.path))
+    prefix = owner + [name]
+    return segments[: len(prefix)] == prefix and _contains(segments, hit, len(prefix))
+
+
+def _distinctive(file_name: str) -> bool:
+    """A script name specific enough that running it by name means this script: a stem of five or more characters
+    with a separator or digit in it (``sensor-get.sh``, ``commonbook_hint.py``), and not a name every repository has."""
+    stem = os.path.splitext(file_name)[0]
+    return (len(stem) >= 5 and bool(re.search(r"[-_.\d]", stem))
+            and file_name.lower() not in _GENERIC_TOOL_NAMES and stem.lower() not in _GENERIC_TOOL_NAMES)
+
+
+def _command_refers_to(record: Dict[str, Any], words: List[str]) -> bool:
+    """A shell command names a tool hit by its distinctive file name, with or without the extension, as a bare word
+    (a command on PATH). A word with a slash is a path and only counts through _path_refers_to: ``scripts/x.sh`` in
+    another repository is another file."""
+    hit = _segments(record["path"])
+    if record["kind"] != "tool" or not hit or not _distinctive(hit[-1]):
+        return False
+    names = {hit[-1], os.path.splitext(hit[-1])[0]}
+    return any(word in names for word in words if "/" not in word and "\\" not in word)
+
+
+def _skill_refers_to(record: Dict[str, Any], skill: Any) -> bool:
+    """The Skill tool names a skill hit by its name or folder (``plugin:name`` counts as ``name``)."""
+    if record["kind"] != "skill" or not isinstance(skill, str):
+        return False
+    wanted = skill.strip().rsplit(":", 1)[-1].lower()
+    hit = _segments(record["path"])
+    names = {n.lower() for n in (record["name"], hit[-1] if hit else "") if _SKILL_NAME.fullmatch(n)}
+    return wanted in names
+
+
+def _mcp_key(name: str) -> str:
+    """An MCP server name without scope and the usual mcp/server affixes: ``@acme/jira-mcp`` and ``jira`` agree."""
+    key = name.lower().rsplit("/", 1)[-1].replace("_", "-")
+    for prefix in ("mcp-server-", "server-", "mcp-"):
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+            break
+    for suffix in ("-mcp-server", "-server", "-mcp"):
+        if key.endswith(suffix):
+            key = key[: -len(suffix)]
+            break
+    return key
+
+
+def _mcp_refers_to(record: Dict[str, Any], tool_name: str) -> bool:
+    """An ``mcp__<server>__<tool>`` call uses an MCP hit whose name or folder is that server."""
+    if record["kind"] != "mcp" or not tool_name.startswith("mcp__"):
+        return False
+    server = _mcp_key(tool_name[len("mcp__"):].split("__", 1)[0])
+    hit = _segments(record["path"])
+    keys = {_mcp_key(n) for n in (record["name"], hit[-1] if hit else "") if n}
+    return len(server) >= 3 and server in keys
+
+
+def used_hits(records: List[Dict[str, Any]], tool_name: str, tool_input: Dict[str, Any],
+              cwd: Any = None) -> List[Dict[str, Any]]:
+    """The records this tool call refers to. Conservative on purpose: a miss costs one uncounted use, a false
+    match makes the used/shown ratio lie."""
+    texts: List[str] = []
+    _strings(tool_input, texts)
+    text = "\n".join(texts)[:USE_SCAN_CHARS]
+    urls = [u.rstrip(".,;:!?") for u in _URL_IN_TEXT.findall(text)]
+    words = [w for w in _WORD_SPLIT.split(_URL_IN_TEXT.sub(" ", text)) if w]
+    paths = [segments for segments in (_local_segments(w, cwd) for w in words) if segments]
+    commands = words if tool_name == "Bash" else []
+    skill = tool_input.get("skill") if tool_name == "Skill" else None
+    return [r for r in records
+            if any(_url_refers_to(r, u) for u in urls) or any(_path_refers_to(r, p) for p in paths)
+            or _command_refers_to(r, commands) or _skill_refers_to(r, skill) or _mcp_refers_to(r, tool_name)]
+
+
+def tool_family(tool_name: str) -> str:
+    """The tool family the server is told about (never the tool's input): read, bash, skill, webfetch, mcp, other."""
+    return _VIA.get(tool_name) or ("mcp" if tool_name.startswith("mcp__") else "other")
+
+
+def handle_posttool(event: Dict[str, Any], now: Optional[float] = None) -> None:
+    """Report the remembered hits this tool call used, once per hit per session. Prints nothing, never raises.
+    Without a state file (nothing shown in this session) it returns before reading anything else."""
+    if not signals_on():
+        return None
+    try:
+        session_id, tool_name, tool_input = event.get("session_id"), event.get("tool_name"), event.get("tool_input")
+        path = state_file(session_id)
+        if path is None or not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+            return None
+        now = time.time() if now is None else now
+        records = load_state(path, now)
+        pending = [r for r in records if not r["sent"] and r["tries"] < SIGNAL_TRIES]
+        used = used_hits(pending, tool_name, tool_input, event.get("cwd"))[:SIGNAL_HITS_MAX] if pending else []
+        if not used:
+            return None
+        for record in used:
+            record["tries"] += 1
+        save_state(path, records)  # first: a hook killed during the request must not retry without end
+        if send_signal("used", session_hash(session_id), used, now, via=tool_family(tool_name)):
+            for record in used:
+                record["sent"] = True
+            save_state(path, records)
+    except Exception:
+        return None
+    return None
+
+
 def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     prompt = event.get("prompt")
     build = isinstance(prompt, str) and build_intent(prompt)
@@ -663,6 +1062,8 @@ def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     hits = fetch_hits(prompt)
     fresh = new_relevant_hits(hits, transcript, _min_sim()) if hits else []
     shown = render_hits(fresh) if fresh else ""
+    if fresh:
+        track_shown(event, fresh)
     if build:
         return prompt_output(PROMPT_HINT + ("\n" + shown if shown else ""))
     if shown:
@@ -738,6 +1139,8 @@ def decide(raw: str) -> Optional[Dict[str, Any]]:
         return handle_prompt(event)
     if name == "PreToolUse":
         return handle_pretool(event)
+    if name == "PostToolUse":
+        return handle_posttool(event)
     return None
 
 
