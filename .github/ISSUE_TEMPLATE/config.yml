@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
-    about: Please report privately, not in a public issue.
+    url: https://github.com/getcommonbook/commonbook/security/advisories/new
+    about: Please report privately, not in a public issue. See SECURITY.md.
+  - name: Documentation
+    url: https://getcommonbook.github.io/commonbook/
+    about: Install guides, references and how Commonbook works.

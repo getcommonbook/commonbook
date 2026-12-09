@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: security release
+## 0.1.0 (2026-12-09)
 
 Upgrade note: the index format is now 3, so the first sync after the upgrade does **one full reindex** of every
 repository. See `docs-site/src/content/docs/project/upgrading.md`.
