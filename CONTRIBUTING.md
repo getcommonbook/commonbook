@@ -8,7 +8,7 @@ Thanks for helping. This is a hobby project: replies can take a while.
    The store tests run when `COMMONBOOK_TEST_DSN` points at a throwaway Postgres with pgvector. CI also runs a
    license scan: permissive licenses (MIT, Apache-2.0, BSD, ISC, PostgreSQL, PSF, MPL-2.0) plus LGPL-3.0 for
    libraries used unmodified. No `ee/` or `enterprise/` code.
-4. Sign the Contributor License Agreement. The CLA Assistant bot comments on your first PR with a link.
+4. Sign the [Contributor License Agreement](CLA.md). The CLA Assistant bot comments on your first PR with a link.
    You keep your copyright; the CLA lets the maintainer distribute your contribution under the
    project license and, if ever needed, under other terms.
 
