@@ -89,6 +89,13 @@ The hook's endpoint, behind the same bearer tokens as `/mcp`: `{"intent": "...",
 
 `POST /signal` takes the hook's reuse signals: `{"event": "shown"|"used", "session": "<16 hex>", "via": "read|bash|skill|webfetch|mcp|other" (used only), "hits": [{"repo", "kind", "path", "seconds" (used only)}]}` with 1 to 5 hits, and answers `{"recorded": n}` (0 for a repeat). Same token, limits and Origin rule as `/hint`; any other field is refused with 400. Signals are stored once per event, session and hit in `hint_signals`, with the token name as agent, and follow the same retention. See [SECURITY.md](SECURITY.md) for what a token can see and for the prompt-injection limits of indexed text.
 
+## Related projects
+
+- [lifeos-container](https://github.com/basjes1977/lifeos-container) runs Claude Code with LifeOS in a Docker container
+  you reach over ssh. Its [add-on guide](https://github.com/basjes1977/lifeos-container/blob/main/docs/ADD-ONS.md#commonbook)
+  connects that container to a Commonbook server as a client (`jq` and `python3` come from a container feature, no
+  sudo); measured on Linux amd64, where `find_existing` from inside the container returned an indexed repository.
+
 ## License
 
 [AGPL-3.0](LICENSE). If you run a modified version as a network service, you must offer its source to the users of that service.
