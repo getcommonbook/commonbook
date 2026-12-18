@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import secrets
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.testclient import TestClient
 from test_share import SKILL, FakeGitea, FakeStore
@@ -28,6 +30,18 @@ PUBLIC = "https://commonbook.example"
 ALICE = "alice-token-0123456789abcdef-0123456789"
 ADMIN = {"sub": "u-1", "name": "Ada Admin", "groups": ["staff", "cb-admins"]}
 USER = {"sub": "u-2", "name": "Uma User", "groups": ["staff"]}
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _hmac_token(claims: dict, key: bytes, alg: str = "HS256", headers: dict | None = None) -> str:
+    """A JWT with an HMAC signature under any bytes, also the ones PyJWT refuses to use (a public key)."""
+    head = _b64url(json.dumps({"alg": alg, "typ": "JWT", **(headers or {})}).encode())
+    body = _b64url(json.dumps(claims).encode())
+    digest = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}[alg]
+    return f"{head}.{body}." + _b64url(hmac.new(key, f"{head}.{body}".encode(), digest).digest())
 
 
 class FakeIdP:
@@ -45,6 +59,8 @@ class FakeIdP:
         self.token_requests: list[dict] = []
         self.discovery_calls = 0
         self.jwks_calls = 0
+        self.token_gate: threading.Event | None = None  # set: the token endpoint waits for it
+        self.token_arrivals = threading.Semaphore(0)  # released when a token request starts waiting at the gate
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -80,6 +96,9 @@ class FakeIdP:
                     return self._answer(404, {})
                 form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
                 fake.token_requests.append(form)
+                if fake.token_gate is not None:
+                    fake.token_arrivals.release()
+                    fake.token_gate.wait(10)
                 basic = "Basic " + base64.b64encode(f"{CLIENT_ID}:{SECRET}".encode()).decode()
                 if self.headers.get("Authorization") != basic:
                     return self._answer(401, {"error": "invalid_client", "error_description": SECRET})
@@ -94,8 +113,13 @@ class FakeIdP:
                           "nonce": grant["nonce"], **grant["claims"]}
                 claims = {k: v for k, v in {**claims, **grant["id_token"]}.items() if v is not None}
                 headers = {"kid": grant.get("kid", fake.kid)}
-                if grant.get("alg", "RS256") == "HS256":
-                    id_token = jwt.encode(claims, SECRET, algorithm="HS256")
+                alg = grant.get("alg", "RS256")
+                if "hmac_key" in grant:  # an HMAC signature under whatever bytes the test names
+                    id_token = _hmac_token(claims, grant["hmac_key"], alg, headers)
+                elif alg in ("HS256", "HS384", "HS512"):  # by hand: PyJWT warns about a short key for HS512
+                    id_token = _hmac_token(claims, SECRET.encode(), alg)
+                elif alg == "none":
+                    id_token = jwt.encode(claims, None, algorithm="none")
                 else:
                     id_token = jwt.encode(claims, grant.get("sign_with", fake.key), algorithm="RS256",
                                           headers=headers)
@@ -104,7 +128,8 @@ class FakeIdP:
                 return self._answer(200, {"id_token": id_token, "access_token": access, "token_type": "Bearer",
                                           "expires_in": 300})
 
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     @property
@@ -268,6 +293,44 @@ def test_a_verified_email_counts_an_unverified_one_does_not(gitea, idp):
         assert r.status_code == 303 and client.get(oidc.ME_PATH).status_code == 200
 
 
+def test_email_and_email_verified_come_as_a_pair_from_one_source(gitea, idp):
+    with _client(gitea, idp) as client:  # user info names an address but does not say it is verified
+        r = _sign_in(client, idp, {"sub": "u-8", "email": "other@example.org", "email_verified": True},
+                     userinfo={"sub": "u-8", "email": "boss@example.org"})
+        assert r.status_code == 403 and client.get(oidc.ME_PATH).status_code == 401
+        r = _sign_in(client, idp, {"sub": "u-8", "email": "other@example.org", "email_verified": True},
+                     userinfo={"sub": "u-8", "email": "boss@example.org", "email_verified": False})
+        assert r.status_code == 403
+        r = _sign_in(client, idp, {"sub": "u-8", "email": "boss@example.org", "email_verified": False},
+                     userinfo={"sub": "u-8", "email_verified": True})  # no address in user info: the ID token's pair
+        assert r.status_code == 403
+        r = _sign_in(client, idp, {"sub": "u-8", "email": "boss@example.org", "email_verified": True},
+                     userinfo={"sub": "u-8", "email_verified": False})
+        assert r.status_code == 303
+        r = _sign_in(client, idp, {"sub": "u-8"}, userinfo={"sub": "u-8", "email": "boss@example.org",
+                                                             "email_verified": True})
+        assert r.status_code == 303
+
+
+@pytest.mark.parametrize("userinfo", [{"sub": "u-1"}, {"groups": ["cb-admins"]}, {"sub": 1, "groups": ["cb-admins"]},
+                                      {"sub": "U-6", "groups": ["cb-admins"]}])
+def test_user_info_must_name_the_same_subject(gitea, idp, userinfo):
+    with _client(gitea, idp) as client:  # OpenID Connect Core 1.0, section 5.3.2: exactly the ID token's sub
+        r = _sign_in(client, idp, {"sub": "u-6"}, userinfo=userinfo)
+        assert r.status_code == 400 and "another user" in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
+
+
+def test_an_address_is_compared_in_ascii_only(gitea, idp):
+    kelvin = "K"  # KELVIN SIGN: its Unicode lower case is the ASCII letter k
+    assert (kelvin + "ate@example.org").lower() == "kate@example.org"
+    with _client(gitea, idp, **{oidc.ADMIN_EMAILS_ENV: "Kate@Example.org"}) as client:
+        r = _sign_in(client, idp, {"sub": "u-9", "email": kelvin + "ate@example.org", "email_verified": True})
+        assert r.status_code == 403
+        r = _sign_in(client, idp, {"sub": "u-9", "email": "KATE@example.ORG", "email_verified": True})
+        assert r.status_code == 303
+
+
 def test_someone_who_is_not_an_administrator_gets_403_and_no_session(gitea, idp, caplog):
     caplog.set_level(logging.INFO)
     share.propose(gitea.target, SKILL)
@@ -289,9 +352,81 @@ def test_a_key_set_served_as_jwk_set_json(gitea, idp):
         assert _sign_in(client, idp, ADMIN).status_code == 303
 
 
-def test_an_hs256_id_token_signed_with_the_client_secret(gitea, idp):
-    with _client(gitea, idp) as client:
+def test_the_client_secret_signs_only_for_a_provider_without_asymmetric_algorithms(gitea, idp):
+    with _client(gitea, idp) as client:  # the provider lists RS256 and HS256: only RS256 counts
+        r = _sign_in(client, idp, ADMIN, alg="HS256")
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
+    idp.doc_changes = {"id_token_signing_alg_values_supported": ["HS256", "HS384", "HS512"]}
+    with _client(gitea, idp) as client:  # a provider without a published key: the client secret is the key
         assert _sign_in(client, idp, ADMIN, alg="HS256").status_code == 303
+        assert _sign_in(client, idp, ADMIN, alg="HS384").status_code == 303
+        assert len(SECRET.encode()) < 64  # RFC 7518, section 3.2: too short a key for HS512
+        r = _sign_in(client, idp, ADMIN, alg="HS512")
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+        r = _sign_in(client, idp, ADMIN, alg="RS256")  # not listed by this provider
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+
+
+def _public_key_forms(idp: FakeIdP) -> dict[str, bytes]:
+    public = idp.key.public_key()
+    return {"pem": public.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
+            "jwk": jwt.algorithms.RSAAlgorithm.to_jwk(public).encode()}
+
+
+@pytest.mark.parametrize("form", ["pem", "jwk"])
+def test_an_hs256_token_keyed_with_the_providers_public_key_is_refused(gitea, idp, form):
+    key = _public_key_forms(idp)[form]
+    with _client(gitea, idp) as client:  # the provider has an asymmetric key: HS256 is not allowed at all
+        r = _sign_in(client, idp, ADMIN, alg="HS256", hmac_key=key)
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
+    idp.doc_changes = {"id_token_signing_alg_values_supported": ["HS256"]}
+    with _client(gitea, idp) as client:  # HS256 allowed: the key is the client secret, never a public key
+        r = _sign_in(client, idp, ADMIN, alg="HS256", hmac_key=key)
+        assert r.status_code == 400 and "not valid" in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
+
+
+def test_an_unsigned_id_token_is_refused(gitea, idp):
+    idp.doc_changes = {"id_token_signing_alg_values_supported": ["RS256", "none"]}
+    with _client(gitea, idp) as client:
+        r = _sign_in(client, idp, ADMIN, alg="none")
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
+
+
+def test_a_pinned_id_token_algorithm(gitea, idp):
+    with _client(gitea, idp, **{oidc.ID_TOKEN_ALG_ENV: "RS256"}) as client:
+        assert _sign_in(client, idp, ADMIN).status_code == 303
+    with _client(gitea, idp, **{oidc.ID_TOKEN_ALG_ENV: "ES256"}) as client:  # the provider does not offer it
+        r = client.get(oidc.LOGIN_PATH, follow_redirects=False)
+        assert r.status_code == 503 and "unavailable" in r.text
+    idp.doc_changes = {"id_token_signing_alg_values_supported": ["HS256", "HS384"]}
+    with _client(gitea, idp, **{oidc.ID_TOKEN_ALG_ENV: "HS384"}) as client:
+        r = _sign_in(client, idp, ADMIN, alg="HS256")
+        assert r.status_code == 400 and "algorithm that is not allowed" in r.text
+        assert _sign_in(client, idp, ADMIN, alg="HS384").status_code == 303
+    idp.doc_changes = {}
+    with _client(gitea, idp, **{oidc.ID_TOKEN_ALG_ENV: "HS256"}) as client:  # the provider has asymmetric ones
+        assert client.get(oidc.LOGIN_PATH, follow_redirects=False).status_code == 503
+
+
+def test_a_stream_of_unknown_key_ids_fetches_the_keys_at_most_once_a_minute(gitea, idp, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(oidc, "_monotonic", lambda: clock[0])
+    with _client(gitea, idp) as client:
+        assert _sign_in(client, idp, ADMIN).status_code == 303
+        assert idp.jwks_calls == 1
+        clock[0] += oidc.KEYS_REFETCH_SECONDS + 1
+        for i in range(5):  # the first unknown kid fetches once more, the next ones do not
+            assert _sign_in(client, idp, ADMIN, kid=f"bad-{i}").status_code == 400
+        assert idp.jwks_calls == 2
+        clock[0] += oidc.KEYS_REFETCH_SECONDS + 1
+        assert _sign_in(client, idp, ADMIN, kid="bad-again").status_code == 400
+        assert idp.jwks_calls == 3
+        assert _sign_in(client, idp, ADMIN).status_code == 303  # the known key still works from the cache
+        assert idp.jwks_calls == 3
 
 
 def test_a_rotated_key_is_fetched_again(gitea, idp, monkeypatch):
@@ -329,6 +464,88 @@ def test_wrong_state_and_a_missing_or_replayed_pre_login_cookie(gitea, idp):
         client.cookies.set("__Host-commonbook-login", cookie, domain="commonbook.example")
         again = client.get(oidc.CALLBACK_PATH, params=params, follow_redirects=False)
         assert again.status_code == 400 and "already used" in again.text
+
+
+def test_a_failed_callback_does_not_sign_an_administrator_out(gitea, idp):
+    with _client(gitea, idp) as client:
+        assert _sign_in(client, idp, ADMIN).status_code == 303
+        for params in ({"code": "made-up", "state": "x" * 43}, {"error": "access_denied", "state": "x" * 43}, {}):
+            r = client.get(oidc.CALLBACK_PATH, params=params, follow_redirects=False)  # a link on another site
+            assert r.status_code == 400
+            assert not any(c.startswith("__Host-commonbook-admin=") for c in r.headers.get_list("set-cookie"))
+            assert client.get(oidc.ME_PATH).status_code == 200
+        code = idp.authorize(_start(client).headers["location"], ADMIN)  # a real sign-in that fails late
+        r = client.get(oidc.CALLBACK_PATH, params={"code": code + "x", "state": idp.grants[code]["state"]},
+                       follow_redirects=False)
+        assert r.status_code == 502 and client.get(oidc.ME_PATH).status_code == 200
+        assert any(c.startswith("__Host-commonbook-login=") and "Max-Age=0" in c
+                   for c in r.headers.get_list("set-cookie"))
+
+
+def _started(client: TestClient, idp: FakeIdP, n: int) -> list[dict]:
+    """n sign-ins started in one browser: each one's pre-login cookie, state and code."""
+    found = []
+    for _ in range(n):
+        code = idp.authorize(_start(client).headers["location"], ADMIN)
+        found.append({"cookie": client.cookies.get("__Host-commonbook-login"), "code": code,
+                      "state": idp.grants[code]["state"]})
+    client.cookies.clear()
+    return found
+
+
+def _callback(client: TestClient, started: dict, **params):
+    return client.get(oidc.CALLBACK_PATH, params={"code": started["code"], "state": started["state"], **params},
+                      headers={"Cookie": f"__Host-commonbook-login={started['cookie']}"}, follow_redirects=False)
+
+
+def test_only_a_few_sign_ins_are_finished_at_once(gitea, idp, caplog):
+    caplog.set_level(logging.INFO)
+    idp.token_gate = threading.Event()
+    with _client(gitea, idp) as client:
+        started = _started(client, idp, oidc.FINISH_MAX + 1)
+        results: dict[int, int] = {}
+
+        def finish(i: int) -> None:
+            results[i] = _callback(client, started[i]).status_code
+
+        threads = [threading.Thread(target=finish, args=(i,)) for i in range(oidc.FINISH_MAX)]
+        for t in threads:
+            t.start()
+        for _ in range(oidc.FINISH_MAX):  # every one of them is waiting at the provider's token endpoint
+            assert idp.token_arrivals.acquire(timeout=10)
+        r = _callback(client, started[-1])
+        assert r.status_code == 503 and "too many sign-ins" in r.text
+        assert len(idp.token_requests) == oidc.FINISH_MAX  # the one turned away did not reach the provider
+        idp.token_gate.set()
+        for t in threads:
+            t.join(10)
+        assert results == {i: 303 for i in range(oidc.FINISH_MAX)}
+        assert _callback(client, started[-1]).status_code == 303  # not used up: it can be tried again
+    assert "sign-ins are being finished already" in _server_log(caplog)
+
+
+def test_only_a_sign_in_the_provider_accepted_stays_used(gitea, idp):
+    with _client(gitea, idp) as client:
+        one, two = _started(client, idp, 2)
+        r = _callback(client, one, error="access_denied")  # the error path records nothing
+        assert r.status_code == 403
+        assert _callback(client, {**two, "code": "made-up"}).status_code == 502  # the provider refused this code
+        assert _callback(client, one).status_code == 303
+        assert _callback(client, two).status_code == 303
+        assert "already used" in _callback(client, one).text
+        assert "already used" in _callback(client, two).text
+
+
+def test_a_full_list_of_used_sign_ins_turns_new_ones_away_without_forgetting_any(gitea, idp, monkeypatch):
+    monkeypatch.setattr(oidc, "SPENT_MAX", 1)
+    with _client(gitea, idp) as client:
+        one, two = _started(client, idp, 2)
+        assert _callback(client, one).status_code == 303
+        r = _callback(client, two)
+        assert r.status_code == 503 and "too many sign-ins" in r.text
+        assert "already used" in _callback(client, one).text  # still remembered, not pushed out
+        monkeypatch.setattr(oidc, "_now", lambda: time.time() + oidc.LOGIN_SECONDS + 5)
+        assert "took too long" in _callback(client, one).text  # once expired, the cookie itself is refused
 
 
 def test_an_expired_or_forged_pre_login_cookie(gitea, idp, monkeypatch):
@@ -602,10 +819,21 @@ def test_a_token_that_is_not_an_administrator_is_refused_even_with_a_session(git
     client = _signed_in(gitea, idp)
     try:
         bob = {"Authorization": f"Bearer {ALICE}"}  # alice is a token here, but not an administrator
-        assert client.get(srv.ADMIN_API, headers=bob).status_code == 403
-        assert client.get(oidc.ME_PATH, headers=bob).status_code == 403
+        for r in (client.get(srv.ADMIN_API, headers=bob), client.get(oidc.ME_PATH, headers=bob)):
+            assert r.status_code == 403 and r.json() == {"error": srv.NOT_ADMIN_TOKEN}
+        # Other 403s say something else, so the page keeps the session and shows their text.
+        r = client.post(f"{srv.ADMIN_API}/7/approve", headers={**PAGE, "Origin": "https://evil.example"}, json={})
+        assert r.status_code == 403 and r.json()["error"] != srv.NOT_ADMIN_TOKEN
     finally:
         client.__exit__(None, None, None)
+
+
+def test_the_page_signs_out_only_on_the_not_an_administrator_answer():
+    page = srv.ADMIN_PAGE
+    assert f'var NOT_ADMIN = "{srv.NOT_ADMIN_TOKEN}";' in page
+    assert "if (status === 403 && body && body.error === NOT_ADMIN) {" in page
+    assert page.count("handleAuth(result.status, result.body)") == 2 and "handleAuth(result.status)" not in page
+    assert "This account is not an administrator." not in page
 
 
 def test_sign_in_routes_exist_only_when_configured(gitea):
@@ -672,6 +900,11 @@ def test_no_variables_means_no_sign_in():
     ({oidc.CLIENT_SECRET_ENV: "short"}, oidc.CLIENT_SECRET_ENV),
     ({oidc.CLIENT_SECRET_ENV: SECRET + " x"}, oidc.CLIENT_SECRET_ENV),
     ({oidc.ADMIN_EMAILS_ENV: "not-an-address"}, oidc.ADMIN_EMAILS_ENV),
+    ({oidc.ADMIN_EMAILS_ENV: "bøss@example.org"}, oidc.ADMIN_EMAILS_ENV),
+    ({oidc.ADMIN_EMAILS_ENV: "Kate@example.org"}, oidc.ADMIN_EMAILS_ENV),
+    ({oidc.ID_TOKEN_ALG_ENV: "none"}, oidc.ID_TOKEN_ALG_ENV),
+    ({oidc.ID_TOKEN_ALG_ENV: "rs256"}, oidc.ID_TOKEN_ALG_ENV),
+    ({oidc.ID_TOKEN_ALG_ENV: "HS512"}, oidc.ID_TOKEN_ALG_ENV),  # SECRET is shorter than 64 bytes
     ({oidc.SCOPES_ENV: "profile email"}, oidc.SCOPES_ENV),
     ({oidc.SESSION_SECONDS_ENV: "10"}, oidc.SESSION_SECONDS_ENV),
     ({oidc.SESSION_SECONDS_ENV: "8h"}, oidc.SESSION_SECONDS_ENV),

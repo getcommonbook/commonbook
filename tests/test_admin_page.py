@@ -137,7 +137,8 @@ def test_signs_in_with_a_token_or_the_identity_provider(parsed: _Tags) -> None:
     # A token goes with no cookie; without one, the same-origin session cookie goes and no Authorization header.
     assert 'credentials: mode === "token" ? "omit" : "same-origin"' in PAGE
     assert 'if (mode === "token") { headers["Authorization"]' in PAGE
-    for text in ("Your session has ended. Sign in again.", "This account is not an administrator.", "Signed in as "):
+    # A session belongs only to an administrator, so a 403 is "not an administrator" only for a token.
+    for text in ("Your session has ended. Sign in again.", "This token is not an administrator.", "Signed in as "):
         assert text in PAGE, text
 
 

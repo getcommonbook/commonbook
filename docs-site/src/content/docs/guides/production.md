@@ -10,6 +10,12 @@ The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other
    [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider), `/admin/login`,
    `/admin/callback`, `/admin/logout` and `/admin/api/me`). Pass the `Origin` header through unchanged, and set
    `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
+
+   **The proxy's own access log records `/admin/callback?code=…&state=…`.** Commonbook hides that query in its own
+   log, but a proxy logs the full request line. The code is single-use and only works with the browser's PKCE
+   verifier, yet it does not belong in a log: log `/admin/callback` without its query string (for example a log
+   format that uses the path instead of the full URI, or a rule that skips logging for that path), or keep the
+   proxy's access logs only briefly.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
 3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does

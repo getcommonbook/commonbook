@@ -124,6 +124,9 @@ OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_m
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
 ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?")
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
+# The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
+NOT_ADMIN_TOKEN = "this token is not an administrator"
+
 # Answers of the sign-in routes: never cached, the code in the callback URL never sent on as a Referer.
 OIDC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
@@ -725,7 +728,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             agent = request.scope.get(AGENT_SCOPE_KEY)
             if agent:
                 if agent not in admins:
-                    return JSONResponse({"error": "this token is not an administrator"}, status_code=403)
+                    return JSONResponse({"error": NOT_ADMIN_TOKEN}, status_code=403)
                 return agent, "token"
             session = request.scope.get(ADMIN_SESSION_KEY)
             if login is None or not isinstance(session, oidc_mod.Session):
@@ -1238,6 +1241,8 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
         items = request.query_params.multi_items()
         params = dict(items)
         response: Response
+        # A failed callback leaves an existing session alone: anyone can link to this URL, and that must not sign an
+        # administrator out. Only a sign-in that went through at the provider in this browser replaces the session.
         try:
             if len(params) != len(items):
                 raise oidc_mod.OidcError("the answer repeats a parameter", 400)
@@ -1245,13 +1250,11 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
         except oidc_mod.OidcError as e:
             log.info("oidc: sign-in failed: %s", e)
             response = _sign_in_page(e.status, f"Sign-in failed: {e}.")
-            clear(response, login.session_cookie, "strict")
         except Exception as e:  # only the kind: a message here may quote what the provider sent
             log.error("oidc: sign-in failed on an unexpected %s", type(e).__name__)
             response = _sign_in_page(502, "Sign-in failed: the identity provider's answer could not be handled.")
-            clear(response, login.session_cookie, "strict")
         else:
-            if done.session is None or done.cookie is None:
+            if done.session is None or done.cookie is None:  # someone else signed in at the provider in this browser
                 log.info("oidc: sign-in refused: sub=%s is not an administrator", done.sub)
                 response = _sign_in_page(403, NOT_AN_ADMINISTRATOR)
                 clear(response, login.session_cookie, "strict")
@@ -1282,7 +1285,7 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
         agent = request.scope.get(AGENT_SCOPE_KEY)
         if agent:
             if agent not in admins:
-                return JSONResponse({"error": "this token is not an administrator"}, status_code=403, headers=NO_STORE)
+                return JSONResponse({"error": NOT_ADMIN_TOKEN}, status_code=403, headers=NO_STORE)
             return JSONResponse({"via": "token", "name": agent}, headers=NO_STORE)
         session = request.scope.get(ADMIN_SESSION_KEY)
         if not isinstance(session, oidc_mod.Session):

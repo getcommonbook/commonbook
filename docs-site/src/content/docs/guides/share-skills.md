@@ -248,9 +248,12 @@ Register Commonbook as a client (some providers say application or relying party
   ID token or in the user info answer. Commonbook reads both: a claim the ID token does not carry is taken from the
   user info endpoint, and only when that answer is about the same user (`sub`).
 - **Client authentication** at the token endpoint with `client_secret_basic` or `client_secret_post`.
-- **ID token signature** with a key the provider publishes (RS256, ES256 and the like), or HS256 with the client
-  secret. Commonbook checks the signature, the issuer, the audience (only this client), `azp`, the expiry, the time it
-  was issued and the `nonce`.
+- **ID token signature** with an asymmetric key the provider publishes (RS256, ES256 and the like). Only a provider
+  whose discovery document lists no asymmetric algorithm at all may sign with the client secret (HS256, HS384, HS512,
+  each only when the secret is at least as long as the hash: 32, 48 or 64 bytes); a provider with a published key
+  never gets an HS-signed token accepted. To allow exactly one algorithm, set `COMMONBOOK_OIDC_ID_TOKEN_ALG`.
+  Commonbook checks the signature, the issuer, the audience (only this client), `azp`, the expiry, the time it was
+  issued and the `nonce`.
 
 The client secret must be at least 32 characters: Commonbook derives the key that signs its sessions from it.
 
@@ -264,9 +267,10 @@ The client secret must be at least 32 characters: Commonbook derives the key tha
 | `COMMONBOOK_PUBLIC_URL` | the URL browsers use to reach Commonbook, without a path, for example `https://commonbook.example`. The redirect URI is made from it, never from the request |
 | `COMMONBOOK_OIDC_ADMIN_GROUPS` | comma separated group names; a member of any of them is an administrator. Compared exactly as the provider sends them |
 | `COMMONBOOK_OIDC_GROUPS_CLAIM` | the claim that holds the groups, default `groups` |
-| `COMMONBOOK_OIDC_ADMIN_EMAILS` | comma separated e-mail addresses (case is ignored); one counts only when the provider says `email_verified` is `true` |
+| `COMMONBOOK_OIDC_ADMIN_EMAILS` | comma separated e-mail addresses, ASCII only (case is ignored); one counts only when the provider says `email_verified` is `true` for that same address |
 | `COMMONBOOK_OIDC_SCOPES` | default `openid profile email`; must include `openid` |
 | `COMMONBOOK_OIDC_SESSION_SECONDS` | how long a sign-in lasts, default `28800` (8 hours), from `300` to `86400` |
+| `COMMONBOOK_OIDC_ID_TOKEN_ALG` | optional: the one algorithm the ID token must be signed with, for example `RS256` or `ES256`. The provider must list it; `HS256`, `HS384` and `HS512` only for a provider that lists no asymmetric algorithm |
 | `COMMONBOOK_OIDC_ALLOW_HTTP` | `true` allows plain `http` for the issuer, its endpoints and the public URL, for a local test only. With an `http` public URL the cookies lose `Secure` and the `__Host-` prefix |
 
 Set the issuer, client id, client secret, public URL and at least one of the two administrator lists, or none of the
@@ -284,8 +288,10 @@ As with the other variables, add the ones you use to the `mcp` service's `enviro
 These pages were read in December 2026. Whatever the table says, copy the `issuer` value from your provider's own
 discovery document. What those pages also say that matters here:
 
-- **authentik:** the default `profile` scope mapping sends the user's group names in the `groups` claim (in the ID
-  token only with **Include claims in id_token** on; Commonbook also reads the user info, so either way works). Since
+- **authentik:** select a **Signing Key** on the provider: without one authentik signs with HS256 and the client
+  secret, which Commonbook accepts only when the discovery document lists no asymmetric algorithm. The default `profile` scope mapping sends the user's group names in the `groups`
+  claim (in the ID token only with **Include claims in id_token** on; Commonbook also reads the user info, so either
+  way works). Since
   authentik 2025.10, `email_verified` is false unless you set up e-mail verification, so an address in
   `COMMONBOOK_OIDC_ADMIN_EMAILS` does not count until then.
 - **Authelia:** groups come with the `groups` scope, by default in the user info answer and not in the ID token. Set
@@ -300,7 +306,9 @@ discovery document. What those pages also say that matters here:
    kept in a short-lived cookie (10 minutes, signed, `HttpOnly`), so the answer only counts in the browser that started
    the sign-in, and only once.
 2. On the way back (`/admin/callback`) Commonbook trades the code for tokens at the provider, checks the ID token and
-   reads the user info.
+   reads the user info. `email` and `email_verified` are taken as a pair from one place: from the user info when it
+   names an address, from the ID token otherwise. At most 4 sign-ins are finished at the same time; a fifth gets
+   "try again in a minute". A callback that fails leaves an existing session alone.
 3. A member of an administrator group, or the owner of a verified administrator address, gets a session cookie and
    lands on the admin page. Anyone else gets a page that says they are not an administrator, and no session.
 

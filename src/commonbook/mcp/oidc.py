@@ -8,9 +8,11 @@ The flow is the authorization code flow with PKCE (S256), state and nonce. The e
 <issuer>/.well-known/openid-configuration, whose `issuer` must equal the configured issuer exactly. state, nonce and the
 PKCE verifier travel in a short-lived signed HttpOnly cookie, so a callback only counts in the browser that started
 the sign-in, and only once. The ID token's signature is checked with the provider's published keys (PyJWT, which the
-MCP SDK already brings), and iss, aud, azp, exp, iat and nonce are checked too. Claims the ID token does not carry
-(some providers send groups or email_verified only there) are read from the UserInfo endpoint, whose `sub` must equal
-the ID token's.
+MCP SDK already brings); only a provider whose discovery document lists no asymmetric algorithm may sign with the
+client secret (HS256/384/512), and COMMONBOOK_OIDC_ID_TOKEN_ALG can pin one algorithm. iss, aud, azp, exp, iat and
+nonce are checked too. Claims the ID token does not carry (some providers send groups or email_verified only there) are
+read from the UserInfo endpoint, whose `sub` must equal the ID token's; email and email_verified come as a pair from
+one source. At most FINISH_MAX sign-ins are finished at once, since each may wait for the provider.
 
 An administrator is a member of one of COMMONBOOK_OIDC_ADMIN_GROUPS (read from the claim COMMONBOOK_OIDC_GROUPS_CLAIM),
 or the owner of one of COMMONBOOK_OIDC_ADMIN_EMAILS when the provider says `email_verified` is true. Only an
@@ -57,9 +59,10 @@ ADMIN_EMAILS_ENV = "COMMONBOOK_OIDC_ADMIN_EMAILS"  # comma separated; count only
 SCOPES_ENV = "COMMONBOOK_OIDC_SCOPES"  # space separated; default "openid profile email"
 SESSION_SECONDS_ENV = "COMMONBOOK_OIDC_SESSION_SECONDS"
 ALLOW_HTTP_ENV = "COMMONBOOK_OIDC_ALLOW_HTTP"  # "true": allow plain http, for a local test only
+ID_TOKEN_ALG_ENV = "COMMONBOOK_OIDC_ID_TOKEN_ALG"  # optional: the one algorithm the ID token must be signed with
 # Any of these set switches sign-in on, and then the required ones must all be set.
 OIDC_ENVS = (ISSUER_ENV, CLIENT_ID_ENV, CLIENT_SECRET_ENV, ADMIN_GROUPS_ENV, GROUPS_CLAIM_ENV, ADMIN_EMAILS_ENV,
-             SCOPES_ENV, SESSION_SECONDS_ENV, ALLOW_HTTP_ENV)
+             SCOPES_ENV, SESSION_SECONDS_ENV, ALLOW_HTTP_ENV, ID_TOKEN_ALG_ENV)
 
 LOGIN_PATH = "/admin/login"
 CALLBACK_PATH = "/admin/callback"
@@ -84,16 +87,23 @@ ID_TOKEN_MAX_AGE = 600  # an ID token issued longer ago than this (plus the leew
 COOKIE_MAX = 3800  # bytes; browsers keep at least 4096 per cookie, name and attributes included
 CODE_MAX = 4096
 SPENT_MAX = 10000  # finished sign-ins remembered, so a callback cannot be used twice
+FINISH_MAX = 4  # sign-ins finishing at the same time; each may wait TIMEOUT_SECONDS for the provider
 NAME_MAX = 100
 SUB_MAX = 255  # OpenID Connect Core 1.0, section 2: sub "MUST NOT exceed 255 ASCII characters"
 
-# Signature algorithms accepted for the ID token, when the provider lists them. HS* use the client secret as key
-# (OpenID Connect Core 1.0, section 3.1.3.7); "none" is never accepted.
+# Signature algorithms accepted for the ID token, when the provider lists them, with the key type they need. "none" is
+# never accepted.
 ASYMMETRIC_ALGS = {"RS256": "RSA", "RS384": "RSA", "RS512": "RSA", "PS256": "RSA", "PS384": "RSA", "PS512": "RSA",
                    "ES256": "EC", "ES384": "EC", "ES512": "EC", "EdDSA": "OKP"}
-HMAC_ALGS = frozenset({"HS256", "HS384", "HS512"})
+# Keyed with the client secret (OpenID Connect Core 1.0, section 3.1.3.7). Used only when the provider's discovery
+# document lists no asymmetric algorithm at all, so a token can never pick the client secret as its key while the
+# provider has a published key.
+# RFC 7518, section 3.2: the key must be at least as long as the hash, so a client secret shorter than that rules the
+# algorithm out.
+HMAC_ALGS = {"HS256": 32, "HS384": 48, "HS512": 64}
 
 UNAVAILABLE = "sign-in with the identity provider is unavailable right now"
+BUSY = "too many sign-ins are being finished right now; try again in a minute"
 _B64 = re.compile(r"[A-Za-z0-9_-]+")
 _SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")  # RFC 6749, section 3.3
 _ERROR_CODE = re.compile(r"[a-z_]{1,40}")
@@ -129,6 +139,7 @@ class OidcConfig:
     scopes: str = SCOPES_DEFAULT
     session_seconds: int = SESSION_DEFAULT
     allow_http: bool = False
+    id_token_alg: str | None = None  # the pinned ID token algorithm, or None for what discovery lists
 
     @property
     def redirect_uri(self) -> str:
@@ -204,8 +215,10 @@ def load_config(env: Mapping[str, str]) -> OidcConfig | None:
         raise ValueError(f"{CLIENT_SECRET_ENV} is shorter than {MIN_SECRET_LENGTH} characters; the session key is "
                          f"derived from it, so let the identity provider generate a longer one")
     for email in emails:
-        if "@" not in email or any(c.isspace() for c in email):
-            raise ValueError(f"{ADMIN_EMAILS_ENV} holds an entry that is not an e-mail address")
+        # ASCII only, so that comparing in lower case is plain ASCII case folding: Unicode lower() maps several
+        # different characters to one, and an internationalised address could then match another person's.
+        if not email.isascii() or "@" not in email or any(c.isspace() for c in email):
+            raise ValueError(f"{ADMIN_EMAILS_ENV} holds an entry that is not a plain ASCII e-mail address")
     claim = (env.get(GROUPS_CLAIM_ENV) or "").strip() or GROUPS_CLAIM_DEFAULT
     _plain(claim, GROUPS_CLAIM_ENV)
     if len(claim) > 200:
@@ -219,10 +232,15 @@ def load_config(env: Mapping[str, str]) -> OidcConfig | None:
         if not raw_seconds.isascii() or not raw_seconds.isdigit() or not SESSION_MIN <= int(raw_seconds) <= SESSION_MAX:
             raise ValueError(f"{SESSION_SECONDS_ENV} must be a whole number of seconds from {SESSION_MIN} to {SESSION_MAX}")
         seconds = int(raw_seconds)
+    alg = (env.get(ID_TOKEN_ALG_ENV) or "").strip() or None
+    if alg is not None and alg not in ASYMMETRIC_ALGS and alg not in HMAC_ALGS:
+        raise ValueError(f"{ID_TOKEN_ALG_ENV} must be one of {', '.join([*ASYMMETRIC_ALGS, *sorted(HMAC_ALGS)])}")
+    if alg in HMAC_ALGS and len(secret.encode("utf-8")) < HMAC_ALGS[alg]:
+        raise ValueError(f"{ID_TOKEN_ALG_ENV} {alg} needs a {CLIENT_SECRET_ENV} of at least {HMAC_ALGS[alg]} bytes")
     return OidcConfig(issuer=issuer, client_id=client_id, client_secret=secret,
                       public_url=public_origin(public, allow_http), admin_groups=frozenset(groups),
                       admin_emails=frozenset(e.lower() for e in emails), groups_claim=claim, scopes=scopes,
-                      session_seconds=seconds, allow_http=allow_http)
+                      session_seconds=seconds, allow_http=allow_http, id_token_alg=alg)
 
 
 # ---------- signed values ----------
@@ -362,9 +380,16 @@ class Provider:
         if methods is not None and (not isinstance(methods, list) or "S256" not in methods):
             raise OidcError("the identity provider does not offer PKCE with S256")
         listed = doc.get("id_token_signing_alg_values_supported")
-        algs = tuple(a for a in listed if a in ASYMMETRIC_ALGS or a in HMAC_ALGS) if isinstance(listed, list) else ()
+        listed = [a for a in listed if isinstance(a, str)] if isinstance(listed, list) else []
+        # Asymmetric algorithms when the provider lists any; the client secret as key only when it lists none.
+        secret_bytes = len(self.config.client_secret.encode("utf-8"))
+        algs = (tuple(a for a in listed if a in ASYMMETRIC_ALGS)
+                or tuple(a for a in listed if a in HMAC_ALGS and secret_bytes >= HMAC_ALGS[a]))
+        if self.config.id_token_alg is not None:
+            algs = tuple(a for a in algs if a == self.config.id_token_alg)
         if not algs:
-            raise OidcError("the identity provider signs ID tokens with no algorithm Commonbook accepts")
+            raise OidcError("the identity provider signs ID tokens with no algorithm Commonbook accepts"
+                            + (f" (it does not offer {ID_TOKEN_ALG_ENV})" if self.config.id_token_alg else ""))
         auth = doc.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])  # the default, Discovery 1.0
         if not isinstance(auth, list) or not {"client_secret_basic", "client_secret_post"} & set(auth):
             raise OidcError("the identity provider accepts neither client_secret_basic nor client_secret_post")
@@ -495,6 +520,7 @@ class OidcLogin:
         self._session_key = derive_key(config, "session")
         self._spent: dict[str, float] = {}
         self._spent_lock = threading.Lock()
+        self._finishing = threading.BoundedSemaphore(FINISH_MAX)
         prefix = "__Host-" if config.secure else ""
         self.session_cookie = f"{prefix}commonbook-admin"
         self.login_cookie = f"{prefix}commonbook-login"
@@ -518,7 +544,8 @@ class OidcLogin:
         return Started(url, cookie)
 
     def _spend(self, state: str, expires: float) -> bool:
-        """Mark a sign-in as finished; False when it already was."""
+        """Mark a sign-in as finished; False when it already was. An entry is never pushed out before its pre-login
+        cookie expires: when SPENT_MAX unexpired entries are kept, new sign-ins wait (OidcError 503)."""
         digest = hashlib.sha256(state.encode()).hexdigest()
         now = _now()
         with self._spent_lock:
@@ -526,10 +553,16 @@ class OidcLogin:
                 del self._spent[key]
             if digest in self._spent:
                 return False
-            while len(self._spent) >= SPENT_MAX:
-                del self._spent[next(iter(self._spent))]
+            if len(self._spent) >= SPENT_MAX:
+                raise OidcError(BUSY, 503)
             self._spent[digest] = expires
             return True
+
+    def _unspend(self, state: str) -> None:
+        """Forget a sign-in whose code the provider did not accept: that code cannot be used again anyway, so
+        keeping it would only let made-up codes fill the list."""
+        with self._spent_lock:
+            self._spent.pop(hashlib.sha256(state.encode()).hexdigest(), None)
 
     def finish(self, params: Mapping[str, str], login_cookie: str | None) -> Finished:
         """Finish a sign-in from the callback's query parameters and the pre-login cookie. OidcError with a status for
@@ -543,29 +576,40 @@ class OidcLogin:
         state = params.get("state") or ""
         if not hmac.compare_digest(state.encode(), started["state"].encode()):
             raise OidcError("this answer does not belong to the sign-in this browser started; start again", 400)
-        if not self._spend(started["state"], started["exp"]):
-            raise OidcError("this sign-in was already used; start again", 400)
         error = params.get("error")
-        if error is not None:
+        if error is not None:  # not recorded as used: nothing was sent to the provider, and nothing is granted
             code = error if _ERROR_CODE.fullmatch(error) else "other"
             log.info("oidc: the identity provider answered the sign-in with error=%s", code)
             raise OidcError("the identity provider did not sign you in", 403)
-        meta = self.provider.metadata()
-        iss = params.get("iss")
-        if iss is not None or meta.iss_parameter:  # RFC 9207, section 2.4
-            if iss != self.config.issuer:
-                raise OidcError("the answer comes from another identity provider", 400)
         code = params.get("code") or ""
         if not code or len(code) > CODE_MAX:
             raise OidcError("the identity provider sent no usable code", 400)
-        tokens = self.provider.exchange(meta, code, started["verifier"])
-        claims = self.validate_id_token(meta, tokens["id_token"], started["nonce"])
-        access = tokens.get("access_token")
-        if isinstance(access, str) and access and str(tokens.get("token_type", "")).lower() == "bearer":
-            info = self.provider.userinfo(meta, access, claims["sub"])
-            if info is not None:
-                claims = {**claims, **{k: info[k] for k in (self.config.groups_claim, "email", "email_verified",
-                                                            "name", "preferred_username") if k in info}}
+        # Every callback past this point may call the provider and wait for it; anyone can start a sign-in, so only
+        # FINISH_MAX of them run at once and the rest are turned away instead of holding a worker thread each.
+        if not self._finishing.acquire(blocking=False):
+            log.warning("oidc: sign-in refused: %d sign-ins are being finished already", FINISH_MAX)
+            raise OidcError(BUSY, 503)
+        try:
+            if not self._spend(started["state"], started["exp"]):
+                raise OidcError("this sign-in was already used; start again", 400)
+            try:
+                meta = self.provider.metadata()
+                iss = params.get("iss")
+                if iss is not None or meta.iss_parameter:  # RFC 9207, section 2.4
+                    if iss != self.config.issuer:
+                        raise OidcError("the answer comes from another identity provider", 400)
+                tokens = self.provider.exchange(meta, code, started["verifier"])
+            except BaseException:
+                self._unspend(started["state"])
+                raise
+            claims = self.validate_id_token(meta, tokens["id_token"], started["nonce"])
+            access = tokens.get("access_token")
+            if isinstance(access, str) and access and str(tokens.get("token_type", "")).lower() == "bearer":
+                info = self.provider.userinfo(meta, access, claims["sub"])
+                if info is not None:
+                    claims = merge_userinfo(claims, info, self.config.groups_claim)
+        finally:
+            self._finishing.release()
         via = self.admin_by(claims)
         name = display_name(claims)
         if not via:
@@ -578,7 +622,7 @@ class OidcLogin:
 
     def validate_id_token(self, meta: Metadata, token: str, nonce: str) -> dict:
         """The ID token's claims after the checks of OpenID Connect Core 1.0, section 3.1.3.7: signature with the
-        provider's key (or the client secret for HS*), iss, aud (only this client), azp, exp, iat and nonce."""
+        provider's published key (or the client secret, for a provider without one), iss, aud (only this client), azp, exp, iat and nonce."""
         cfg = self.config
         try:
             header = jwt.get_unverified_header(token)
@@ -587,7 +631,12 @@ class OidcLogin:
         alg = header.get("alg")
         if not isinstance(alg, str) or alg not in meta.algorithms:
             raise OidcError("the ID token is signed with an algorithm that is not allowed", 400)
-        key = cfg.client_secret.encode() if alg in HMAC_ALGS else self.provider.signing_key(meta, alg, header.get("kid"))
+        if cfg.id_token_alg is not None and alg != cfg.id_token_alg:
+            raise OidcError("the ID token is signed with an algorithm that is not allowed", 400)
+        if alg in HMAC_ALGS:  # only listed when the provider offers no asymmetric algorithm, see Provider._discover
+            key: object = cfg.client_secret.encode("utf-8")
+        else:
+            key = self.provider.signing_key(meta, alg, header.get("kid"))
         try:
             claims = jwt.decode(token, key, algorithms=[alg], audience=cfg.client_id, issuer=cfg.issuer,  # type: ignore[arg-type]
                                 leeway=LEEWAY_SECONDS, options={"require": ["iss", "sub", "aud", "exp", "iat"]})
@@ -629,7 +678,8 @@ class OidcLogin:
         if names & self.config.admin_groups:
             return "group"
         email = claims.get("email")
-        if claims.get("email_verified") is True and isinstance(email, str) and email.lower() in self.config.admin_emails:
+        if (claims.get("email_verified") is True and isinstance(email, str) and email.isascii()
+                and email.lower() in self.config.admin_emails):  # ASCII on both sides: lower() is ASCII case folding
             return "email"
         return ""
 
@@ -646,6 +696,18 @@ class OidcLogin:
         if exp <= now or iat > now + LEEWAY_SECONDS or exp - iat > self.config.session_seconds:
             return None
         return Session(sub, name, exp)
+
+
+def merge_userinfo(claims: Mapping[str, object], info: Mapping[str, object], groups_claim: str) -> dict:
+    """The ID token's claims with what the UserInfo answer adds, key by key. `email` and `email_verified` travel as
+    a pair: when UserInfo names an address, both come from UserInfo (a missing email_verified there is not made true
+    by the ID token's); otherwise both stay as the ID token has them. The caller has checked that UserInfo is about
+    the same `sub` (OpenID Connect Core 1.0, section 5.3.2)."""
+    merged = {**claims, **{k: info[k] for k in (groups_claim, "name", "preferred_username") if k in info}}
+    if "email" in info:
+        merged.pop("email_verified", None)
+        merged.update({k: info[k] for k in ("email", "email_verified") if k in info})
+    return merged
 
 
 def display_name(claims: Mapping[str, object]) -> str:

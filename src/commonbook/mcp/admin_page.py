@@ -174,6 +174,7 @@ pre {
   var CONFIG = "/admin/api/config";
   var ME = "/admin/api/me";
   var LOGOUT = "/admin/logout";
+  var NOT_ADMIN = "this token is not an administrator";  // the server's 403 text for a token that is no administrator
   var KEY = "commonbook-admin-token";
   var TIMEOUT_MS = 30000;
 
@@ -283,17 +284,19 @@ pre {
     });
   }
 
-  // Returns true when the response was an auth failure and the page went back to sign-in.
-  function handleAuth(status) {
+  // Returns true when the response was an auth failure and the page went back to sign-in. Only the server's own
+  // not-an-administrator answer counts as such; any other 403 (a refused Origin, say) keeps the session and its text
+  // is shown where the request was made.
+  function handleAuth(status, body) {
     var viaToken = mode === "token";
     if (status === 401) {
       setToken("");
       showSignIn(viaToken ? "This token was not accepted." : "Your session has ended. Sign in again.");
       return true;
     }
-    if (status === 403) {
+    if (status === 403 && body && body.error === NOT_ADMIN) {
       setToken("");
-      showSignIn(viaToken ? "This token is not an administrator." : "This account is not an administrator.");
+      showSignIn("This token is not an administrator.");
       return true;
     }
     return false;
@@ -426,7 +429,7 @@ pre {
     // The commit this page showed goes along: the server refuses when the proposal changed since.
     request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + spec.path,
             { sha: String(proposal.sha || "") }).then(function (result) {
-      if (handleAuth(result.status)) { return; }
+      if (handleAuth(result.status, result.body)) { return; }
       if (result.status === 200 && result.body && result.body.ok === true) {
         card.remove();
         setStatus(spec.done(name), "ok");
@@ -469,7 +472,7 @@ pre {
       if (serial !== loadSerial) { return; }
       el.loading.hidden = true;
       el.refresh.disabled = false;
-      if (handleAuth(result.status)) { return; }
+      if (handleAuth(result.status, result.body)) { return; }
       if (result.status !== 200 || !result.body || !Array.isArray(result.body.proposals)) {
         el.listError.textContent = result.status === 200 ?
           "The server sent an answer this page does not understand." : errorText(result.status, result.body);

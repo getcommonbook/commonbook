@@ -522,7 +522,8 @@ def test_admin_api_needs_an_administrator(gitea):
     assert gitea.pulls[7]["state"] == "open"
 
 
-def test_admin_lists_approves_and_rejects(gitea):
+def test_admin_lists_approves_and_rejects(gitea, caplog):
+    caplog.set_level("INFO", logger="commonbook.mcp")
     share.propose(gitea.target, SKILL)
     share.propose(gitea.target, SKILL.replace("Water Garden", "Pdf Tools"))
     with _admin_client(gitea) as client:
@@ -542,6 +543,10 @@ def test_admin_lists_approves_and_rejects(gitea):
         assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json() == {"proposals": []}
         assert client.get(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 405
     assert gitea.pulls[7]["merged"] is True and gitea.pulls[8]["merged"] is False
+    # The log names the action, not the decorator's wrapper (it said "inner" before).
+    assert "admin=alice via=token approve proposal=7 name=water-garden" in caplog.text
+    assert "admin=alice via=token reject proposal=8 name=pdf-tools" in caplog.text
+    assert "inner" not in caplog.text
 
 
 def test_admin_routes_exist_only_with_sharing_and_administrators(gitea):
