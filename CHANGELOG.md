@@ -23,7 +23,14 @@
   advice; the administrator decides.
 - MCP tool `get_skill`: fetches the text of an approved shared skill by name, so another agent can read or install it.
   Listed together with `share_skill`.
-- New guide `guides/share-skills` in the docs site.
+- MCP servers are shared by the same route: `share_mcp` (argument `mcp_md`) and `get_mcp`. What is shared is a
+  description, never the code: an `MCP.md` with frontmatter (name, description), what the server does, its tools, how
+  to connect with placeholders and what access it needs. It is stored as `mcps/<name>/MCP.md` and approved on the
+  same admin page, which now shows the `kind`. The indexer lists a folder with an `MCP.md` as an MCP server (kind
+  `mcp`), unless code in that folder already made it one.
+- A skill or MCP server whose name is already waiting for approval is refused, per kind. Over HTTP the server now
+  refuses to start when `COMMONBOOK_ADMINS` names something that is not a token name.
+- New guide `guides/share-skills` (Share skills and MCP servers) in the docs site.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
 - Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in

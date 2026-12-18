@@ -212,12 +212,14 @@ pre {
   }
 
   // Resolves to {status, body}; rejects with Error(message) when the request itself failed.
-  function request(method, path) {
+  function request(method, path, payload) {
     var controller = new AbortController();
     var timer = window.setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
     return window.fetch(path, {
       method: method,
-      headers: { "Authorization": "Bearer " + getToken(), "Accept": "application/json" },
+      headers: { "Authorization": "Bearer " + getToken(), "Accept": "application/json",
+                 "Content-Type": "application/json" },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
       credentials: "omit",
       cache: "no-store",
       signal: controller.signal
@@ -294,13 +296,15 @@ pre {
     var heading = make("h2", "", name);
     heading.id = headingId;
     card.appendChild(heading);
-    var when = "Proposed " + formatDate(proposal.created) + " (id " + String(proposal.id) + ")";
+    var isMcp = proposal.kind === "mcp";
+    var when = (isMcp ? "MCP server" : "Skill") + ", proposed " + formatDate(proposal.created) +
+      " (id " + String(proposal.id) + ")";
     card.appendChild(make("p", "meta", when));
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings");
     renderReview(card, proposal.review);
 
     var preId = "proposal-" + String(proposal.id) + "-text";
-    card.appendChild(make("h3", "", "SKILL.md"));
+    card.appendChild(make("h3", "", isMcp ? "MCP.md" : "SKILL.md"));
     var pre = make("pre", "", proposal.skill_md);
     pre.id = preId;
     pre.tabIndex = 0;
@@ -368,7 +372,9 @@ pre {
     yes.disabled = true;
     cancel.disabled = true;
     setStatus("Working on " + name + "...", "");
-    request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + spec.path).then(function (result) {
+    // The commit this page showed goes along: the server refuses when the proposal changed since.
+    request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + spec.path,
+            { sha: String(proposal.sha || "") }).then(function (result) {
       if (handleAuth(result.status)) { return; }
       if (result.status === 200 && result.body && result.body.ok === true) {
         card.remove();

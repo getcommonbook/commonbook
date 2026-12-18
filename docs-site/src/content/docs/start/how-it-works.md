@@ -24,7 +24,7 @@ Nothing has to be registered. Commonbook detects work from files that already ex
 | Kind | Detected from |
 |---|---|
 | `skill` | a folder with a `SKILL.md` (Claude Code and Agent Skills); name and description from its frontmatter |
-| `mcp` | a `package.json` or `pyproject.toml` that depends on an MCP SDK |
+| `mcp` | a `package.json` or `pyproject.toml` that depends on an MCP SDK, or a folder with an `MCP.md` that describes an MCP server without its code (see [Share skills and MCP servers](../../guides/share-skills/)). Code wins: a folder that the first rule already made an MCP server is not listed twice |
 | `tool` | an executable script with a shebang in a place like `bin/`, `scripts/` or `tools/` |
 | `doc` | `README.md` files and Markdown under `docs/` |
 

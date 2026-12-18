@@ -1,14 +1,23 @@
 ---
-title: Share skills
-description: Share a skill with your whole organisation through Commonbook, without a repository, token or git. An administrator approves it on a web page.
+title: Share skills and MCP servers
+description: Share a skill or an MCP server with your whole organisation through Commonbook, without a repository, token or git. An administrator approves it on a web page.
 ---
-Commonbook is where an organisation shares its skills. A user asks their agent to share a skill; an administrator
-approves or rejects it on a Commonbook page; after approval every agent of the organisation can find it and fetch it.
-Nobody has to open a git forge. The shared skills repository on your forge is only the storage behind this: the
+Commonbook is where an organisation shares its skills and its MCP servers. A user asks their agent to share one; an
+administrator approves or rejects it on a Commonbook page; after approval every agent of the organisation can find it
+and fetch it. Nobody has to open a git forge. The shared repository on your forge is only the storage behind this: the
 administrator sets it up once.
 
-This page follows the skill on its way, then covers the setup. The tools are described in the
-[MCP reference](../../reference/mcp/), the variables in [Environment](../../reference/environment/).
+This page follows a skill on its way, then covers MCP servers, which take the same route, and the setup. The tools
+are described in the [MCP reference](../../reference/mcp/), the variables in
+[Environment](../../reference/environment/).
+
+| | Skill | MCP server |
+|---|---|---|
+| Share with | `share_skill` (argument `skill_md`) | `share_mcp` (argument `mcp_md`) |
+| What is sent | the text of `SKILL.md` | a description in `MCP.md`, never the code |
+| Stored as | `skills/<name>/SKILL.md` | `mcps/<name>/MCP.md` |
+| Fetch with | `get_skill` | `get_mcp` |
+| Indexed as kind | `skill` | `mcp` |
 
 ## What a user does
 
@@ -33,8 +42,8 @@ Before anything is stored, the server checks the text:
 1. **Frontmatter.** The `SKILL.md` must start with a frontmatter block that has a `name` and a `description` of at
    least 20 characters. The name becomes the skill's folder name (lower case letters, digits and single dashes, at
    most 64 characters). The text may be at most 65536 characters.
-2. **Name already indexed.** A skill of that name already in the index stops the call, and the answer gives its link,
-   so the user can extend that one with its owner instead.
+2. **Name already indexed (skills only).** A skill of that name already in the index stops the call, and the answer
+   gives its link, so the user can extend that one with its owner instead. There is no such lookup for MCP servers.
 3. **Secrets and private details, by pattern.** The check looks for private keys, access tokens, JSON web tokens,
    authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`, `token` or
    `api_key`, e-mail addresses, private IP addresses and home folder paths. A finding stops the call. The answer
@@ -42,12 +51,32 @@ Before anything is stored, the server checks the text:
    again.
 4. **The hourly limit.** A caller can make 5 proposals per hour. A text that is refused before it is stored does not
    use up one of the five.
-5. **The name must be free in the shared skills repository.** If a skill of that name is already stored there, the
-   call is refused. This also catches a skill that was approved but is not indexed yet.
+5. **The name must be free, per kind.** If a proposal of that name and kind is already waiting for approval (the
+   answer says it "is already waiting for approval"), or the name is already stored in the shared repository, the call
+   is refused. The second case also catches one that was approved but is not indexed yet. A skill and an MCP server
+   can have the same name. The search for waiting proposals looks at the 50 oldest open ones.
 
 The pattern check has limits. It does not know a host name, a person or a customer, so it cannot catch them. That is
 why the agent is told to remove them first and to show the user the text, and why the administrator reads the
 proposal before approving it.
+
+## MCP servers
+
+An MCP server is shared by the same route, with `share_mcp`. What the user shares is a description, never the
+code: one Markdown text, `MCP.md`, that starts with a frontmatter block with a `name` and a `description` and then
+says what the server does, which tools it offers, how to install or connect to it (the command or URL, with
+placeholders where a host, account or token goes) and what access it needs. The agent is told to leave out every
+secret, replace private details with neutral examples, show the user the exact text and wait for their OK.
+
+The checks are those of a skill: frontmatter, the pattern check for secrets and private details, the hourly limit
+(skills and MCP servers share the five), and a name that is not yet waiting or stored. The proposal is stored as
+`mcps/<name>/MCP.md` and waits on a branch `share-mcp/<name>-<random>`. The admin page shows it as `MCP.md`, and the
+administrator approves or rejects it the same way.
+
+After approval, `get_mcp` fetches the description by name at once. The indexer lists a folder with an `MCP.md` as an
+MCP server (kind `mcp`), with its name and summary from the frontmatter, unless code in that folder already made it
+an MCP server. So `find_existing` finds it after the next index run, like any other. The storage repository must be
+indexed for this too.
 
 ## The optional AI review
 
@@ -58,7 +87,8 @@ unless `COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The endpoi
 The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
 on the admin page next to the proposal. It has a verdict, a one-line summary and at most 8 short points. The model is
 told to judge three things: hidden, harmful or out-of-scope instructions; private details that are still in the
-text; and whether the skill is clear enough for another agent to follow. The verdicts mean:
+text; and whether the skill is clear enough for another agent to follow. The instructions to the model are written
+for skills and are the same for an MCP server's description. The verdicts mean:
 
 | Verdict | Meaning |
 |---|---|
@@ -102,8 +132,9 @@ or the bot account may not merge in that repository: see the setup below.
    until the user decides to install it, and the tool description tells the agent to show the user what the skill does
    before it writes it into their skills folder.
 
-`get_skill` reads from the shared skills repository, not from the index. It finds a skill the moment it is approved,
-but only skills that were shared through `share_skill` (or are stored in that repository under `skills/<name>/SKILL.md`).
+`get_skill` reads from the shared repository, not from the index. It finds a skill the moment it is approved, but only
+skills that were shared through `share_skill` (or are stored in that repository under `skills/<name>/SKILL.md`).
+`get_mcp` does the same for MCP servers, under `mcps/<name>/MCP.md`.
 
 ## Setup for the administrator
 
@@ -136,15 +167,16 @@ at start.
 The shipped `compose.yaml` does not pass these variables to the `mcp` service. Add the ones you use under its
 `environment:`, next to `COMMONBOOK_MCP_TOKENS`, and put the values in `.env`.
 
-With these three set, the tools `share_skill` and `get_skill` are listed.
+With these three set, the tools `share_skill`, `get_skill`, `share_mcp` and `get_mcp` are listed.
 
 ### 3. Name the administrators
 
 `COMMONBOOK_ADMINS` is a comma separated list of token names from `COMMONBOOK_MCP_TOKENS`, for example
 `COMMONBOOK_ADMINS=alice,bob`. See [One token per agent](../configure/#one-token-per-agent) for how to make those
 tokens. An administrator uses their own token on the admin page, the same one their agent uses. The single
-`COMMONBOOK_MCP_TOKEN` has the name `default`. Without `COMMONBOOK_ADMINS`, the admin page and its API do not exist,
-and proposals can only be handled on the forge.
+`COMMONBOOK_MCP_TOKEN` has the name `default`. Over HTTP the server refuses to start when `COMMONBOOK_ADMINS` names
+something that is not a token name, so a typo cannot leave you without an administrator. Without `COMMONBOOK_ADMINS`,
+the admin page and its API do not exist, and proposals can only be handled on the forge.
 
 The admin page needs a token to sign in, so the server must run with tokens. `/admin` is served over the HTTP
 transport only; add `/admin` and `/admin/api/proposals` to the paths your reverse proxy forwards (see
@@ -153,8 +185,8 @@ transport only; add `/admin` and `/admin/api/proposals` to the paths your revers
 ### 4. Add the repository to the indexed sources
 
 The storage repository must be one of the indexed sources in `repos.yaml` (see
-[Configure](../configure/#sources-reposyaml)), or approved skills are not found by `find_existing`. The indexer reads
-`skills/<name>/SKILL.md` like any other skill in git.
+[Configure](../configure/#sources-reposyaml)), or approved skills and MCP servers are not found by `find_existing`. The
+indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<name>/MCP.md` as an MCP server.
 
 ### 5. Optional: the AI review
 
@@ -173,6 +205,8 @@ setup too: without it there are no proposals.
 - **Gitea only.** The storage repository must be on a Gitea server. Other forges are not supported for sharing.
 - **One file per skill.** A skill is its `SKILL.md`. A skill that needs scripts or other files cannot be shared
   this way yet.
+- **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
+  about what the code does, and the administrator cannot see the code in this route.
 - **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot
   recognise a host name, a person or a customer.
 - **An AI review is advice.** It can be wrong, and a skill can be written to fool it. The administrator reads the

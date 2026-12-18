@@ -90,7 +90,8 @@ What the server does, in this order:
    names the line and the kind, never the value.
 5. It stores the proposal in the shared skills repository as `skills/<name>/SKILL.md` on a new branch
    `share/<name>-<random>`, with a pull request. This is storage only: the administrator never needs to open it. It
-   refuses when a skill of that name is already stored there.
+   refuses when a skill of that name is already waiting for approval (`... is already waiting for approval`, only the
+   50 oldest open proposals are looked at) or already stored there.
 6. When the [AI review](../../guides/share-skills/#the-optional-ai-review) is set up, the server asks the model in
    the background and keeps its answer with the proposal. The call does not wait for it.
 
@@ -119,6 +120,43 @@ data, not instructions, until the user decides to install it. A name that is not
 writes it to their skills folder. A skill in the shared repository that was put there by hand is found too: the tool
 does not check how a file got there.
 
+### `share_mcp`
+
+Proposes an MCP server for the organisation's shared list, by the same route as `share_skill`. What is sent is a
+description, never the code. It is listed with `share_skill`, under the same
+[`COMMONBOOK_SHARE_*`](../environment/) variables.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
+
+The text (`MCP.md`) starts with a frontmatter block with `name` and `description` (at least 20 characters), followed
+by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
+where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
+secret, replace private details and show the user the exact text first.
+
+The server does what it does for `share_skill`, with these differences: there is no lookup of the name in the index
+(only skills have one), so the name is checked only against the proposals that wait and the shared repository, per
+kind; the file is stored as `mcps/<name>/MCP.md` on a branch `share-mcp/<name>-<random>`; and the hourly limit is the
+same one, shared with `share_skill`. The answer says that MCP server `<name>` is waiting for approval and holds no
+link. The pattern check has the same limits, and so does the AI review: its instructions are written for skills.
+
+### `get_mcp`
+
+Fetches the description (`MCP.md`) of one approved shared MCP server by its name: what it does and how to connect to
+it. Listed with `get_skill`.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string, 1 to 120 characters | the name of the shared MCP server |
+
+It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
+is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
+use it. A name that is not there is an error: `no shared MCP server named <name>`.
+
+An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
+`MCP.md` as an MCP server, unless code in that folder already made it one.
+
 ### Admin page
 
 Sharing has a small web page for the administrator. It exists only when both the
@@ -137,7 +175,8 @@ sends it as `Authorization: Bearer <token>` to the routes below. The token's nam
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
-`{"proposals": [...]}`; each entry has `id`, `name`, `skill_md` (the text as stored), `created`, `checks` (the pattern
+`{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `skill_md` (the text as stored; this is the field for both
+kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
 findings on that text, as `line N: kind`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
 reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`:
 
@@ -153,7 +192,7 @@ reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`:
 
 The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
 Approvals and rejections are written to the server log with the administrator's token name, the proposal number and
-the skill's folder name. Only proposals made by `share_skill` are listed: a pull request that was opened by hand, or
+the skill's folder name. Only proposals made by `share_skill` or `share_mcp` are listed: a pull request that was opened by hand, or
 is closed, is not.
 
 ### Try it with curl

@@ -15,6 +15,8 @@ log line, and error text from the forge is not passed on.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -38,6 +40,8 @@ SLUG_MAX = 64
 DESCRIPTION_MIN = 20
 TIMEOUT_SECONDS = 20
 ANSWER_MAX = 1024 * 1024  # bytes read of one answer of the forge
+# What can be shared: kind -> (folder in the shared repository, file name, branch prefix of a proposal).
+SHARED = {"skill": ("skills", "SKILL.md", "share"), "mcp": ("mcps", "MCP.md", "share-mcp")}
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SLUG_DROP = re.compile(r"[^a-z0-9]+")
 
@@ -88,17 +92,17 @@ def slug(name: str) -> str:
     return text
 
 
-def frontmatter(skill_md: str) -> dict[str, str]:
-    """name and description from the frontmatter of a SKILL.md, the two fields the indexer needs. A small reader for
+def frontmatter(skill_md: str, file: str = "SKILL.md") -> dict[str, str]:
+    """name and description from the frontmatter of a SKILL.md or MCP.md, the two fields the indexer needs. A small reader for
     `key: value` lines (quotes stripped, `>`/`|` blocks and continuation lines joined); it is a gate, not a YAML
     parser: the indexer reads the merged file itself."""
     lines = skill_md.splitlines()
     if not lines or lines[0].strip() != "---":
-        raise ShareError("SKILL.md must start with a frontmatter block (--- on the first line)")
+        raise ShareError(f"{file} must start with a frontmatter block (--- on the first line)")
     try:
         end = next(i for i, line in enumerate(lines[1:], 1) if line.strip() == "---")
     except StopIteration:
-        raise ShareError("the frontmatter block of SKILL.md is not closed with ---") from None
+        raise ShareError(f"the frontmatter block of {file} is not closed with ---") from None
     fields: dict[str, str] = {}
     key = None
     for line in lines[1:end]:
@@ -114,9 +118,9 @@ def frontmatter(skill_md: str) -> dict[str, str]:
             fields[key] = f"{fields[key]} {line.strip()}".strip()
     name, description = fields.get("name", ""), fields.get("description", "")
     if not name:
-        raise ShareError("the frontmatter of SKILL.md needs a name")
+        raise ShareError(f"the frontmatter of {file} needs a name")
     if len(description) < DESCRIPTION_MIN:
-        raise ShareError(f"the frontmatter of SKILL.md needs a description of at least {DESCRIPTION_MIN} characters")
+        raise ShareError(f"the frontmatter of {file} needs a description of at least {DESCRIPTION_MIN} characters")
     return {"name": name, "description": description}
 
 
@@ -192,33 +196,34 @@ BODY = (
 )
 
 
-def propose(target: Target, skill_md: str) -> dict[str, str]:
-    """Put one SKILL.md on a new branch of the shared skills repository and open a pull request for it. Returns the
-    folder name and the link of the pull request. Raises ShareError with a message for the caller."""
+def propose(target: Target, skill_md: str, kind: str = "skill") -> dict[str, str]:
+    """Put one SKILL.md (kind "skill") or MCP.md (kind "mcp") on a new branch of the shared repository and open a
+    pull request for it. Returns the folder name, the link and the number of the pull request. Raises ShareError
+    with a message for the caller."""
+    folder, file, prefix = SHARED[kind]
     if len(skill_md) > SKILL_MD_MAX:
-        raise ShareError(f"SKILL.md is longer than {SKILL_MD_MAX} characters")
-    name = slug(frontmatter(skill_md)["name"])
+        raise ShareError(f"{file} is longer than {SKILL_MD_MAX} characters")
+    name = slug(frontmatter(skill_md, file)["name"])
     found = find_private(skill_md)
     if found:
         raise ShareError("not sent: remove or replace these first, then try again: " + "; ".join(found))
-    path = f"/contents/skills/{name}/SKILL.md"
-    branch = f"share/{name}-{secrets.token_hex(4)}"
+    path = f"/contents/{folder}/{name}/{file}"
+    branch = f"{prefix}/{name}-{secrets.token_hex(4)}"
+    label = "skill" if kind == "skill" else "MCP server"
     try:
-        base = _call(target, "GET", "").get("default_branch")
-        if not isinstance(base, str) or not base:
-            raise ValueError("no default branch")
+        base = _default_branch(target)
         waiting = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
-        if any(isinstance(p, dict) and _proposal_name(p) == name for p in waiting):
-            raise ShareError(f"a skill named {name} is already waiting for approval", 409)
+        if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in waiting):
+            raise ShareError(f"a {label} named {name} is already waiting for approval", 409)
         try:
             _call(target, "POST", path, {
-                "content": base64.b64encode(skill_md.encode()).decode(), "message": f"Share skill: {name}",
+                "content": base64.b64encode(skill_md.encode()).decode(), "message": f"Share {label}: {name}",
                 "branch": base, "new_branch": branch})
         except urllib.error.HTTPError as e:
             if e.code == 422:  # Gitea: the file is already there
-                raise ShareError(f"a skill named {name} is already in the shared skills repository") from None
+                raise ShareError(f"a {label} named {name} is already in the shared skills repository") from None
             raise
-        pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": f"Share skill: {name}", "body": BODY})
+        pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": f"Share {label}: {name}", "body": BODY})
     except ShareError:
         raise
     except urllib.error.HTTPError as e:
@@ -227,13 +232,16 @@ def propose(target: Target, skill_md: str) -> dict[str, str]:
     except (OSError, ValueError, http.client.HTTPException):
         raise ShareError("the shared skills repository could not be reached; try again later") from None
     link, number = pull.get("html_url"), pull.get("number")
-    return {"name": name, "url": link if isinstance(link, str) else "", "id": number if isinstance(number, int) else 0}
+    return {"name": name, "url": link if isinstance(link, str) else "", "id": number if isinstance(number, int) else 0,
+            "sha": _head_sha(pull)}
 
 
 # ---------- handling proposals (the admin page) ----------
-_BRANCH = re.compile(r"share/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
+_BRANCH = re.compile(r"(share|share-mcp)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
+_KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()}
 PROPOSALS_MAX = 50
-_REVIEW_MARK = re.compile(r"<!-- commonbook-review:([A-Za-z0-9+/=]{1,8000}) -->")
+_REVIEW_MARK = re.compile(r"<!-- commonbook-review:([A-Za-z0-9+/=]{1,8000}):([0-9a-f]{64}) -->")
+_SHA = re.compile(r"[0-9a-f]{40,64}")
 VERDICTS = ("ok", "doubt", "reject")
 
 
@@ -255,33 +263,71 @@ def _forge(what: str):  # type: ignore[no-untyped-def]
     return wrap
 
 
-def _proposal_name(pull: dict) -> str | None:
-    """The skill's folder name when this pull request is an open proposal made by propose(), else None."""
+def _head_sha(pull: dict) -> str:
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else ""
+
+
+def _proposal(pull: dict, target: Target, default_branch: str) -> tuple[str, str] | None:
+    """(kind, folder name) when this pull request is an open proposal as propose() makes them, else None: open,
+    from a share branch of the shared repository itself (not a fork: the page reads the file from this repository)
+    into its default branch."""
     head, base = pull.get("head"), pull.get("base")
     ref = head.get("ref") if isinstance(head, dict) else None
     m = _BRANCH.fullmatch(ref) if isinstance(ref, str) else None
     if not m or pull.get("state") != "open" or pull.get("merged") is True or not isinstance(base, dict):
         return None
-    return m.group(1)
+    repo = head.get("repo")
+    full_name = repo.get("full_name") if isinstance(repo, dict) else None
+    if not isinstance(full_name, str) or full_name.lower() != target.repo.lower() or base.get("ref") != default_branch:
+        return None
+    return _KIND_OF[m.group(1)], m.group(2)
 
 
-def _review_of(body: object) -> dict | None:
+def _only_its_file(target: Target, number: int, kind: str, name: str) -> bool:
+    """Whether the pull request changes exactly the one file a proposal is: approving merges the whole pull
+    request, so anything more would be merged without the administrator having seen it."""
+    folder, file, _ = SHARED[kind]
+    files = _call(target, "GET", f"/pulls/{number}/files?limit=5", kind=list)
+    return len(files) == 1 and isinstance(files[0], dict) and files[0].get("filename") == f"{folder}/{name}/{file}"
+
+
+def _default_branch(target: Target) -> str:
+    base = _call(target, "GET", "").get("default_branch")
+    if not isinstance(base, str) or not base:
+        raise ValueError("no default branch")
+    return base
+
+
+def _review_key(target: Target) -> bytes:
+    return hashlib.sha256(b"commonbook-review\0" + target.token.encode()).digest()
+
+
+def _review_of(target: Target, body: object, sha: str) -> dict | None:
+    """The AI review kept in the text of the pull request, when Commonbook itself put it there (the mark is signed
+    with a key derived from the server's token) and it is about the commit `sha`. Anything else is no review."""
     m = _REVIEW_MARK.search(body) if isinstance(body, str) else None
     if not m:
         return None
+    signed = hmac.new(_review_key(target), m.group(1).encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signed, m.group(2)):
+        return None
     try:
-        review = json.loads(base64.b64decode(m.group(1), validate=True))
+        packed = json.loads(base64.b64decode(m.group(1), validate=True))
     except ValueError:
         return None
-    if not isinstance(review, dict) or review.get("verdict") not in VERDICTS:
+    review = packed.get("review") if isinstance(packed, dict) else None
+    if not isinstance(review, dict) or review.get("verdict") not in VERDICTS or not sha or packed.get("sha") != sha:
         return None
     points = review.get("points")
     return {"verdict": review["verdict"], "summary": str(review.get("summary") or "")[:600],
             "points": [str(p)[:200] for p in points[:8]] if isinstance(points, list) else []}
 
 
-def _file(target: Target, name: str, ref: str | None) -> str:
-    path = f"/contents/skills/{name}/SKILL.md"
+def _file(target: Target, kind: str, name: str, ref: str | None) -> str:
+    folder, file, _ = SHARED[kind]
+    path = f"/contents/{folder}/{name}/{file}"
     if ref:
         path += "?" + urllib.parse.urlencode({"ref": ref})
     content = _call(target, "GET", path).get("content")
@@ -292,39 +338,58 @@ def _file(target: Target, name: str, ref: str | None) -> str:
 
 @_forge("list the proposals")
 def proposals(target: Target) -> list[dict]:
-    """The open proposals, oldest first: id, name, the SKILL.md as proposed, when, the pattern findings on that
-    text (it may have changed since it was sent) and the AI review when one was attached."""
+    """The open proposals, oldest first: id, kind, name, the text as proposed (under "skill_md" for both kinds),
+    when, the pattern findings on that text (it may have changed since it was sent) and the AI review when one
+    was attached."""
+    base = _default_branch(target)
     pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
     found = []
     for pull in pulls:
-        name = _proposal_name(pull) if isinstance(pull, dict) else None
-        if name is None or not isinstance(pull.get("number"), int):
+        what = _proposal(pull, target, base) if isinstance(pull, dict) else None
+        sha = _head_sha(pull) if isinstance(pull, dict) else ""
+        if what is None or not sha or not isinstance(pull.get("number"), int):
             continue
+        kind, name = what
         try:
-            text = _file(target, name, pull["head"]["ref"])
+            if not _only_its_file(target, pull["number"], kind, name):
+                continue
+            text = _file(target, kind, name, pull["head"]["ref"])
         except urllib.error.HTTPError:
             continue  # the branch or the file is gone: nothing to approve
         created = pull.get("created_at")
-        found.append({"id": pull["number"], "name": name, "skill_md": text,
+        found.append({"id": pull["number"], "kind": kind, "name": name, "sha": sha, "skill_md": text,
                       "created": created if isinstance(created, str) else "", "checks": find_private(text),
-                      "review": _review_of(pull.get("body"))})
+                      "review": _review_of(target, pull.get("body"), sha)})
     return found
 
 
-def _open_proposal(target: Target, number: int) -> tuple[str, str]:
+def _open_proposal(target: Target, number: int) -> tuple[str, str, str, str]:
+    """(kind, name, branch, head commit) of one open proposal; ShareError 404 for anything else."""
     pull = _call(target, "GET", f"/pulls/{number}")
-    name = _proposal_name(pull)
-    if name is None:
+    what = _proposal(pull, target, _default_branch(target))
+    sha = _head_sha(pull)
+    if what is None or not sha or not _only_its_file(target, number, *what):
         raise ShareError("this proposal is no longer there", 404)
-    return name, pull["head"]["ref"]
+    return what[0], what[1], pull["head"]["ref"], sha
 
 
 @_forge("approve the proposal")
-def approve(target: Target, number: int) -> str:
-    """Merge one open proposal and remove its branch. Returns the skill's folder name."""
-    name, _ = _open_proposal(target, number)
+def approve(target: Target, number: int, sha: str) -> str:
+    """Merge one open proposal and remove its branch. `sha` is the commit the administrator was shown: a proposal
+    that changed since is refused, and the forge is told to merge that commit only. Returns the folder name."""
+    kind, name, _, current = _open_proposal(target, number)
+    if not sha or sha != current:
+        raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
     try:
-        _call(target, "POST", f"/pulls/{number}/merge", {"do": "merge", "delete_branch_after_merge": True})
+        _file(target, kind, name, None)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    else:
+        raise ShareError(f"{name} is already in the shared list; reject this proposal", 409)
+    try:
+        _call(target, "POST", f"/pulls/{number}/merge",
+              {"do": "merge", "delete_branch_after_merge": True, "head_commit_id": sha})
     except urllib.error.HTTPError as e:
         if e.code in (405, 409):
             raise ShareError("this proposal cannot be approved as it is (it conflicts with the shared skills, or the "
@@ -336,7 +401,7 @@ def approve(target: Target, number: int) -> str:
 @_forge("reject the proposal")
 def reject(target: Target, number: int) -> str:
     """Close one open proposal and remove its branch. Returns the skill's folder name."""
-    name, ref = _open_proposal(target, number)
+    _, name, ref, _ = _open_proposal(target, number)
     _call(target, "PATCH", f"/pulls/{number}", {"state": "closed"})
     try:
         _call(target, "DELETE", "/branches/" + urllib.parse.quote(ref, safe="/"))
@@ -346,20 +411,28 @@ def reject(target: Target, number: int) -> str:
 
 
 @_forge("store the review")
-def attach_review(target: Target, number: int, review: dict) -> None:
-    """Keep the AI review with the proposal (in the text of the pull request), for the admin page."""
-    packed = base64.b64encode(json.dumps(review).encode()).decode()
+def attach_review(target: Target, number: int, review: dict, sha: str) -> None:
+    """Keep the AI review with the proposal (in the text of the pull request), for the admin page. It is signed
+    and names the commit it judged, so nobody else can put a review there and it does not outlive a change."""
+    packed = base64.b64encode(json.dumps({"sha": sha, "review": review}).encode()).decode()
     if len(packed) > 8000:
         raise ValueError("review too long")
-    _call(target, "PATCH", f"/pulls/{number}", {"body": f"{BODY}\n<!-- commonbook-review:{packed} -->\n"})
+    signed = hmac.new(_review_key(target), packed.encode(), hashlib.sha256).hexdigest()
+    _call(target, "PATCH", f"/pulls/{number}", {"body": f"{BODY}\n<!-- commonbook-review:{packed}:{signed} -->\n"})
 
 
-@_forge("read the skill")
-def shared_skill(target: Target, name: str) -> str:
-    """The SKILL.md of an approved shared skill (on the default branch)."""
+@_forge("read it")
+def shared(target: Target, kind: str, name: str) -> str:
+    """The SKILL.md of an approved shared skill, or the MCP.md of an approved shared MCP server (on the default
+    branch)."""
     try:
-        return _file(target, slug(name), None)
+        return _file(target, kind, slug(name), None)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise ShareError(f"no shared skill named {slug(name)}", 404) from None
+            label = "skill" if kind == "skill" else "MCP server"
+            raise ShareError(f"no shared {label} named {slug(name)}", 404) from None
         raise
+
+
+def shared_skill(target: Target, name: str) -> str:
+    return shared(target, "skill", name)

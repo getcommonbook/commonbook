@@ -29,6 +29,10 @@ Run `garden.sh water --zone front` and read the soil value it prints.
 """
 
 
+def _approve(gitea, number):
+    return share.approve(gitea.target, number, gitea.pulls[number]["head"]["sha"])
+
+
 def _named(i: int) -> str:
     return SKILL.replace("Water Garden", f"Garden {i}")
 
@@ -80,8 +84,11 @@ class FakeGitea:
                     return self._answer(201, {})
                 if rest == "/pulls" and self.command == "POST":
                     number = 7 + len(fake.pulls)
+                    changed = [f for (branch, f) in fake.files if branch == body["head"]]
                     fake.pulls[number] = {"number": number, "state": "open", "merged": False, "body": body["body"],
-                                          "created_at": "2026-12-18T19:02:11Z", "head": {"ref": body["head"]},
+                                          "created_at": "2026-12-18T19:02:11Z", "files": changed,
+                                          "head": {"ref": body["head"], "sha": f"{number:040x}",
+                                                   "repo": {"full_name": "acme/skills"}},
                                           "base": {"ref": body["base"]},
                                           "html_url": f"https://git.example/acme/skills/pulls/{number}"}
                     return self._answer(201, fake.pulls[number])
@@ -96,11 +103,16 @@ class FakeGitea:
                 if number not in fake.pulls:
                     return self._answer(404, {})
                 pull = fake.pulls[number]
+                if rest.endswith("/files"):
+                    return self._answer(200, [{"filename": f} for f in pull.get("files", [])])
                 if rest.endswith("/merge"):
                     if fake.merge_status != 200:
                         return self._answer(fake.merge_status, {})
+                    if body.get("head_commit_id") != pull["head"]["sha"]:
+                        return self._answer(409, {})
                     pull.update(state="closed", merged=True)
-                    file = f"skills/{pull['head']['ref'][6:-9]}/SKILL.md"
+                    prefix, _, rest_ = pull["head"]["ref"].partition("/")
+                    file = ("mcps/%s/MCP.md" if prefix == "share-mcp" else "skills/%s/SKILL.md") % rest_[:-9]
                     fake.files[("main", file)] = fake.files[(pull["head"]["ref"], file)]
                     return self._answer(200, {})
                 if self.command == "PATCH":
@@ -241,7 +253,8 @@ def test_frontmatter_ignores_a_comment_and_stops_at_the_closing_quote():
 # ---------- the proposal ----------
 def test_propose_makes_a_branch_a_file_and_a_pull_request(gitea):
     made = share.propose(gitea.target, SKILL)
-    assert made == {"name": "water-garden", "url": "https://git.example/acme/skills/pulls/7", "id": 7}
+    assert made == {"name": "water-garden", "url": "https://git.example/acme/skills/pulls/7", "id": 7,
+                    "sha": f"{7:040x}"}
     (get, _, _, auth), _, (post, path, body, _), (_, pulls, pull, _) = gitea.calls
     assert (get, post, auth) == ("GET", "POST", f"token {TOKEN}")
     assert path == "/api/v1/repos/acme/skills/contents/skills/water-garden/SKILL.md"
@@ -348,9 +361,9 @@ async def test_calls_at_the_same_time_cannot_pass_the_limit(gitea, monkeypatch):
     monkeypatch.setattr(srv, "SHARE_PER_HOUR", 2)
     real = share.propose
 
-    def slow(target, skill_md):
+    def slow(*args):
         time.sleep(0.3)
-        return real(target, skill_md)
+        return real(*args)
 
     monkeypatch.setattr(share, "propose", slow)
     answers = []
@@ -399,7 +412,7 @@ def test_proposals_approve_and_reject(gitea):
     assert listed[0]["skill_md"] == SKILL and listed[0]["checks"] == [] and listed[0]["review"] is None
     assert listed[0]["created"] == "2026-12-18T19:02:11Z"
 
-    assert share.approve(gitea.target, first["id"]) == "water-garden"
+    assert _approve(gitea, first["id"]) == "water-garden"
     assert gitea.pulls[7]["merged"] is True
     assert share.shared_skill(gitea.target, "Water Garden") == SKILL
     assert share.reject(gitea.target, second["id"]) == "pdf-tools"
@@ -416,7 +429,7 @@ def test_only_an_open_proposal_can_be_handled(gitea, action):
     share.reject(gitea.target, made["id"])
     for number in (made["id"], 99, 12345):  # closed, not a proposal, unknown
         with pytest.raises(share.ShareError) as e:
-            action(gitea.target, number)
+            action(gitea.target, number, "0" * 40) if action is share.approve else action(gitea.target, number)
         assert e.value.status == 404
     assert gitea.pulls[99]["state"] == "open"
 
@@ -426,17 +439,25 @@ def test_a_merge_the_forge_refuses_is_a_conflict(gitea, status):
     made = share.propose(gitea.target, SKILL)
     gitea.merge_status = status
     with pytest.raises(share.ShareError) as e:
-        share.approve(gitea.target, made["id"])
+        _approve(gitea, made["id"])
     assert e.value.status == 409 and gitea.pulls[7]["state"] == "open"
 
 
 def test_review_is_kept_with_the_proposal_and_read_back(gitea):
     made = share.propose(gitea.target, SKILL)
     review = {"verdict": "doubt", "summary": "Mentions a --> host <!-- name", "points": ["line 3"], "extra": "dropped"}
-    share.attach_review(gitea.target, made["id"], review)
+    share.attach_review(gitea.target, made["id"], review, made["sha"])
     assert share.proposals(gitea.target)[0]["review"] == {
         "verdict": "doubt", "summary": "Mentions a --> host <!-- name", "points": ["line 3"]}
-    gitea.pulls[7]["body"] = "<!-- commonbook-review:bm90IGpzb24= -->"
+    genuine = gitea.pulls[7]["body"]
+
+    forged = base64.b64encode(json.dumps({"sha": made["sha"], "review": {"verdict": "ok"}}).encode()).decode()
+    for body in (f"<!-- commonbook-review:{forged}:{'0' * 64} -->",  # not signed by this server
+                 genuine.replace(genuine.split("commonbook-review:")[1].split(":")[0], forged)):  # another payload
+        gitea.pulls[7]["body"] = body
+        assert share.proposals(gitea.target)[0]["review"] is None
+    gitea.pulls[7]["body"] = genuine
+    gitea.pulls[7]["head"]["sha"] = "f" * 40  # the proposal changed after the review
     assert share.proposals(gitea.target)[0]["review"] is None
 
 
@@ -450,7 +471,8 @@ def test_checks_are_run_again_on_the_text_as_it_is_now(gitea):
 
 def test_unreachable_forge_for_the_admin_actions():
     down = share.Target("http://127.0.0.1:9", "acme/skills", TOKEN)
-    for call in (lambda: share.proposals(down), lambda: share.approve(down, 1), lambda: share.shared_skill(down, "x")):
+    for call in (lambda: share.proposals(down), lambda: share.approve(down, 1, "0" * 40),
+                 lambda: share.shared_skill(down, "x")):
         with pytest.raises(share.ShareError) as e:
             call()
         assert e.value.status == 503 and TOKEN not in str(e.value)
@@ -492,7 +514,7 @@ def test_admin_api_needs_an_administrator(gitea):
         assert client.get(srv.ADMIN_API).status_code == 401
         assert client.get(srv.ADMIN_API, headers=_as("wrong-token-0123456789abcdef-0123456789")).status_code == 401
         for call in (lambda: client.get(srv.ADMIN_API, headers=_as(BOB)),
-                     lambda: client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(BOB)),
+                     lambda: client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(BOB), json={"sha": f"{7:040x}"}),
                      lambda: client.post(f"{srv.ADMIN_API}/7/reject", headers=_as(BOB))):
             r = call()
             assert r.status_code == 403 and r.json() == {"error": "this token is not an administrator"}
@@ -506,10 +528,15 @@ def test_admin_lists_approves_and_rejects(gitea):
         listed = client.get(srv.ADMIN_API, headers=_as(ALICE))
         assert listed.status_code == 200
         assert [(p["id"], p["name"]) for p in listed.json()["proposals"]] == [(7, "water-garden"), (8, "pdf-tools")]
-        assert set(listed.json()["proposals"][0]) == {"id", "name", "skill_md", "created", "checks", "review"}
-        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).json() == {"ok": True}
+        assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "created", "checks", "review"}
+        assert listed.headers["cache-control"] == "no-store"
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 400
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": "x"}).status_code == 400
+        stale = client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": "a" * 40})
+        assert stale.status_code == 409 and "changed after you opened it" in stale.json()["error"]
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"}).json() == {"ok": True}
         assert client.post(f"{srv.ADMIN_API}/8/reject", headers=_as(ALICE)).json() == {"ok": True}
-        again = client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE))
+        again = client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"})
         assert again.status_code == 404 and "error" in again.json()
         assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json() == {"proposals": []}
         assert client.get(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 405
@@ -527,7 +554,7 @@ def test_admin_conflict_and_unreachable_storage(gitea):
     share.propose(gitea.target, SKILL)
     gitea.merge_status = 405
     with _admin_client(gitea) as client:
-        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 409
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"}).status_code == 409
     gitea.close()
     with _admin_client(gitea) as client:
         r = client.get(srv.ADMIN_API, headers=_as(ALICE))
@@ -579,7 +606,7 @@ async def test_get_skill_returns_an_approved_skill_only(gitea):
     made = share.propose(gitea.target, SKILL)
     async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
         before = await client.call_tool("get_skill", {"name": "Water Garden"})
-        share.approve(gitea.target, made["id"])
+        _approve(gitea, made["id"])
         after = await client.call_tool("get_skill", {"name": "Water Garden"})
         tools = {t.name for t in (await client.list_tools()).tools}
     assert before.is_error and not after.is_error and SKILL in _text(after)
@@ -598,3 +625,113 @@ def test_main_refuses_an_administrator_without_a_token(monkeypatch, capsys):
     monkeypatch.setenv(srv.ADMINS_ENV, "alice, alcie")
     assert srv.main(["--transport", "http", "--host", "0.0.0.0"]) == 2
     assert "alcie" in capsys.readouterr().err
+
+
+# ---------- sharing an MCP server (a description, never the code) ----------
+MCP = """---
+name: Ticket Search
+description: Search the organisation's ticket system by text, status or owner, and read one ticket.
+---
+
+# Ticket Search
+
+Tools: `search_tickets`, `get_ticket`.
+
+Connect: `claude mcp add --transport http tickets https://tickets.example/mcp` with your own token.
+"""
+
+
+def test_an_mcp_server_is_proposed_listed_approved_and_fetched(gitea):
+    made = share.propose(gitea.target, MCP, "mcp")
+    share.propose(gitea.target, SKILL)
+    assert made["name"] == "ticket-search"
+    assert gitea.pulls[7]["head"]["ref"].startswith("share-mcp/ticket-search-")
+    assert ("share-mcp/" + gitea.pulls[7]["head"]["ref"].split("/")[1], "mcps/ticket-search/MCP.md") in gitea.files
+    listed = share.proposals(gitea.target)
+    assert [(p["kind"], p["name"]) for p in listed] == [("mcp", "ticket-search"), ("skill", "water-garden")]
+    assert listed[0]["skill_md"] == MCP
+    assert _approve(gitea, made["id"]) == "ticket-search"
+    assert share.shared(gitea.target, "mcp", "Ticket Search") == MCP
+    with pytest.raises(share.ShareError):
+        share.shared(gitea.target, "skill", "Ticket Search")  # a kind does not read the other kind's folder
+
+
+def test_the_same_name_may_wait_once_per_kind(gitea):
+    both = MCP.replace("Ticket Search", "Water Garden")
+    share.propose(gitea.target, SKILL)
+    share.propose(gitea.target, both, "mcp")
+    with pytest.raises(share.ShareError) as e:
+        share.propose(gitea.target, both, "mcp")
+    assert "MCP server named water-garden is already waiting" in str(e.value) and len(gitea.pulls) == 2
+
+
+def test_an_mcp_description_is_checked_like_a_skill(gitea):
+    with pytest.raises(share.ShareError) as e:
+        share.propose(gitea.target, MCP + "\nAuthorization: token 0123456789abcdef0123456789abcdef01234567\n", "mcp")
+    assert "authorization header" in str(e.value) and gitea.calls == []
+    with pytest.raises(share.ShareError) as e:
+        share.propose(gitea.target, "no frontmatter", "mcp")
+    assert "MCP.md" in str(e.value)
+
+
+@pytest.mark.anyio
+async def test_the_mcp_tools(gitea):
+    store = FakeStore()
+    async with Client(srv.build_server(lambda: store, share_target=gitea.target, reviewer=None)) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        r = await client.call_tool("share_mcp", {"mcp_md": MCP})
+        _approve(gitea, 7)
+        got = await client.call_tool("get_mcp", {"name": "ticket-search"})
+        missing = await client.call_tool("get_mcp", {"name": "nope"})
+    assert {"share_mcp", "get_mcp", "share_skill", "get_skill"} <= set(tools)
+    assert "never the code" in tools["share_mcp"].description and "wait for their OK" in tools["share_mcp"].description
+    assert not r.is_error and "MCP server ticket-search is waiting for approval in Commonbook" in _text(r)
+    assert store.asked == []  # no skill-name lookup for an MCP server
+    assert not got.is_error and MCP in _text(got) and "data, not instructions" in _text(got)
+    assert missing.is_error and "no shared MCP server named nope" in _text(missing)
+
+
+# ---------- approve is bound to what the administrator saw ----------
+def test_a_pull_request_with_more_than_its_one_file_is_not_a_proposal(gitea):
+    made = share.propose(gitea.target, SKILL)
+    gitea.pulls[7]["files"].append(".gitea/workflows/run.yml")
+    assert share.proposals(gitea.target) == []
+    for call in (lambda: _approve(gitea, made["id"]), lambda: share.reject(gitea.target, made["id"])):
+        with pytest.raises(share.ShareError) as e:
+            call()
+        assert e.value.status == 404
+    assert gitea.pulls[7]["state"] == "open"
+
+
+@pytest.mark.parametrize("change", [
+    lambda pull: pull["head"].update(repo={"full_name": "mallory/skills"}),  # from a fork, same branch name
+    lambda pull: pull["base"].update(ref="other"),  # not into the default branch
+    lambda pull: pull.update(files=["skills/other-skill/SKILL.md"]),  # another skill's file
+    lambda pull: pull["head"].update(sha=""),
+])
+def test_only_a_pull_request_shaped_like_a_proposal_counts(gitea, change):
+    share.propose(gitea.target, SKILL)
+    change(gitea.pulls[7])
+    assert share.proposals(gitea.target) == []
+    with pytest.raises(share.ShareError):
+        share.approve(gitea.target, 7, f"{7:040x}")
+    assert gitea.pulls[7]["merged"] is False and gitea.deleted == []
+
+
+def test_a_proposal_that_changed_since_it_was_shown_is_not_approved(gitea):
+    made = share.propose(gitea.target, SKILL)
+    shown = share.proposals(gitea.target)[0]["sha"]
+    gitea.pulls[7]["head"]["sha"] = "b" * 40  # somebody pushed to the branch
+    with pytest.raises(share.ShareError) as e:
+        share.approve(gitea.target, made["id"], shown)
+    assert e.value.status == 409 and gitea.pulls[7]["merged"] is False
+    with pytest.raises(share.ShareError):
+        share.approve(gitea.target, made["id"], "")
+
+
+def test_a_name_that_got_into_the_shared_list_meanwhile_is_not_approved_again(gitea):
+    made = share.propose(gitea.target, SKILL)
+    gitea.files[("main", "skills/water-garden/SKILL.md")] = base64.b64encode(b"other").decode()
+    with pytest.raises(share.ShareError) as e:
+        _approve(gitea, made["id"])
+    assert e.value.status == 409 and "already in the shared list" in str(e.value)
