@@ -9,7 +9,12 @@ It signs in one of two ways, as GET /admin/api/config says is possible: a pasted
 (sent as an Authorization header, cookies omitted), or the identity provider through the plain link to /admin/login,
 after which the browser holds an HttpOnly session cookie the page never reads (requests then send same-origin
 cookies and no Authorization header).
+
+The sections for tokens, people, administrators and the audit come from accounts_page.py and are put in where the
+markers /*ACCOUNTS_STYLE*/, <!--ACCOUNTS_SECTIONS--> and /*ACCOUNTS_SCRIPT*/ stand.
 """
+
+from . import accounts_page
 
 PAGE: str = r"""<!doctype html>
 <html lang="en">
@@ -127,6 +132,7 @@ pre {
 }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
 .confirm { font-weight: 600; overflow-wrap: anywhere; }
+/*ACCOUNTS_STYLE*/
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -165,6 +171,7 @@ pre {
     <p id="list-error" class="error" role="alert" hidden></p>
     <div id="proposals"></div>
   </section>
+<!--ACCOUNTS_SECTIONS-->
 </main>
 <script>
 (function () {
@@ -181,7 +188,7 @@ pre {
   // How this tab is signed in: "token" (a bearer token from sessionStorage), "oidc" (the session cookie the
   // identity provider sign-in left; HttpOnly, so this page never sees it) or "" (not signed in).
   var mode = "";
-  var config = { oidc: false, tokens: false };
+  var config = { oidc: false, tokens: false, accounts: false };
 
   var el = {
     bar: document.getElementById("session-bar"),
@@ -227,6 +234,7 @@ pre {
   function showSignIn(message) {
     mode = "";
     el.listView.hidden = true;
+    clearAccounts();
     el.bar.hidden = true;
     el.who.textContent = "";
     el.signinView.hidden = false;
@@ -468,6 +476,7 @@ pre {
     el.loading.hidden = false;
     el.proposals.textContent = "";
     el.refresh.disabled = true;
+    loadAccounts();
     request("GET", API).then(function (result) {
       if (serial !== loadSerial) { return; }
       el.loading.hidden = true;
@@ -507,6 +516,7 @@ pre {
   el.signout.addEventListener("click", function () {
     loadSerial++;
     el.proposals.textContent = "";
+    clearAccounts();
     setStatus("", "");
     if (mode !== "oidc") {
       setToken("");
@@ -531,6 +541,7 @@ pre {
       if (result.status !== 200 || !result.body) { throw new Error(errorText(result.status, result.body)); }
       config.oidc = result.body.oidc === true;
       config.tokens = result.body.tokens === true;
+      config.accounts = result.body.accounts === true;
       if (config.tokens && getToken()) {
         mode = "token";
         whoText = "Signed in with a Commonbook token";
@@ -553,9 +564,13 @@ pre {
     });
   }
 
+/*ACCOUNTS_SCRIPT*/
   start();
 }());
 </script>
 </body>
 </html>
 """
+PAGE = (PAGE.replace("/*ACCOUNTS_STYLE*/", accounts_page.STYLE.strip())
+        .replace("<!--ACCOUNTS_SECTIONS-->", accounts_page.SECTIONS.strip("\n"))
+        .replace("/*ACCOUNTS_SCRIPT*/", accounts_page.SCRIPT.strip("\n")))

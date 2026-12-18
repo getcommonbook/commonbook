@@ -175,7 +175,7 @@ session cookie and the page sends no token.
 
 | Route | What |
 |---|---|
-| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up. Nothing else |
+| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on. Nothing else |
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
@@ -218,6 +218,41 @@ With a bearer token they need no `Origin`. With the session cookie, `POST` needs
 `SameSite` does not hold. Approvals and rejections are written to the server log with who did it
 (`admin=<token name> via=token` or `admin=<subject> via=oidc`), the proposal number and the skill's folder name.
 
+#### Tokens, people and the audit
+
+The admin page's sections for [users and tokens](../../guides/share-skills/#users-and-tokens). Same rules as the
+proposal routes: an administrator's bearer token, or an administrator's session cookie, which needs an `Origin` equal
+to `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json` on a `POST`. A token administrator and a signed-in
+administrator can do the same things. Every answer is JSON with `Cache-Control: no-store`; an error is
+`{"error": "..."}`. A `POST` body is at most 1 KiB and must be a JSON object with exactly the fields named.
+
+| Route | What |
+|---|---|
+| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin` and `last_used_at`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false` and `ignored` (the environment has the same name). Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
+| `POST /admin/api/tokens` | body `{"name": "<agent>"}`: makes a token. 201 `{"id", "name", "token", "notice"}`. `token` is the raw token: this is the only answer that holds it |
+| `POST /admin/api/tokens/<id>/revoke` | revokes a database token; `{"ok": true}`. 404 for an id that is not an active database token: environment tokens are revoked in the environment |
+| `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `me` and `current_issuer` |
+| `POST /admin/api/people/<id>/grant` | body `{"role": "admin"}`: gives the role. `{"ok": true, "changed": bool}` (`false` when they had it) |
+| `POST /admin/api/people/<id>/revoke` | body `{"role": "admin"}`: takes the role away; a session that rests on it ends |
+| `POST /admin/api/people/<id>/forget` | deletes the person and their roles; the audit keeps its entries without the name |
+| `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in` and `me`. With the database down: the settings only, `"database": false` |
+| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
+
+| Status | Meaning |
+|---|---|
+| 200, 201 | done (201: a token was made) |
+| 400 | a body or `limit` that does not follow the rules above, a name that breaks the name rule, an unknown role |
+| 401, 403, 415 | as for the proposal routes |
+| 404 | no such token or person |
+| 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or the change would take away the caller's own last way in |
+| 503 | the database could not be reached |
+
+Database tokens are checked after the environment tokens, against a copy kept in each server process that is read
+again after 5 seconds. A revocation takes effect at once in the process that handled it and within 5 seconds in
+others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
+role) until it can. Environment tokens never wait for the database. Each change is logged as
+`accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
+
 #### Sign-in with an identity provider
 
 These routes exist only when `COMMONBOOK_OIDC_*` is set. They need no bearer token; each checks the sign-in or the
@@ -233,7 +268,9 @@ session itself. The answers are not cached and send no `Referer`.
 The session cookie is `__Host-commonbook-admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, path `/`; without the
 prefix and `Secure` only when `COMMONBOOK_PUBLIC_URL` is plain `http`). It holds the subject, a display name and the
 expiry, signed with HMAC-SHA256 under a key derived from the client secret. The server keeps no session list: a
-session lasts until it expires (`COMMONBOOK_OIDC_SESSION_SECONDS`) or the browser drops the cookie at sign-out.
+session lasts until it expires (`COMMONBOOK_OIDC_SESSION_SECONDS`) or the browser drops the cookie at sign-out. The
+cookie also says why its holder is an administrator (`group`, `email` or `role`); a `role` session counts only while
+the person still has the administrator role in Commonbook.
 
 ### Try it with curl
 
@@ -286,6 +323,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
 | `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
 | `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
+| `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |

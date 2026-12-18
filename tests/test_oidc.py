@@ -548,6 +548,48 @@ def test_a_full_list_of_used_sign_ins_turns_new_ones_away_without_forgetting_any
         assert "took too long" in _callback(client, one).text  # once expired, the cookie itself is refused
 
 
+def test_one_account_cannot_fill_the_list_of_used_sign_ins(gitea, idp, monkeypatch):
+    monkeypatch.setattr(oidc, "SUBJECT_SIGN_INS_MAX", 2)
+    monkeypatch.setattr(oidc, "SPENT_MAX", 4)
+    with _client(gitea, idp) as client:
+        mine = _started(client, idp, 3)
+        assert _callback(client, mine[0]).status_code == 303
+        assert _callback(client, mine[1]).status_code == 303
+        r = _callback(client, mine[2])  # a code the provider accepted, but this subject has its share already
+        assert r.status_code == 429 and "signed in too often" in r.text
+        assert "Max-Age=0" in " ".join(r.headers.get_list("set-cookie"))  # pre-login cookie cleared, as on any failure
+        # someone else still gets in: this account holds 2 of the 4 places, not 3
+        other = []
+        for _ in range(2):
+            code = idp.authorize(_start(client).headers["location"], {**ADMIN, "sub": "u-other"})
+            other.append({"cookie": client.cookies.get("__Host-commonbook-login"), "code": code,
+                          "state": idp.grants[code]["state"]})
+        client.cookies.clear()
+        assert [_callback(client, s).status_code for s in other] == [303, 303]
+        assert "already used" in _callback(client, mine[0]).text  # the accepted ones are still remembered
+        r = _callback(client, {**_started(client, idp, 1)[0]})  # list full (4): turned away before the provider
+        assert r.status_code == 503
+
+
+def test_the_per_subject_count_forgets_expired_sign_ins(idp, monkeypatch):
+    login = srv.load_login(_env(idp))
+    clock = [1000.0]
+    monkeypatch.setattr(oidc, "_now", lambda: clock[0])
+    monkeypatch.setattr(oidc, "SUBJECT_SIGN_INS_MAX", 2)
+    for state in ("a", "b"):
+        assert login._spend(state, clock[0] + oidc.LOGIN_SECONDS)
+        login._count_subject("u-1", state, clock[0] + oidc.LOGIN_SECONDS)
+    assert login._spend("c", clock[0] + oidc.LOGIN_SECONDS)
+    with pytest.raises(oidc.OidcError) as e:
+        login._count_subject("u-1", "c", clock[0] + oidc.LOGIN_SECONDS)
+    assert e.value.status == 429 and len(login._spent) == 2  # "c" left the list
+    login._count_subject("u-2", "c2", clock[0] + oidc.LOGIN_SECONDS)  # another subject is not affected
+    clock[0] += oidc.LOGIN_SECONDS + 1
+    assert login._spend("d", clock[0] + oidc.LOGIN_SECONDS)
+    login._count_subject("u-1", "d", clock[0] + oidc.LOGIN_SECONDS)  # a and b expired: room again
+    assert set(login._by_subject) == {"u-1"}
+
+
 def test_an_expired_or_forged_pre_login_cookie(gitea, idp, monkeypatch):
     with _client(gitea, idp) as client:
         code = idp.authorize(_start(client).headers["location"], ADMIN)
@@ -832,7 +874,8 @@ def test_the_page_signs_out_only_on_the_not_an_administrator_answer():
     page = srv.ADMIN_PAGE
     assert f'var NOT_ADMIN = "{srv.NOT_ADMIN_TOKEN}";' in page
     assert "if (status === 403 && body && body.error === NOT_ADMIN) {" in page
-    assert page.count("handleAuth(result.status, result.body)") == 2 and "handleAuth(result.status)" not in page
+    # 2 in the review list and settings, 4 in the users and tokens sections (accounts_page)
+    assert page.count("handleAuth(result.status, result.body)") == 6 and "handleAuth(result.status)" not in page
     assert "This account is not an administrator." not in page
 
 

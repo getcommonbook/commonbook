@@ -308,9 +308,13 @@ discovery document. What those pages also say that matters here:
 2. On the way back (`/admin/callback`) Commonbook trades the code for tokens at the provider, checks the ID token and
    reads the user info. `email` and `email_verified` are taken as a pair from one place: from the user info when it
    names an address, from the ID token otherwise. At most 4 sign-ins are finished at the same time; a fifth gets
-   "try again in a minute". A callback that fails leaves an existing session alone.
-3. A member of an administrator group, or the owner of a verified administrator address, gets a session cookie and
-   lands on the admin page. Anyone else gets a page that says they are not an administrator, and no session.
+   "try again in a minute". One account can finish at most 10 sign-ins in 10 minutes; more get "try again in 10
+   minutes", so scripted sign-ins with one account cannot fill the list of used sign-ins. A callback that fails leaves
+   an existing session alone.
+3. A member of an administrator group, the owner of a verified administrator address, or someone given the
+   administrator role in Commonbook ([Users and tokens](#users-and-tokens)) gets a session cookie and lands on the
+   admin page. Anyone else gets a page that says they are not an administrator, and no session. Either way Commonbook
+   records who signed in.
 
 The session cookie is `__Host-commonbook-admin`: `HttpOnly`, `Secure`, `SameSite=Strict`, path `/`. It holds the
 user's subject (`sub`), a display name and the expiry, signed with a key derived from the client secret; nothing in it
@@ -319,7 +323,8 @@ is secret, and Commonbook keeps no list of sessions. So:
 - A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser.
 - **A session cannot be ended earlier from the server.** Removing someone from an administrator group takes effect
   at their next sign-in, so at the latest after `COMMONBOOK_OIDC_SESSION_SECONDS`. To end every session at once,
-  give Commonbook a new client secret. Keep the lifetime short.
+  give Commonbook a new client secret. Keep the lifetime short. The exception is a session that rests on a role given
+  in Commonbook (see [Users and tokens](#users-and-tokens)): taking the role away ends it at once.
 - Signing out of Commonbook does not sign you out at the provider; the next sign-in may not ask for your password.
 
 A request with the session cookie that changes something (approve, reject, sign out) must carry an `Origin` header
@@ -333,6 +338,74 @@ unavailable right now, and token sign-in still works.
 
 The server log names each administrator action as `admin=<subject> via=oidc` (or `admin=<token name> via=token`), and
 each sign-in, refusal and sign-out with the subject. It never holds a code, a token, a cookie or the client secret.
+
+## Users and tokens
+
+The admin page also shows who can use Commonbook and lets an administrator change that without touching the
+deployment. It has four more sections: agent tokens, people and roles, the administrators and why, and an audit
+trail. They need the same sign-in as the proposals: an administrator's token or an administrator's session.
+
+### Agent tokens
+
+Every token is listed with its name, where it is defined, when and by whom it was made, when it was last used, and
+whether it was revoked. A token or its hash is never shown.
+
+There are two kinds, and a name can be in only one of the two places:
+
+- **Tokens from the environment** (`COMMONBOOK_MCP_TOKENS`, `COMMONBOOK_MCP_TOKEN`) work as before and are read-only
+  on the page. To add or revoke one, change the deployment's settings and restart, as in
+  [One token per agent](../configure/#one-token-per-agent). They keep working while the database is down.
+- **Tokens made on the page.** Type the agent's name and choose **Create token**. The server makes a random token
+  (32 bytes from Python's `secrets`, 64 hex characters), shows it once with a **Copy token** button, and keeps only
+  its sha256 in the database. Give it to the agent over a private channel, then choose **Done, hide it**. The page
+  cannot show it again: when it is lost, revoke it and make a new one. **Revoke** asks for a confirmation and then
+  refuses the token from the agent's next request. A revoked name can be used again for a new token.
+
+Names follow the same rule as in `COMMONBOOK_MCP_TOKENS`: 1 to 64 letters, digits, `.`, `_` or `-`, starting with a
+letter or digit. The page refuses a name that the environment already has, and `default`. When the environment later
+gets a name that a database token has, the database token is ignored (the page marks it, the server log says so);
+revoke one of the two. A token made on the page is never an administrator: `COMMONBOOK_ADMINS` names environment
+tokens only. Tokens can be made only when the server runs with at least one environment token, because a server
+without tokens does not check them. At most 500 tokens made on the page can be active at the same time.
+
+How fast a change takes effect: each server process keeps a copy of the active database tokens and reads it again
+when it is older than 5 seconds. A revocation takes effect at once in the process that handled it, and within 5
+seconds in the others. When a process cannot read the database for 30 seconds, it refuses every database token until
+it can again; environment tokens are not affected. "Last used" is written about once a minute, not on every request.
+
+The command-line way still works and is the only way for environment tokens:
+`commonbook-mcp --hash-token` turns a token into the hash for `COMMONBOOK_MCP_TOKENS`.
+
+### People and roles
+
+Everyone who signs in with [your identity provider](#sign-in-with-your-identity-provider) is recorded, also when they
+are not an administrator: Commonbook can only give a role to someone it knows. A person is identified by the
+provider's issuer and subject (`sub`); the page shows the name and e-mail address the provider gave.
+
+An administrator can give a person the role **administrator**, and take it away. The person gets in at their next
+sign-in; taking the role away ends their session at once (within 5 seconds in other server processes). These rules
+keep the installation safe:
+
+- **The environment always wins.** Administrators by token name (`COMMONBOOK_ADMINS`), by group
+  (`COMMONBOOK_OIDC_ADMIN_GROUPS`) or by e-mail address (`COMMONBOOK_OIDC_ADMIN_EMAILS`) are shown, but nothing on
+  the page removes them. Removing someone's role or their record does not lock out someone who is also an
+  administrator by group or e-mail address.
+- **Nobody removes their own last way in.** Someone signed in through a role given in Commonbook cannot take that
+  role away from themselves or remove their own record. Another administrator can.
+- **Everything is audited.** Each token made or revoked, role given or taken away and person removed is written to
+  the audit trail with who did it, what and to whom, in the same database transaction as the change.
+
+The section **Administrators and why** lists the administrator tokens, groups and e-mail addresses from the
+settings, and the people who are an administrator, with the reason: a group or e-mail address (as at their last
+sign-in) or a role given in Commonbook.
+
+**Remove a person** deletes their record and their roles. The audit trail keeps its entries without their name: they
+show "a removed person". Tokens they made stay until someone revokes them. A person who signs in again is recorded
+again. See [What is stored](../production/#what-is-stored) for the data that is kept.
+
+Roles given in Commonbook are a second source next to your identity provider. If your provider manages groups, an
+administrator group there is easier to review and to take away when someone leaves; use the role here when that is
+not possible.
 
 ## Limits
 
@@ -348,6 +421,9 @@ each sign-in, refusal and sign-out with the subject. It never holds a code, a to
 - **The admin page's token gives full administrator rights to whoever has it.** It is the same token the agent
   uses. Keep it out of shared machines, and revoke it by removing it from `COMMONBOOK_MCP_TOKENS`.
 - **A session from the identity provider cannot be revoked before it expires**, except by changing the client secret,
-  which ends every session. Keep `COMMONBOOK_OIDC_SESSION_SECONDS` short.
+  which ends every session. Keep `COMMONBOOK_OIDC_SESSION_SECONDS` short. A session that rests on a role given in
+  Commonbook ends when the role is taken away.
+- **The user and token sections need the admin page**, so sharing must be set up. Without it, tokens are managed in
+  the environment only.
 - **The sender is not recorded** in the proposal, and the administrator cannot ask who it was except through the
   server log.
