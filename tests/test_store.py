@@ -297,3 +297,24 @@ def test_every_hit_carries_a_cosine_so_the_find_floor_applies_to_keyword_hits_to
     assert [g["name"] for g in kept] == ["zqxwv-relay.sh"]
     others = [g["sim"] for g in groups if g is not named]
     assert best == (max(others) if others else None)
+
+
+def test_skills_named_is_an_exact_lookup_by_name(store, tmp_path):
+    older = {**_row("skill", "old/pdf-invoices", "PDF-Invoices", "An older copy."), "last_commit": "2026-11-01T10:00:00+01:00"}
+    rows = [
+        _row("skill", "skills/pdf-invoices", " pdf-invoices", "Extract line items and totals from PDF invoices."),
+        older,
+        _row("skill", "skills/pdf-invoices-eu", "pdf-invoices-eu", "The same for EU invoices."),
+        _row("tool", "scripts/pdf-invoices", "pdf-invoices", "A script with the name of the skill."),
+    ]
+    (tmp_path / "state.json").write_text(json.dumps({"_version": 2, "repos": {"git.example/acme/tools": "a" * 40}}))
+    (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert store.sync(tmp_path)["artifacts"] == 4
+
+    found = store.skills_named(["PDF-INVOICES ", "does-not-exist", ""])
+    # only skills, only the exact name (case and outer whitespace ignored), the most recently changed copy first
+    assert [(h["kind"], h["path"]) for h in found] == [("skill", "skills/pdf-invoices"), ("skill", "old/pdf-invoices")]
+    assert all(h["sim"] is None and h["repo"] == "git.example/acme/tools" for h in found)
+    assert isinstance(found[0]["last_commit"], str)
+    assert store.skills_named([]) == [] and store.skills_named(["  "]) == []
+    assert store.skills_named(["pdf-invoices%"]) == [] and store.skills_named(["pdf_invoices"]) == []  # no wildcards

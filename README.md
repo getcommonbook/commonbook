@@ -83,6 +83,17 @@ runs it after every change to the index and at least daily, and `GET /metrics` (
 `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`, only counts and scores) exposes the latest run next to the searches and outcomes per agent. `/metrics` names your agents and counts what each does: when the server is reachable beyond localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block the path at the proxy. See
 [evals/retrieval](evals/retrieval/README.md).
 
+### Which of my skills are not in Commonbook yet
+
+The installer also puts `commonbook_skills.py` next to the hook (`~/.claude/commonbook/hooks/`, Python 3.9+, stdlib only). It is not a hook: you run it yourself.
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --dry-run   # shows what would be sent, sends nothing
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py             # asks the server and prints three groups
+```
+
+It reads the frontmatter of `~/.claude/skills/*/SKILL.md` (more folders with `--skills-dir`) and sends the `name` and `description` of each skill to `POST /skills/compare`, at most 50 per request, plus the name of the skill's folder when that differs from the name (the indexer names a skill after its folder when it cannot read the frontmatter). Nothing else leaves the machine: not the body of a skill, not other files, not full paths. The answer sorts your skills into **new** (not in the index), **similar** (the closest indexed skill has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM`, default 0.75) and **indexed** (a skill with the same name is there). The server stores no text of this request, only a count per agent. `--exclude NAME` (repeatable) keeps a skill out of what is sent. `--json` gives the same as one JSON object. Nothing is uploaded or shared: this only reports. The `search-before-you-build` skill that the installer places is left out.
+
 ### `POST /hint` and `POST /signal`
 
 The hook's endpoint, behind the same bearer tokens as `/mcp`: `{"intent": "...", "k": 1..5}` returns `{"notice", "hits": [{"kind", "name", "repo", "path", "web_url", "summary", "sim", "copies"}]}`. Each call is logged in the `searches` table with agent `<name>:hook`, next to the agents' own `find_existing` calls. The body is limited to 16 KiB and must be `application/json`; a request with an `Origin` header is refused (no browser uses this route). Search texts stay in your own Postgres and are deleted after `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them; deleted searches stay counted in `/metrics`).

@@ -29,6 +29,7 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
 | `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
 | `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off |
+| `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` | `0.75` | from this cosine similarity `POST /skills/compare` calls an indexed skill `similar` to a local one. Higher than `COMMONBOOK_FIND_MIN_SIM` on purpose: that one asks whether a hit is relevant, this one whether it is probably the same skill. Must be above 0 and at most 1 |
 | `COMMONBOOK_AGENT` | empty | identity for searches and outcomes over stdio |
 | `FASTEMBED_CACHE_PATH` | set by compose | where the models are cached |
 

@@ -92,6 +92,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `POST /mcp` | yes | MCP (streamable HTTP) |
 | `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
+| `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
 
@@ -113,6 +114,26 @@ The `POST /signal` body has exactly these fields; anything else is a 400:
 
 Each hit is recorded once per event and session (a repeat answers `{"recorded": 0}`), and a `used` hit also counts
 as `shown`. 503 when the database is unreachable.
+
+`POST /skills/compare` takes the names and descriptions of local skills and says, per skill, whether the index
+already has it. It is what the skills scan of the Claude Code integration calls. The body has exactly one field,
+`skills`: 1 to 50 objects with `name` (at most 120 characters), `description` (at most 1000) and optionally `folder`
+(the name of the skill's folder, at most 120). Anything else is a 400, so the content of a skill cannot be sent along,
+and so is a name that is in the list twice. The body is
+at most 768 KiB; the `Content-Type` and `Origin` rules are those of `/hint`. The answer is `{"notice", "similar_min_sim", "skills"}`: `notice` says that names and summaries are quoted repository
+data, `similar_min_sim` is the threshold the server used, and `skills` has one entry per skill, in the same order:
+
+| `status` | Meaning | `match` |
+|---|---|---|
+| `indexed` | an indexed skill has the same name (case ignored), or is named after the folder in `folder` and sits in a folder of that name: the indexer names a skill after its folder when it cannot read the frontmatter | that skill |
+| `similar` | no skill of that name, but the closest indexed skill has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75) | that skill, with `sim` |
+| `new` | neither | `null` |
+
+`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`. The server stores no text of this request:
+no search is logged and no signal is written. It keeps a count per agent (`commonbook_skill_compare_requests_total`
+and `commonbook_skill_compare_skills_total` on `/metrics`, in memory, from zero at each start) and writes one log line
+with the agent name and the number of skills. One comparison runs at a time, because a request searches once per
+skill: a request that has waited 10 seconds gets a 429 with `Retry-After: 5`. 503 when the database is unreachable.
 
 The token goes in `Authorization: Bearer <token>`. Without any token configured the server refuses to listen on
 anything but `127.0.0.1`, `localhost` or `::1`.

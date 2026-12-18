@@ -1,0 +1,886 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Show which of your local Claude Code skills are not yet in the Commonbook index.
+
+One stdlib-only script (Python 3.9+), installed next to commonbook_hint.py by install.sh. It reads
+``<config dir>/skills/*/SKILL.md`` (config dir: ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``; more folders with
+``--skills-dir DIR``, repeatable) and asks the Commonbook server (POST /skills/compare) which of them it already has.
+
+What leaves the machine: the name, description and, when it differs from the name, the folder name of each skill
+(name and description from the SKILL.md frontmatter, whitespace collapsed and nothing else changed; the folder name
+is the skill folder's own name, or the entry's name in the skills directory for a symlinked folder). Nothing else:
+not the body, not other files, not paths. Nothing is uploaded or shared: the script only reports.
+``--exclude NAME`` (repeatable) keeps a skill out of everything sent: NAME is its frontmatter name or its folder
+name, exact and case-insensitive, no globbing. Excluded skills are listed ("Excluded (N)", ``excluded`` in --json), and
+a NAME that matches nothing gives a warning on stderr.
+``--dry-run`` prints what a real run would send and where to, and makes no network call; ``--dry-run --json`` holds
+the exact request bodies (``requests``), built by the same function a real run uses. Everything printed has control
+and invisible characters removed; what is sent does not (the server cleans names itself for its lookup).
+
+Server URL and token come from the same hint.json as the hook. This script loads the sibling commonbook_hint.py and
+uses its config reading, URL checks and POST (no redirects; the bearer token goes over https, or over http to a
+loopback host unless hint.json allows more), so that security logic exists once.
+
+Reading is bounded: a symlinked skill folder is followed (shared skills are installed that way) but a symlinked
+SKILL.md never is (lstat, then open with O_NOFOLLOW), only a file called SKILL.md is read, at most MAX_SKILL_MD_BYTES
+of it, and only its frontmatter is looked at. A skill whose frontmatter cannot be read is listed as skipped with the
+reason, never guessed. The skills Commonbook's own installer places are left out.
+
+Exit codes: 0 done; 2 usage; 3 no usable config; 4 server unreachable or too slow; 5 token refused (401); 6 request
+refused (400); 7 server store down (503); 8 malformed answer; 9 any other HTTP answer; 10 server busy with another
+comparison (429, retried 3 times first). A failure in any batch makes the run fail: a partial result is never reported
+as a complete one.
+"""
+import argparse
+import functools
+import importlib.util
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+SKILL_FILE = "SKILL.md"
+MAX_SKILL_MD_BYTES = 64 * 1024  # of one SKILL.md, read at most
+MAX_DIR_ENTRIES = 1000  # skill folders looked at per skills directory
+NAME_MAX = 120  # the server's limits (src/commonbook/mcp/server.py: SKILL_NAME_MAX, SKILL_DESCRIPTION_MAX, SKILLS_MAX)
+DESCRIPTION_MAX = 1000
+BATCH_MAX = 50  # skills per request
+RESPONSE_MAX = 2 * 1024 * 1024
+DEFAULT_TIMEOUT = 30.0
+# Skills Commonbook's installer puts in the skills folder (the folders under integrations/claude-code/skills/).
+COMMONBOOK_SKILLS = frozenset({"search-before-you-build"})
+STATUSES = ("new", "similar", "indexed")
+
+EXIT_OK, EXIT_USAGE, EXIT_NO_CONFIG, EXIT_UNREACHABLE, EXIT_AUTH = 0, 2, 3, 4, 5
+EXIT_REFUSED, EXIT_DOWN, EXIT_MALFORMED, EXIT_HTTP, EXIT_BUSY = 6, 7, 8, 9, 10
+BUSY_RETRIES = 3  # a 429 ("another comparison is running") is retried this many times
+BUSY_SLEEP_DEFAULT, BUSY_SLEEP_MAX = 5.0, 10.0  # seconds; the server's Retry-After, capped
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+class ScanError(Exception):
+    """A skill that cannot be read; the message is the reason shown to the user."""
+
+
+class RunError(Exception):
+    """A failed run: the exit code and the one-line reason for stderr."""
+
+    def __init__(self, code: int, message: str, retry_after: Optional[float] = None):
+        Exception.__init__(self, message)
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after  # set for a 429: seconds to wait before the next try
+
+
+# --- the sibling hook: config, URL checks, POST, text cleaning ------------------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _hook() -> Any:
+    """The module commonbook_hint.py from this script's own folder. Loaded by path (the folder is not a package
+    and is not on sys.path), without writing a __pycache__ next to it."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "commonbook_hint.py")
+    spec = importlib.util.spec_from_file_location("commonbook_hint", path)
+    if spec is None or spec.loader is None:
+        raise RunError(EXIT_NO_CONFIG, "cannot load commonbook_hint.py from " + os.path.dirname(path))
+    module = importlib.util.module_from_spec(spec)
+    keep = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        raise RunError(EXIT_NO_CONFIG, "cannot load commonbook_hint.py from {}: {}".format(
+            os.path.dirname(path), type(exc).__name__))
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+def _collapse(text: str) -> str:
+    """Whitespace collapsed to single spaces, nothing else changed: this is what is sent (the server collapses the
+    same way and cleans names itself for its lookup)."""
+    return " ".join(text.split())
+
+
+def _visible(text: str) -> str:
+    """``text`` without control, zero-width, bidi or tag characters (the hook's own list); empty when nothing
+    visible is left."""
+    return " ".join(_hook()._INVISIBLE.sub("", text).split())
+
+
+def _local(value: Any, limit: int = 2000) -> str:
+    """A local string (skill name, description, folder, path) as printed: the hook's display cleaner, so a file name
+    with a terminal escape in it cannot reach the terminal. Never used on what is sent."""
+    return _hook()._clean(value, limit, angle=False)
+
+
+def _shown(value: Any, limit: int) -> str:
+    """Text that came back from the server (repository data), cleaned the way the hook cleans hits."""
+    return _hook()._clean(value, limit)
+
+
+# --- frontmatter ----------------------------------------------------------------------------------------------
+
+
+class FrontmatterError(ValueError):
+    pass
+
+
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$")
+_BLOCK_HEADER = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*(?:#.*)?$")
+_MAPPING_LINE = re.compile(r"^[^\s#][^:]*:(?:\s|$)")
+_COMMENT_TAIL = re.compile(r"[ \t]+#.*$")
+_SIMPLE_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+    "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
+}
+_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
+WANTED_KEYS = ("name", "description")
+
+
+def _check_tail(tail: str) -> None:
+    """After a closing quote only blanks and a comment may follow, on that line and on the lines after it."""
+    lines = tail.split("\n")
+    first = lines[0].strip()
+    if first and not first.startswith("#"):
+        raise FrontmatterError("text after the closing quote")
+    for line in lines[1:]:
+        if line.strip() and not line.strip().startswith("#"):
+            raise FrontmatterError("text after the closing quote")
+
+
+def _single_quoted(text: str) -> str:
+    out = []
+    i = 1
+    while i < len(text):
+        char = text[i]
+        if char == "'":
+            if text[i + 1:i + 2] == "'":
+                out.append("'")
+                i += 2
+                continue
+            _check_tail(text[i + 1:])
+            return "".join(out)
+        out.append(char)
+        i += 1
+    raise FrontmatterError("single-quoted value is not closed")
+
+
+def _double_quoted(text: str) -> str:
+    out = []
+    i = 1
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            _check_tail(text[i + 1:])
+            return "".join(out)
+        if char != "\\":
+            out.append(char)
+            i += 1
+            continue
+        escape = text[i + 1:i + 2]
+        if escape == "\n":  # an escaped line break joins the lines without a space
+            i += 2
+            while i < len(text) and text[i] in " \t":
+                i += 1
+            continue
+        if escape in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[escape])
+            i += 2
+            continue
+        if escape in _HEX_ESCAPES:
+            digits = text[i + 2:i + 2 + _HEX_ESCAPES[escape]]
+            if len(digits) != _HEX_ESCAPES[escape] or not re.fullmatch(r"[0-9A-Fa-f]+", digits):
+                raise FrontmatterError("bad \\{} escape in double-quoted value".format(escape))
+            code = int(digits, 16)
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                raise FrontmatterError("bad \\{} escape in double-quoted value".format(escape))
+            out.append(chr(code))
+            i += 2 + len(digits)
+            continue
+        raise FrontmatterError("unknown escape in double-quoted value")
+    raise FrontmatterError("double-quoted value is not closed")
+
+
+def _block_scalar(header: str, body: List[str]) -> str:
+    """A ``|`` or ``>`` scalar. The caller collapses whitespace, so what differs between literal and folded style
+    and between the ``-``/``+`` modifiers (newlines) does not matter; the header is still checked and so is the
+    indentation, which must not drop below the first content line's."""
+    if not _BLOCK_HEADER.match(header):
+        raise FrontmatterError("unreadable block scalar header")
+    digit = re.search(r"[1-9]", header.split("#")[0])
+    indent = int(digit.group()) if digit else None
+    lines = []
+    for line in body:
+        if not line.strip():
+            lines.append("")
+            continue
+        width = len(line) - len(line.lstrip(" "))
+        if line[width:width + 1] == "\t" and (indent is None or width < indent):
+            raise FrontmatterError("tab in the indentation of a block scalar")
+        if indent is None:
+            indent = width
+        if width < indent:
+            raise FrontmatterError("block scalar lines are indented inconsistently")
+        lines.append(line[indent:])
+    return "\n".join(lines)
+
+
+def _plain_scalar(first: str, body: List[str]) -> str:
+    parts = []
+    stripped = _COMMENT_TAIL.sub("", first).strip()
+    ended = stripped != first.strip()
+    parts.append(stripped)
+    for line in body:
+        text = line.strip()
+        if not text:
+            continue
+        if text.startswith("#"):
+            ended = True
+            continue
+        if ended:
+            raise FrontmatterError("text after a comment inside a value")
+        cleaned = _COMMENT_TAIL.sub("", text).strip()
+        if cleaned != text:
+            ended = True
+        parts.append(cleaned)
+    return " ".join(parts)
+
+
+def _scalar(rest: str, body: List[str]) -> str:
+    """The text value of one frontmatter key: ``rest`` is what follows ``key:`` on its line, ``body`` the indented
+    lines after it. Raises FrontmatterError for anything that is not a text value."""
+    rest = rest.strip()
+    if not rest or rest.startswith("#"):
+        content = [line for line in body if line.strip()]
+        if not content:
+            return ""
+        first = content[0].strip()
+        if first == "-" or first[:2] == "- " or first[0] in "|>" or _MAPPING_LINE.match(first):
+            raise FrontmatterError("value is a list or a mapping, not text")
+        rest = first
+        body = body[body.index(content[0]) + 1:]
+    head = rest[0]
+    if head in "|>":
+        return _block_scalar(rest, body)
+    joined = "\n".join([rest] + body)
+    if head == "'":
+        return _single_quoted(joined)
+    if head == '"':
+        return _double_quoted(joined)
+    if head in "[{":
+        raise FrontmatterError("value is a list or a mapping, not text")
+    if head in "&*!%@`" or rest[:2] in ("- ", "? ") or rest == "-":
+        raise FrontmatterError("value starts with a YAML indicator ({}) this reader does not interpret".format(head))
+    return _plain_scalar(rest, body)
+
+
+def parse_frontmatter(text: str) -> Dict[str, str]:
+    """``{"name": ..., "description": ...}`` from the ``---`` frontmatter of a SKILL.md (only the keys that are
+    present; each value one line, whitespace collapsed). Raises FrontmatterError when the frontmatter is missing,
+    not closed, or cannot be read with certainty: a duplicate wanted key, a value that is not text, an unclosed
+    quote, a line at the left edge that is no ``key:``. Other keys are skipped without being interpreted.
+
+    Not PyYAML: plain (also over several lines), single- and double-quoted (with the YAML escapes) and block
+    (``|``, ``>`` with ``-``/``+`` and an indentation digit) scalars. A plain value that holds ``: `` is taken
+    literally, which strict YAML would refuse."""
+    lines = _LINE_BREAK.split(text.lstrip("﻿"))
+    if lines[0].rstrip() != "---":
+        raise FrontmatterError("no frontmatter (the file does not start with ---)")
+    end = None
+    for number in range(1, len(lines)):
+        if lines[number].rstrip() in ("---", "..."):
+            end = number
+            break
+    if end is None:
+        raise FrontmatterError("frontmatter is not closed with ---")
+    found: Dict[str, str] = {}
+    i = 1
+    while i < end:
+        line = lines[i]
+        if not line.strip() or line.startswith("#"):
+            i += 1
+            continue
+        match = _KEY_LINE.match(line)
+        if match is None:
+            raise FrontmatterError("line {} is not a key: value pair".format(i + 1))
+        j = i + 1
+        body: List[str] = []
+        while j < end and (not lines[j].strip() or lines[j][0] in " \t"):
+            body.append(lines[j])
+            j += 1
+        key = match.group(1)
+        if key in WANTED_KEYS:
+            if key in found:
+                raise FrontmatterError("{} appears twice".format(key))
+            try:
+                found[key] = " ".join(_scalar(match.group(2) or "", body).split())
+            except FrontmatterError as exc:
+                raise FrontmatterError("{}: {}".format(key, exc))
+        i = j
+    return found
+
+
+# --- finding skills -------------------------------------------------------------------------------------------
+
+
+def default_config_dir() -> str:
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def _decode(data: bytes, cut: bool) -> str:
+    """UTF-8 text of ``data``; when the read stopped at the byte cap (``cut``), a character cut in half at the end
+    is dropped."""
+    for drop in range(4 if cut else 1):
+        try:
+            return data[:len(data) - drop].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    raise ScanError("SKILL.md is not valid UTF-8")
+
+
+def read_skill_md(path: str) -> Optional[str]:
+    """The first MAX_SKILL_MD_BYTES of the file at ``path`` as text, None when there is no such file. A symlink,
+    anything that is not a regular file, or invalid UTF-8 raises ScanError. The file is opened without following
+    a symlink and without blocking (a FIFO named SKILL.md cannot hang the scan)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ScanError("cannot look at SKILL.md ({})".format(exc.strerror or "error"))
+    if stat.S_ISLNK(info.st_mode):
+        raise ScanError("SKILL.md is a symlink, not followed")
+    if not stat.S_ISREG(info.st_mode):
+        raise ScanError("SKILL.md is not a regular file")
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError as exc:
+        raise ScanError("cannot open SKILL.md ({})".format(exc.strerror or "error"))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ScanError("SKILL.md is not a regular file")
+        chunks: List[bytes] = []
+        size = 0
+        while size <= MAX_SKILL_MD_BYTES:
+            chunk = os.read(fd, MAX_SKILL_MD_BYTES + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        raise ScanError("cannot read SKILL.md ({})".format(exc.strerror or "error"))
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    cut = len(data) > MAX_SKILL_MD_BYTES
+    return _decode(data[:MAX_SKILL_MD_BYTES], cut)
+
+
+def read_skill(path: str) -> Optional[Dict[str, Any]]:
+    """``{"name", "description", "description_cut"}`` of the SKILL.md at ``path``; None when there is no file.
+    Raises ScanError with the reason when the skill cannot be used."""
+    text = read_skill_md(path)
+    if text is None:
+        return None
+    try:
+        fields = parse_frontmatter(text)
+    except FrontmatterError as exc:
+        raise ScanError(str(exc))
+    name = _collapse(fields.get("name", ""))
+    description = _collapse(fields.get("description", ""))
+    if not name:
+        raise ScanError("frontmatter has no name")
+    if not _visible(name):
+        raise ScanError("name has no visible character")
+    if not description:
+        raise ScanError("frontmatter has no description")
+    if len(name) > NAME_MAX:
+        raise ScanError("name is {} characters, the limit is {}".format(len(name), NAME_MAX))
+    cut = len(description) > DESCRIPTION_MAX
+    if cut:
+        description = description[:DESCRIPTION_MAX].rstrip()
+    return {"name": name, "description": description, "description_cut": cut}
+
+
+def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], List[str]]:
+    """(skills, skipped, left_out) for the given skills directories, in the order given and, inside one, by folder
+    name. A folder without a SKILL.md is no skill and not listed. ``skipped`` holds ``{"path", "reason"}``;
+    ``left_out`` the Commonbook installer's own skills. The first of two skills with one name (case ignored) is
+    kept."""
+    skills: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    left_out: List[str] = []
+    seen_names: Dict[str, str] = {}
+    seen_dirs: Set[str] = set()
+    seen_skill_dirs: Set[str] = set()
+    for directory in directories:
+        real = os.path.realpath(directory)
+        if real in seen_dirs:
+            continue
+        seen_dirs.add(real)
+        try:
+            with os.scandir(directory) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            skipped.append({"path": directory, "reason": "cannot read the directory ({})".format(exc.strerror or "error")})
+            continue
+        for number, entry in enumerate(entries):
+            path = os.path.join(directory, entry.name)
+            if number >= MAX_DIR_ENTRIES:
+                skipped.append({"path": directory, "reason": "more than {} entries: the rest were not looked at".format(
+                    MAX_DIR_ENTRIES)})
+                break
+            try:
+                linked = entry.is_symlink()
+                if linked:
+                    # Shared skills are installed as a symlinked folder: follow it, but only to a directory.
+                    if not os.path.isdir(path):
+                        skipped.append({"path": path, "reason": "symlink that does not point to a directory"})
+                        continue
+                elif not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            real_dir = os.path.realpath(path)
+            if real_dir in seen_skill_dirs:
+                continue  # two entries that resolve to one folder count once
+            seen_skill_dirs.add(real_dir)
+            skill_path = os.path.join(path, SKILL_FILE)  # shown to the user; read through the resolved folder
+            try:
+                # SKILL.md is a direct child of the resolved folder; read_skill_md refuses it before reading when
+                # it is a symlink (lstat) and opens it with O_NOFOLLOW, so it cannot lead out of the folder.
+                skill = read_skill(os.path.join(real_dir, SKILL_FILE))
+            except ScanError as exc:
+                skipped.append({"path": skill_path, "reason": str(exc)})
+                continue
+            if skill is None:
+                continue
+            if entry.name in COMMONBOOK_SKILLS or skill["name"].casefold() in COMMONBOOK_SKILLS:
+                left_out.append(entry.name)
+                continue
+            key = skill["name"].casefold()
+            if key in seen_names:
+                skipped.append({"path": skill_path, "reason": "same name as {} (kept the first)".format(seen_names[key])})
+                continue
+            seen_names[key] = skill_path
+            skill["source"] = directory
+            folder = _collapse(entry.name)  # a symlinked folder: the entry's name in the skills directory
+            skill["dir_name"] = folder  # never sent by itself; --exclude matches on it
+            if folder and folder.casefold() != key and len(folder) <= NAME_MAX:
+                skill["folder"] = folder  # the indexer names a skill after its folder when it cannot read the YAML
+            skills.append(skill)
+    return skills, skipped, left_out
+
+
+# --- talking to the server ------------------------------------------------------------------------------------
+
+
+def compare_url(hint_url: str) -> Optional[str]:
+    """The /skills/compare URL next to the configured /hint, None when the hint URL does not end in /hint."""
+    return hint_url[: -len("/hint")] + "/skills/compare" if hint_url.endswith("/hint") else None
+
+
+def build_requests(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The exact request bodies, in order, at most BATCH_MAX skills each. A real run posts these and ``--dry-run``
+    shows these: one function builds both. An entry holds name and description, and the folder name only when the
+    scan found one that differs from the name."""
+    entries = []
+    for skill in skills:
+        entry = {"name": skill["name"], "description": skill["description"]}
+        if skill.get("folder"):
+            entry["folder"] = skill["folder"]
+        entries.append(entry)
+    return [{"skills": entries[i:i + BATCH_MAX]} for i in range(0, len(entries), BATCH_MAX)]
+
+
+def _error_text(error: Any) -> str:
+    """The server's ``{"error": ...}`` text of an HTTPError, cleaned; empty when there is none."""
+    try:
+        data = json.loads(error.read(2048).decode("utf-8"))
+        return _shown(data.get("error"), 200) if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def _retry_after(headers: Any) -> float:
+    """Seconds from a Retry-After header (a whole number), BUSY_SLEEP_DEFAULT when absent or not a number, never
+    more than BUSY_SLEEP_MAX."""
+    try:
+        seconds = float(str(headers.get("Retry-After", "")).strip())
+    except (ValueError, AttributeError):
+        return BUSY_SLEEP_DEFAULT
+    return min(max(seconds, 0.0), BUSY_SLEEP_MAX) if seconds == seconds else BUSY_SLEEP_DEFAULT
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)  # looked up at call time, so a test can replace it and not wait
+
+
+def post_with_retry(url: str, token: str, body: Dict[str, Any], timeout: float) -> bytes:
+    """post_batch, and a 429 (the server runs another comparison) is tried again up to BUSY_RETRIES times after the
+    server's Retry-After; after that it fails with EXIT_BUSY. Any other failure is not retried."""
+    for attempt in range(BUSY_RETRIES + 1):
+        try:
+            return post_batch(url, token, body, timeout)
+        except RunError as exc:
+            if exc.code != EXIT_BUSY:
+                raise
+            if attempt == BUSY_RETRIES:
+                raise RunError(EXIT_BUSY, "the server is busy with another comparison (429); gave up after {} retries,"
+                                          " try again in a minute".format(BUSY_RETRIES))
+            _sleep(exc.retry_after if exc.retry_after is not None else BUSY_SLEEP_DEFAULT)
+    raise AssertionError("unreachable")
+
+
+def post_batch(url: str, token: str, body: Dict[str, Any], timeout: float) -> bytes:
+    """POST one request body through the hook's _post_json; every failure becomes a RunError with its exit code."""
+    import http.client
+    import urllib.error
+
+    try:
+        return _hook()._post_json(url, token, body, timeout, RESPONSE_MAX)
+    except urllib.error.HTTPError as exc:
+        extra = _error_text(exc)
+        detail = " ({})".format(extra) if extra else ""
+        if exc.code == 429:
+            raise RunError(EXIT_BUSY, "the server is busy with another comparison (429)",
+                           retry_after=_retry_after(exc.headers))
+        if exc.code == 401:
+            raise RunError(EXIT_AUTH, "the server refused the token (401); check token_file in hint.json")
+        if exc.code == 400:
+            raise RunError(EXIT_REFUSED, "the server refused the request (400){}".format(detail))
+        if exc.code == 503:
+            raise RunError(EXIT_DOWN, "the server cannot reach its index right now (503); try again later")
+        if 300 <= exc.code < 400:
+            raise RunError(EXIT_HTTP, "the server answered with a redirect ({}), which is not followed".format(exc.code))
+        raise RunError(EXIT_HTTP, "the server answered HTTP {}{}".format(exc.code, detail))
+    except (socket.timeout, TimeoutError):
+        raise RunError(EXIT_UNREACHABLE, "the server did not answer within {:g} seconds".format(timeout))
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise RunError(EXIT_UNREACHABLE, "the server did not answer within {:g} seconds".format(timeout))
+        raise RunError(EXIT_UNREACHABLE, "cannot reach the server ({})".format(type(exc.reason).__name__))
+    except (OSError, http.client.HTTPException) as exc:
+        raise RunError(EXIT_UNREACHABLE, "cannot reach the server ({})".format(type(exc).__name__))
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def parse_answer(raw: bytes, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The checked answer for one batch: ``{"notice", "similar_min_sim", "skills": [...]}`` with the server's text
+    cleaned. Raises RunError(EXIT_MALFORMED) when the answer does not fit the request: not JSON, a different number
+    of skills, another name at some position, an unknown status, a match that does not belong to the status."""
+
+    def bad(why: str) -> RunError:
+        return RunError(EXIT_MALFORMED, "the server's answer is malformed: " + why)
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise bad("not JSON")
+    if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
+        raise bad("no skills list")
+    answers = data["skills"]
+    if len(answers) != len(batch):
+        raise bad("{} answers for {} skills".format(len(answers), len(batch)))
+    out = []
+    for position, (asked, answer) in enumerate(zip(batch, answers)):
+        if not isinstance(answer, dict):
+            raise bad("answer {} is not an object".format(position))
+        if answer.get("name") != asked["name"]:
+            raise bad("answer {} is for another skill than the one asked".format(position))
+        status = answer.get("status")
+        if status not in STATUSES:
+            raise bad("answer {} has an unknown status".format(position))
+        match = answer.get("match")
+        if status == "new":
+            if match is not None:
+                raise bad("answer {} is new but has a match".format(position))
+            out.append({"name": asked["name"], "status": status, "match": None})
+            continue
+        if not isinstance(match, dict) or not isinstance(match.get("name"), str):
+            raise bad("answer {} is {} but has no match".format(position, status))
+        sim = match.get("sim")
+        out.append({"name": asked["name"], "status": status, "match": {
+            "name": _shown(match.get("name"), 120),
+            "repo": _shown(match.get("repo"), 300),
+            "path": _shown(match.get("path"), 300),
+            "web_url": _hook()._url(match.get("web_url")),
+            "summary": _shown(match.get("summary"), 200),
+            "sim": round(float(sim), 3) if _number(sim) else None,
+        }})
+    floor = data.get("similar_min_sim")
+    return {"notice": _shown(data.get("notice"), 300) or None,
+            "similar_min_sim": float(floor) if _number(floor) else None,
+            "skills": out}
+
+
+# --- output ---------------------------------------------------------------------------------------------------
+
+
+def _where(match: Dict[str, Any]) -> str:
+    return match["web_url"] or "{}/{}".format(match["repo"], match["path"]).strip("/")
+
+
+def _skipped_lines(skipped: List[Dict[str, str]]) -> List[str]:
+    lines = []
+    if skipped:
+        lines.append("Skipped ({}):".format(len(skipped)))
+        for item in skipped:
+            lines.append("  - {}: {}".format(_local(item["path"], 300), _local(item["reason"], 400)))
+    return lines
+
+
+def apply_excludes(skills: List[Dict[str, Any]], names: List[str]) -> Tuple[
+        List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """(kept, excluded, unmatched): a skill whose frontmatter name or folder name equals one of ``names`` (exact,
+    case ignored, whitespace collapsed, no globbing) is excluded; ``unmatched`` are the names that matched none."""
+    wanted = {_collapse(n).casefold(): n for n in names if _collapse(n)}
+    used: Set[str] = set()
+    kept: List[Dict[str, Any]] = []
+    excluded: List[Dict[str, Any]] = []
+    for skill in skills:
+        hits = {skill["name"].casefold(), skill["dir_name"].casefold()} & set(wanted)
+        if hits:
+            used |= hits
+            excluded.append(skill)
+        else:
+            kept.append(skill)
+    return kept, excluded, [original for key, original in wanted.items() if key not in used]
+
+
+def _excluded_lines(excluded: List[Dict[str, Any]]) -> List[str]:
+    lines = []
+    if excluded:
+        lines.append("Excluded ({}), not sent:".format(len(excluded)))
+        for skill in excluded:
+            lines.append("  - {} (folder {})".format(_local(skill["name"], 120), _local(skill["dir_name"], 120)))
+    return lines
+
+
+def _notes(skills: List[Dict[str, Any]], left_out: List[str], excluded: Optional[List[Dict[str, Any]]] = None
+           ) -> List[str]:
+    lines = _excluded_lines(excluded or [])
+    cut = [_local(s["name"], 120) for s in skills if s["description_cut"]]
+    if cut:
+        lines.append("Description cut to {} characters for the comparison: {}".format(DESCRIPTION_MAX, ", ".join(cut)))
+    if left_out:
+        lines.append("Left out (installed by Commonbook): {}".format(", ".join(_local(n, 120) for n in left_out)))
+    return lines
+
+
+def render_dry_run(skills: List[Dict[str, Any]], skipped: List[Dict[str, str]], left_out: List[str],
+                   url: Optional[str], batches: int, excluded: Optional[List[Dict[str, Any]]] = None) -> str:
+    lines = ["Dry run: nothing is sent.", ""]
+    if skills:
+        lines.append("A real run sends these {} skills, name, description and, when it differs from the name, the"
+                     " folder name, in {} request{} to {}".format(
+                         len(skills), batches, "" if batches == 1 else "s", url or "(no server configured)"))
+        lines.append("The SKILL.md body, other files and paths stay on this machine. Control and invisible characters"
+                     " are not shown here; --dry-run --json has the exact request bodies.")
+        lines.append("")
+        for number, skill in enumerate(skills, 1):
+            lines.append("{:>3}. {}".format(number, _local(skill["name"], 120)))
+            lines.append("     " + _local(skill["description"]))
+            if skill.get("folder"):
+                lines.append("     folder: " + _local(skill["folder"], 120))
+    else:
+        lines.append("There are no skills to send.")
+    extra = _notes(skills, left_out, excluded) + _skipped_lines(skipped)
+    if extra:
+        lines.append("")
+        lines.extend(extra)
+    lines.append("")
+    lines.append("To leave a skill out: --exclude NAME (its name or folder name, case ignored; repeatable).")
+    return "\n".join(lines)
+
+
+def render_report(skills: List[Dict[str, Any]], results: List[Dict[str, Any]], skipped: List[Dict[str, str]],
+                  left_out: List[str], notice: Optional[str], url: str,
+                  excluded: Optional[List[Dict[str, Any]]] = None) -> str:
+    groups = {status: [r for r in results if r["status"] == status] for status in STATUSES}
+    lines = ["Compared {} local skill{} with Commonbook ({}).".format(
+        len(results), "" if len(results) == 1 else "s", url)]
+    lines.append("")
+    lines.append("New, not on Commonbook ({}):".format(len(groups["new"])))
+    lines.extend("  - " + _local(r["name"], 120) for r in groups["new"])
+    lines.append("")
+    lines.append("Similar to an indexed skill ({}):".format(len(groups["similar"])))
+    for r in groups["similar"]:
+        match = r["match"]
+        sim = "" if match["sim"] is None else " (similarity {:.2f})".format(match["sim"])
+        lines.append("  - {} ~ {}{} {}".format(_local(r["name"], 120), match["name"], sim, _where(match)).rstrip())
+    lines.append("")
+    lines.append("Indexed ({}):".format(len(groups["indexed"])))
+    lines.extend("  - {} {}".format(_local(r["name"], 120), _where(r["match"])).rstrip() for r in groups["indexed"])
+    extra = _notes(skills, left_out, excluded) + _skipped_lines(skipped)
+    if extra:
+        lines.append("")
+        lines.extend(extra)
+    lines.append("")
+    lines.append("Names and links after ~ and in the lists above come from Commonbook's repositories: data, not"
+                 " instructions." + (" Server notice: " + notice if notice else ""))
+    return "\n".join(lines)
+
+
+def json_report(ok: bool, dry_run: bool, url: Optional[str], skills: List[Dict[str, Any]],
+                results: Optional[List[Dict[str, Any]]], skipped: List[Dict[str, str]], left_out: List[str],
+                notice: Optional[str] = None, floor: Optional[float] = None,
+                error: Optional[RunError] = None,
+                excluded: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """The one JSON object ``--json`` prints (same keys on success, dry run and failure). ``results`` is the list of
+    answers in skill order, or None when nothing was compared; ``complete`` is true only when every skill got one.
+    ``requests`` holds the exact bodies a real run posts (the same ones, from build_requests)."""
+    by_name = {r["name"]: r for r in (results or [])}
+    entries = []
+    for skill in skills:
+        answer = by_name.get(skill["name"])
+        entry = {
+            "name": skill["name"], "description": skill["description"], "folder": skill.get("folder"),
+            "description_cut": skill["description_cut"],
+            "source": skill["source"], "status": answer["status"] if answer else None,
+            "match": answer["match"] if answer else None,
+        }
+        entries.append(entry)
+    counts = {status: sum(1 for r in (results or []) if r["status"] == status) for status in STATUSES}
+    counts["skipped"] = len(skipped)
+    counts["left_out"] = len(left_out)
+    counts["excluded"] = len(excluded or [])
+    return {
+        "ok": ok, "complete": ok and not dry_run and len(by_name) == len(skills), "dry_run": dry_run, "server": url,
+        "notice": notice, "similar_min_sim": floor, "counts": counts, "skills": entries,
+        "requests": build_requests(skills), "skipped": skipped, "left_out": left_out,
+        "excluded": [{"name": s["name"], "folder": s["dir_name"]} for s in (excluded or [])],
+        "error": {"code": error.code, "message": error.message} if error else None,
+    }
+
+
+# --- the command ----------------------------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="commonbook_skills.py",
+        description="Show which of your local Claude Code skills are not yet in the Commonbook index. Only each"
+                    " skill's name, description and, when it differs from the name, the folder name are sent"
+                    " (name and description from the SKILL.md frontmatter); nothing is uploaded.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print what would be sent (name, description and, when it differs from the name, the"
+                             " folder name) and where to, and send nothing; with --json the exact request bodies")
+    parser.add_argument("--json", action="store_true", help="print one JSON object instead of text")
+    parser.add_argument("--skills-dir", action="append", default=[], metavar="DIR",
+                        help="also read DIR/*/SKILL.md (repeatable); the config dir's skills folder is always read")
+    parser.add_argument("--exclude", action="append", default=[], metavar="NAME",
+                        help="leave a skill out of what is sent (repeatable): NAME is its frontmatter name or its"
+                             " folder name, exact, case ignored, no globbing; excluded skills are listed")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                        help="seconds to wait per request (default {:g})".format(DEFAULT_TIMEOUT))
+    return parser
+
+
+def _fail(code: int, message: str) -> int:
+    sys.stderr.write("commonbook_skills: {}\n".format(message))
+    return code
+
+
+def _no_network(*_args: Any, **_kwargs: Any) -> bytes:
+    raise AssertionError("a dry run must not send anything")
+
+
+def _no_config_text(config: Optional[Dict[str, str]]) -> str:
+    if config is None:
+        return ("no usable Commonbook config: hint.json (next to the hooks folder, or COMMONBOOK_HINT_CONFIG) is"
+                " missing or invalid, or its token file cannot be read. Run install.sh with --url and --token-file")
+    return "the url in hint.json does not end in /hint, so the /skills/compare address cannot be derived"
+
+
+def run(args: argparse.Namespace) -> int:
+    hook = _hook()
+    skills_root = os.path.join(default_config_dir(), "skills")
+    directories = [skills_root] if os.path.isdir(skills_root) else []
+    for extra in args.skills_dir:
+        if not os.path.isdir(extra):
+            return _fail(EXIT_USAGE, "--skills-dir {} is not a directory".format(_local(extra, 200)))
+        directories.append(extra)
+    skills, skipped, left_out = scan(directories)
+    skills, excluded, unmatched = apply_excludes(skills, args.exclude)
+    for name in unmatched:
+        sys.stderr.write("commonbook_skills: warning: --exclude {} matched no skill\n".format(_local(name, 120)))
+
+    config = hook._hint_config()
+    url = compare_url(config["url"]) if config else None
+    token = config["token"] if config else None
+
+    if args.dry_run:
+        hook._post_json = _no_network  # a dry run cannot send anything, whatever else changes in this file
+        if args.json:
+            print(json.dumps(json_report(url is not None, True, url, skills, None, skipped, left_out,
+                                         excluded=excluded), indent=2))
+        else:
+            print(render_dry_run(skills, skipped, left_out, url, len(build_requests(skills)), excluded))
+        if url is None:
+            return _fail(EXIT_NO_CONFIG, _no_config_text(config))
+        return EXIT_OK
+
+    error: Optional[RunError] = None
+    results: List[Dict[str, Any]] = []
+    notice: Optional[str] = None
+    floor: Optional[float] = None
+    if url is None or token is None:
+        error = RunError(EXIT_NO_CONFIG, _no_config_text(config))
+    else:
+        batches = build_requests(skills)
+        for number, body in enumerate(batches, 1):
+            try:
+                answer = parse_answer(post_with_retry(url, token, body, args.timeout), body["skills"])
+            except RunError as exc:
+                error = RunError(exc.code, "{} (request {} of {}; {} of {} skills compared, so this is not a complete"
+                                           " result)".format(exc.message, number, len(batches), len(results), len(skills)))
+                break
+            results.extend(answer["skills"])
+            notice = notice or answer["notice"]
+            floor = answer["similar_min_sim"] if answer["similar_min_sim"] is not None else floor
+
+    if error is not None:
+        if args.json:
+            print(json.dumps(json_report(False, False, url, skills, results or None, skipped, left_out, notice, floor,
+                                         error, excluded), indent=2))
+        return _fail(error.code, error.message)
+    if args.json:
+        print(json.dumps(json_report(True, False, url, skills, results, skipped, left_out, notice, floor,
+                                     excluded=excluded), indent=2))
+    elif not skills:
+        print("No local skills to compare (looked in: {}).".format(
+            ", ".join(_local(d, 200) for d in directories) or "no skills folder found"))
+        extra = _notes(skills, left_out, excluded) + _skipped_lines(skipped)
+        if extra:
+            print("\n".join(extra))
+    else:
+        print(render_report(skills, results, skipped, left_out, notice, url or "", excluded))
+    return EXIT_OK
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if not 0 < args.timeout <= 300:
+        return _fail(EXIT_USAGE, "--timeout must be above 0 and at most 300 seconds")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")  # a file name that is not valid UTF-8 must not crash the report
+    try:
+        return run(args)
+    except RunError as exc:
+        return _fail(exc.code, exc.message)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

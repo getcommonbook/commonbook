@@ -5,7 +5,7 @@ description: Reach the server from other machines, safely.
 The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other machines and agents reach it:
 
 1. **Put a reverse proxy with TLS in front of it** (Caddy, Traefik, nginx or your load balancer), and proxy
-   `/mcp`, `/hint`, `/signal`, `/healthz` and `/metrics` to port 8080.
+   `/mcp`, `/hint`, `/signal`, `/skills/compare`, `/healthz` and `/metrics` to port 8080.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
 3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Skills scan, the first step towards sharing skills through Commonbook. `POST /skills/compare` takes the names and
+  descriptions of local skills (at most 50 per request, nothing else: the content of a skill is refused) and answers
+  per skill `indexed` (an indexed skill has the same name, or the name of the skill's folder), `similar` (the closest indexed skill is at or above
+  `COMMONBOOK_SKILL_SIMILAR_MIN_SIM`, default 0.75) or `new`. The server stores no text of the request, only a count per agent on `/metrics`, and runs one comparison at a
+  time (429 when a request waits too long). The Claude Code
+  integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
+  `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
+
 ## 0.1.0 (2026-12-09)
 
 Upgrade note: the index format is now 3, so the first sync after the upgrade does **one full reindex** of every
