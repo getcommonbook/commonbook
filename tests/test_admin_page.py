@@ -61,11 +61,13 @@ def test_script_and_style_are_inline(parsed: _Tags) -> None:
 
 def test_no_external_resources(parsed: _Tags) -> None:
     allowed_tags = {"html", "head", "meta", "title", "style", "body", "header", "h1", "div", "button", "main",
-                    "section", "h2", "p", "form", "label", "input", "script"}
+                    "section", "h2", "p", "form", "label", "input", "script", "a"}
     for tag, attrs in parsed.tags:
         assert tag in allowed_tags, f"unexpected tag {tag}"
         assert tag not in ("link", "img", "iframe", "object", "embed", "source", "video", "audio", "base")
         for name, value in attrs.items():
+            if (tag, name, value) == ("a", "href", "/admin/login"):
+                continue  # the one link: the sign-in with the identity provider, on this server
             assert name not in ("src", "href", "srcset", "action", "formaction", "poster", "data"), name
             assert not re.match(r"\s*(https?:)?//", value or "", re.IGNORECASE), f"{tag}[{name}]={value}"
             assert "javascript:" not in (value or "").lower()
@@ -124,6 +126,19 @@ def test_required_texts_present() -> None:
         "Bearer ",
         "agents can find it after the next index run.",
     ):
+        assert text in PAGE, text
+
+
+def test_signs_in_with_a_token_or_the_identity_provider(parsed: _Tags) -> None:
+    links = [attrs for tag, attrs in parsed.tags if tag == "a"]
+    assert links == [{"class": "button", "id": "oidc-link", "href": "/admin/login"}]
+    for path in ("/admin/api/config", "/admin/api/me", "/admin/logout"):
+        assert path in PAGE, path
+    # A token goes with no cookie; without one, the same-origin session cookie goes and no Authorization header.
+    assert 'credentials: mode === "token" ? "omit" : "same-origin"' in PAGE
+    assert 'if (mode === "token") { headers["Authorization"]' in PAGE
+    # A session belongs only to an administrator, so a 403 is "not an administrator" only for a token.
+    for text in ("Your session has ended. Sign in again.", "This token is not an administrator.", "Signed in as "):
         assert text in PAGE, text
 
 

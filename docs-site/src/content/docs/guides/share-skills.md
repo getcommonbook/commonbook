@@ -119,9 +119,10 @@ proposal has no review and the page says "No AI review". The reason goes to the 
 The admin page is `/admin` on the Commonbook server. It is only there when sharing is set up and at least one
 administrator is named (see [Setup](#setup-for-the-administrator)).
 
-1. Open `/admin` in a browser and paste your Commonbook token. The page itself is open and holds no data, so
-   anyone can load it; its API needs an administrator's token. The token is kept in the browser tab's
-   `sessionStorage`: it is gone when you close the tab or choose Sign out.
+1. Open `/admin` in a browser and sign in: choose **Sign in with your identity provider** (when it is set up, see
+   [Sign in with your identity provider](#sign-in-with-your-identity-provider)), or paste your Commonbook token. The
+   page itself is open and holds no data, so anyone can load it; its API needs an administrator. A token is kept in
+   the browser tab's `sessionStorage`: it is gone when you close the tab or choose Sign out.
 2. The page lists the open proposals, oldest first (at most 50). Each shows the skill's name, when it was proposed,
    the automatic pattern checks, the AI review if there is one, and the full `SKILL.md`. The pattern checks are run
    again when the page loads, on the text as it is stored.
@@ -197,12 +198,15 @@ With these three set, the tools `share_skill`, `get_skill`, `share_mcp` and `get
 `COMMONBOOK_ADMINS=alice,bob`. See [One token per agent](../configure/#one-token-per-agent) for how to make those
 tokens. An administrator uses their own token on the admin page, the same one their agent uses. The single
 `COMMONBOOK_MCP_TOKEN` has the name `default`. Over HTTP the server refuses to start when `COMMONBOOK_ADMINS` names
-something that is not a token name, so a typo cannot leave you without an administrator. Without `COMMONBOOK_ADMINS`,
-the admin page and its API do not exist, and proposals can only be handled on the forge.
+something that is not a token name, so a typo cannot leave you without an administrator. Without `COMMONBOOK_ADMINS`
+and without [sign-in with your identity provider](#sign-in-with-your-identity-provider), the admin page and its API do
+not exist, and proposals can only be handled on the forge.
 
-The admin page needs a token to sign in, so the server must run with tokens. `/admin` is served over the HTTP
-transport only; add `/admin` and `/admin/api/proposals` to the paths your reverse proxy forwards (see
-[Running it for a team](../production/)).
+Administrators can also be people who sign in with your organisation's identity provider, instead of or next to token
+names: see [Sign in with your identity provider](#sign-in-with-your-identity-provider).
+
+`/admin` is served over the HTTP transport only; add `/admin` and the paths under `/admin/` to the paths your reverse
+proxy forwards (see [Running it for a team](../production/)).
 
 ### 4. Add the repository to the indexed sources
 
@@ -223,6 +227,113 @@ indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<n
 Set the URL and the model together or neither. A partial setup stops the server at start. A review needs the share
 setup too: without it there are no proposals.
 
+## Sign in with your identity provider
+
+Administrators can sign in to `/admin` with your organisation's identity provider, instead of pasting a token. Any
+provider that follows OpenID Connect works; Commonbook has no code for one product. It is optional and off unless the
+variables below are set. Token administrators (`COMMONBOOK_ADMINS`) keep working, alone or next to it, and the page
+offers both when both are set up.
+
+### At the identity provider
+
+Register Commonbook as a client (some providers say application or relying party):
+
+- **A confidential client** with a client secret, for the **authorization code** flow. Commonbook always sends PKCE
+  with `S256`, `state` and `nonce`, so you can make PKCE required.
+- **Redirect URI:** `<COMMONBOOK_PUBLIC_URL>/admin/callback`, for example `https://commonbook.example/admin/callback`,
+  exactly that string.
+- **Scopes:** `openid profile email`, plus the scope your provider needs before it sends group membership, if it has
+  one. Commonbook asks for the scopes in `COMMONBOOK_OIDC_SCOPES`.
+- **Groups in a claim:** the names of the user's groups in one claim (default `groups`), as a list or one name, in the
+  ID token or in the user info answer. Commonbook reads both: a claim the ID token does not carry is taken from the
+  user info endpoint, and only when that answer is about the same user (`sub`).
+- **Client authentication** at the token endpoint with `client_secret_basic` or `client_secret_post`.
+- **ID token signature** with an asymmetric key the provider publishes (RS256, ES256 and the like). Only a provider
+  whose discovery document lists no asymmetric algorithm at all may sign with the client secret (HS256, HS384, HS512,
+  each only when the secret is at least as long as the hash: 32, 48 or 64 bytes); a provider with a published key
+  never gets an HS-signed token accepted. To allow exactly one algorithm, set `COMMONBOOK_OIDC_ID_TOKEN_ALG`.
+  Commonbook checks the signature, the issuer, the audience (only this client), `azp`, the expiry, the time it was
+  issued and the `nonce`.
+
+The client secret must be at least 32 characters: Commonbook derives the key that signs its sessions from it.
+
+### In Commonbook
+
+| Variable | Meaning |
+|---|---|
+| `COMMONBOOK_OIDC_ISSUER` | the issuer URL, exactly as the `issuer` field of the provider's discovery document (`<issuer>/.well-known/openid-configuration`), with or without the trailing slash as it is there. A discovery document that names another issuer is refused |
+| `COMMONBOOK_OIDC_CLIENT_ID` | the client id |
+| `COMMONBOOK_OIDC_CLIENT_SECRET` | the client secret, at least 32 characters |
+| `COMMONBOOK_PUBLIC_URL` | the URL browsers use to reach Commonbook, without a path, for example `https://commonbook.example`. The redirect URI is made from it, never from the request |
+| `COMMONBOOK_OIDC_ADMIN_GROUPS` | comma separated group names; a member of any of them is an administrator. Compared exactly as the provider sends them |
+| `COMMONBOOK_OIDC_GROUPS_CLAIM` | the claim that holds the groups, default `groups` |
+| `COMMONBOOK_OIDC_ADMIN_EMAILS` | comma separated e-mail addresses, ASCII only (case is ignored); one counts only when the provider says `email_verified` is `true` for that same address |
+| `COMMONBOOK_OIDC_SCOPES` | default `openid profile email`; must include `openid` |
+| `COMMONBOOK_OIDC_SESSION_SECONDS` | how long a sign-in lasts, default `28800` (8 hours), from `300` to `86400` |
+| `COMMONBOOK_OIDC_ID_TOKEN_ALG` | optional: the one algorithm the ID token must be signed with, for example `RS256` or `ES256`. The provider must list it; `HS256`, `HS384` and `HS512` only for a provider that lists no asymmetric algorithm |
+| `COMMONBOOK_OIDC_ALLOW_HTTP` | `true` allows plain `http` for the issuer, its endpoints and the public URL, for a local test only. With an `http` public URL the cookies lose `Secure` and the `__Host-` prefix |
+
+Set the issuer, client id, client secret, public URL and at least one of the two administrator lists, or none of the
+`COMMONBOOK_OIDC_*` variables: a partial setup stops the server at start, and so does sign-in without the share setup.
+As with the other variables, add the ones you use to the `mcp` service's `environment:` in `compose.yaml`.
+
+### The issuer URL of some providers
+
+| Provider | Issuer URL | Read in |
+|---|---|---|
+| authentik | `https://authentik.example/application/o/<application slug>/`, with the default issuer mode (one issuer per provider) | [authentik: OAuth 2.0 provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/) |
+| Keycloak | `https://keycloak.example/realms/<realm>`: its discovery document is at `/realms/<realm>/.well-known/openid-configuration` | [Keycloak: OpenID Connect endpoints](https://www.keycloak.org/securing-apps/oidc-layers) |
+| Authelia | the root URL of Authelia, for example `https://auth.example` | [Authelia: OpenID Connect 1.0 integration](https://www.authelia.com/integration/openid-connect/introduction/) |
+
+These pages were read in December 2026. Whatever the table says, copy the `issuer` value from your provider's own
+discovery document. What those pages also say that matters here:
+
+- **authentik:** select a **Signing Key** on the provider: without one authentik signs with HS256 and the client
+  secret, which Commonbook accepts only when the discovery document lists no asymmetric algorithm. The default `profile` scope mapping sends the user's group names in the `groups`
+  claim (in the ID token only with **Include claims in id_token** on; Commonbook also reads the user info, so either
+  way works). Since
+  authentik 2025.10, `email_verified` is false unless you set up e-mail verification, so an address in
+  `COMMONBOOK_OIDC_ADMIN_EMAILS` does not count until then.
+- **Authelia:** groups come with the `groups` scope, by default in the user info answer and not in the ID token. Set
+  `COMMONBOOK_OIDC_SCOPES=openid profile email groups`.
+- **Keycloak:** set up group membership in a claim as its documentation describes, then sign in once and check the
+  claim name and the form of the names (Keycloak gives groups a path such as `/Engineering/Backend`). Use that claim
+  in `COMMONBOOK_OIDC_GROUPS_CLAIM` and that form in `COMMONBOOK_OIDC_ADMIN_GROUPS`.
+
+### How it works
+
+1. **Sign in** sends the browser to the provider with a fresh `state`, `nonce` and PKCE challenge. These three are
+   kept in a short-lived cookie (10 minutes, signed, `HttpOnly`), so the answer only counts in the browser that started
+   the sign-in, and only once.
+2. On the way back (`/admin/callback`) Commonbook trades the code for tokens at the provider, checks the ID token and
+   reads the user info. `email` and `email_verified` are taken as a pair from one place: from the user info when it
+   names an address, from the ID token otherwise. At most 4 sign-ins are finished at the same time; a fifth gets
+   "try again in a minute". A callback that fails leaves an existing session alone.
+3. A member of an administrator group, or the owner of a verified administrator address, gets a session cookie and
+   lands on the admin page. Anyone else gets a page that says they are not an administrator, and no session.
+
+The session cookie is `__Host-commonbook-admin`: `HttpOnly`, `Secure`, `SameSite=Strict`, path `/`. It holds the
+user's subject (`sub`), a display name and the expiry, signed with a key derived from the client secret; nothing in it
+is secret, and Commonbook keeps no list of sessions. So:
+
+- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser.
+- **A session cannot be ended earlier from the server.** Removing someone from an administrator group takes effect
+  at their next sign-in, so at the latest after `COMMONBOOK_OIDC_SESSION_SECONDS`. To end every session at once,
+  give Commonbook a new client secret. Keep the lifetime short.
+- Signing out of Commonbook does not sign you out at the provider; the next sign-in may not ask for your password.
+
+A request with the session cookie that changes something (approve, reject, sign out) must carry an `Origin` header
+equal to `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even in a
+browser where `SameSite` does not hold. The page does this by itself; your reverse proxy must pass the `Origin` header
+unchanged.
+
+Commonbook reads the provider's discovery document on the first sign-in and keeps it for an hour. When the provider
+cannot be reached, the server keeps running: **Sign in with your identity provider** answers that sign-in is
+unavailable right now, and token sign-in still works.
+
+The server log names each administrator action as `admin=<subject> via=oidc` (or `admin=<token name> via=token`), and
+each sign-in, refusal and sign-out with the subject. It never holds a code, a token, a cookie or the client secret.
+
 ## Limits
 
 - **Gitea only.** The storage repository must be on a Gitea server. Other forges are not supported for sharing.
@@ -236,5 +347,7 @@ setup too: without it there are no proposals.
   text.
 - **The admin page's token gives full administrator rights to whoever has it.** It is the same token the agent
   uses. Keep it out of shared machines, and revoke it by removing it from `COMMONBOOK_MCP_TOKENS`.
+- **A session from the identity provider cannot be revoked before it expires**, except by changing the client secret,
+  which ends every session. Keep `COMMONBOOK_OIDC_SESSION_SECONDS` short.
 - **The sender is not recorded** in the proposal, and the administrator cannot ask who it was except through the
   server log.

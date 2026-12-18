@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Admin page: administrators can sign in with the organisation's OpenID Connect identity provider (any provider that
+  follows the standard, for example authentik, Keycloak or Authelia), instead of pasting a token. Optional, off unless
+  `COMMONBOOK_OIDC_ISSUER`, `COMMONBOOK_OIDC_CLIENT_ID`, `COMMONBOOK_OIDC_CLIENT_SECRET`, `COMMONBOOK_PUBLIC_URL` and
+  `COMMONBOOK_OIDC_ADMIN_GROUPS` or `COMMONBOOK_OIDC_ADMIN_EMAILS` are set; a partial setup stops the server at start.
+  Authorization code flow with PKCE (`S256`), `state` and `nonce`; endpoints from discovery, whose issuer must match
+  exactly; the ID token's signature (against the provider's published keys; the client secret only for a provider
+  that lists no asymmetric algorithm; `COMMONBOOK_OIDC_ID_TOKEN_ALG` pins one) and claims are checked, and claims it
+  lacks are read from the user info endpoint (`email` with `email_verified` only as a pair). At most 4 sign-ins are
+  finished at once; a failed callback leaves an existing session alone. Administrator addresses are ASCII only.
+  An administrator gets a signed `HttpOnly`, `Secure`, `SameSite=Strict` session cookie (8 hours by default,
+  `COMMONBOOK_OIDC_SESSION_SECONDS`) that cannot be revoked before it expires except by changing the client secret.
+  A request with that cookie that changes something needs an `Origin` equal to `COMMONBOOK_PUBLIC_URL` and a JSON
+  body. New routes `/admin/login`, `/admin/callback`, `/admin/logout`, `/admin/api/me` (only with sign-in set up) and
+  `/admin/api/config`. Token administrators (`COMMONBOOK_ADMINS`) work as before, alone or next to it. The server log
+  now names every admin action as `admin=<name> via=token|oidc` with the action's name (it said `inner` before).
+  PyJWT (with `cryptography`), which the MCP SDK already required, is now named as a dependency.
 - Skills scan, the first step towards sharing skills through Commonbook. `POST /skills/compare` takes the names and
   descriptions of local skills (at most 50 per request, nothing else: the content of a skill is refused) and answers
   per skill `indexed` (an indexed skill has the same name, or the name of the skill's folder), `similar` (the closest indexed skill is at or above

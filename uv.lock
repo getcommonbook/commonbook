@@ -163,6 +163,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "pyyaml" },
 ]
 
@@ -184,6 +185,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'server'", specifier = ">=3.3,<3.4" },
     { name = "psycopg-pool", marker = "extra == 'server'", specifier = ">=3.3,<3.4" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
     { name = "pyyaml", specifier = ">=6" },
 ]
 provides-extras = ["server"]

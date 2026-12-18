@@ -15,6 +15,7 @@ log line, and error text from the forge is not passed on.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
 import http.client
@@ -248,6 +249,7 @@ VERDICTS = ("ok", "doubt", "reject")
 def _forge(what: str):  # type: ignore[no-untyped-def]
     """Decorator: forge and network errors of an admin action become ShareError with a neutral message."""
     def wrap(fn):  # type: ignore[no-untyped-def]
+        @functools.wraps(fn)  # the admin log names the action by its function name
         def inner(*args, **kwargs):  # type: ignore[no-untyped-def]
             try:
                 return fn(*args, **kwargs)
