@@ -43,7 +43,12 @@ _SLUG_DROP = re.compile(r"[^a-z0-9]+")
 
 
 class ShareError(Exception):
-    """A proposal that could not be made. The message is safe to show to the caller."""
+    """A proposal that could not be made or handled. The message is safe to show to the caller; `status` is the
+    HTTP status the admin API answers with."""
+
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -162,15 +167,18 @@ def find_private(text: str) -> list[str]:
     return found
 
 
-def _call(target: Target, method: str, path: str, body: dict | None = None) -> dict:
+def _call(target: Target, method: str, path: str, body: dict | None = None, kind: type = dict):  # type: ignore[no-untyped-def]
+    """One call to the forge's API for the shared repository; the JSON answer must be a `kind` (dict or list). An
+    empty answer (204) counts as an empty `kind`."""
     url = f"{target.base_url}/api/v1/repos/{target.repo}{path}"
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={
         "Accept": "application/json", "Content-Type": "application/json", "User-Agent": "commonbook-share",
         "Authorization": f"token {target.token}"})
     with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
-        answer = json.loads(r.read(ANSWER_MAX) or b"{}")
-    if not isinstance(answer, dict):
+        raw = r.read(ANSWER_MAX)
+    answer = json.loads(raw) if raw.strip() else kind()
+    if not isinstance(answer, kind):
         raise ValueError("unexpected answer")
     return answer
 
@@ -199,6 +207,9 @@ def propose(target: Target, skill_md: str) -> dict[str, str]:
         base = _call(target, "GET", "").get("default_branch")
         if not isinstance(base, str) or not base:
             raise ValueError("no default branch")
+        waiting = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
+        if any(isinstance(p, dict) and _proposal_name(p) == name for p in waiting):
+            raise ShareError(f"a skill named {name} is already waiting for approval", 409)
         try:
             _call(target, "POST", path, {
                 "content": base64.b64encode(skill_md.encode()).decode(), "message": f"Share skill: {name}",
@@ -215,5 +226,140 @@ def propose(target: Target, skill_md: str) -> dict[str, str]:
                          "tell the Commonbook administrator") from None
     except (OSError, ValueError, http.client.HTTPException):
         raise ShareError("the shared skills repository could not be reached; try again later") from None
-    link = pull.get("html_url")
-    return {"name": name, "url": link if isinstance(link, str) else ""}
+    link, number = pull.get("html_url"), pull.get("number")
+    return {"name": name, "url": link if isinstance(link, str) else "", "id": number if isinstance(number, int) else 0}
+
+
+# ---------- handling proposals (the admin page) ----------
+_BRANCH = re.compile(r"share/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
+PROPOSALS_MAX = 50
+_REVIEW_MARK = re.compile(r"<!-- commonbook-review:([A-Za-z0-9+/=]{1,8000}) -->")
+VERDICTS = ("ok", "doubt", "reject")
+
+
+def _forge(what: str):  # type: ignore[no-untyped-def]
+    """Decorator: forge and network errors of an admin action become ShareError with a neutral message."""
+    def wrap(fn):  # type: ignore[no-untyped-def]
+        def inner(*args, **kwargs):  # type: ignore[no-untyped-def]
+            try:
+                return fn(*args, **kwargs)
+            except ShareError:
+                raise
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    raise ShareError("this proposal is no longer there", 404) from None
+                raise ShareError(f"the shared skills repository refused to {what} (HTTP {e.code})") from None
+            except (OSError, ValueError, http.client.HTTPException):
+                raise ShareError("the shared skills repository could not be reached; try again later", 503) from None
+        return inner
+    return wrap
+
+
+def _proposal_name(pull: dict) -> str | None:
+    """The skill's folder name when this pull request is an open proposal made by propose(), else None."""
+    head, base = pull.get("head"), pull.get("base")
+    ref = head.get("ref") if isinstance(head, dict) else None
+    m = _BRANCH.fullmatch(ref) if isinstance(ref, str) else None
+    if not m or pull.get("state") != "open" or pull.get("merged") is True or not isinstance(base, dict):
+        return None
+    return m.group(1)
+
+
+def _review_of(body: object) -> dict | None:
+    m = _REVIEW_MARK.search(body) if isinstance(body, str) else None
+    if not m:
+        return None
+    try:
+        review = json.loads(base64.b64decode(m.group(1), validate=True))
+    except ValueError:
+        return None
+    if not isinstance(review, dict) or review.get("verdict") not in VERDICTS:
+        return None
+    points = review.get("points")
+    return {"verdict": review["verdict"], "summary": str(review.get("summary") or "")[:600],
+            "points": [str(p)[:200] for p in points[:8]] if isinstance(points, list) else []}
+
+
+def _file(target: Target, name: str, ref: str | None) -> str:
+    path = f"/contents/skills/{name}/SKILL.md"
+    if ref:
+        path += "?" + urllib.parse.urlencode({"ref": ref})
+    content = _call(target, "GET", path).get("content")
+    if not isinstance(content, str):
+        raise ValueError("no content")
+    return base64.b64decode(content).decode("utf-8", "replace")[:SKILL_MD_MAX]
+
+
+@_forge("list the proposals")
+def proposals(target: Target) -> list[dict]:
+    """The open proposals, oldest first: id, name, the SKILL.md as proposed, when, the pattern findings on that
+    text (it may have changed since it was sent) and the AI review when one was attached."""
+    pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
+    found = []
+    for pull in pulls:
+        name = _proposal_name(pull) if isinstance(pull, dict) else None
+        if name is None or not isinstance(pull.get("number"), int):
+            continue
+        try:
+            text = _file(target, name, pull["head"]["ref"])
+        except urllib.error.HTTPError:
+            continue  # the branch or the file is gone: nothing to approve
+        created = pull.get("created_at")
+        found.append({"id": pull["number"], "name": name, "skill_md": text,
+                      "created": created if isinstance(created, str) else "", "checks": find_private(text),
+                      "review": _review_of(pull.get("body"))})
+    return found
+
+
+def _open_proposal(target: Target, number: int) -> tuple[str, str]:
+    pull = _call(target, "GET", f"/pulls/{number}")
+    name = _proposal_name(pull)
+    if name is None:
+        raise ShareError("this proposal is no longer there", 404)
+    return name, pull["head"]["ref"]
+
+
+@_forge("approve the proposal")
+def approve(target: Target, number: int) -> str:
+    """Merge one open proposal and remove its branch. Returns the skill's folder name."""
+    name, _ = _open_proposal(target, number)
+    try:
+        _call(target, "POST", f"/pulls/{number}/merge", {"do": "merge", "delete_branch_after_merge": True})
+    except urllib.error.HTTPError as e:
+        if e.code in (405, 409):
+            raise ShareError("this proposal cannot be approved as it is (it conflicts with the shared skills, or the "
+                             "repository does not let Commonbook merge)", 409) from None
+        raise
+    return name
+
+
+@_forge("reject the proposal")
+def reject(target: Target, number: int) -> str:
+    """Close one open proposal and remove its branch. Returns the skill's folder name."""
+    name, ref = _open_proposal(target, number)
+    _call(target, "PATCH", f"/pulls/{number}", {"state": "closed"})
+    try:
+        _call(target, "DELETE", "/branches/" + urllib.parse.quote(ref, safe="/"))
+    except (urllib.error.HTTPError, OSError, ValueError, http.client.HTTPException):
+        pass  # the proposal is closed; a branch that stays behind is clutter, not a proposal
+    return name
+
+
+@_forge("store the review")
+def attach_review(target: Target, number: int, review: dict) -> None:
+    """Keep the AI review with the proposal (in the text of the pull request), for the admin page."""
+    packed = base64.b64encode(json.dumps(review).encode()).decode()
+    if len(packed) > 8000:
+        raise ValueError("review too long")
+    _call(target, "PATCH", f"/pulls/{number}", {"body": f"{BODY}\n<!-- commonbook-review:{packed} -->\n"})
+
+
+@_forge("read the skill")
+def shared_skill(target: Target, name: str) -> str:
+    """The SKILL.md of an approved shared skill (on the default branch)."""
+    try:
+        return _file(target, slug(name), None)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise ShareError(f"no shared skill named {slug(name)}", 404) from None
+        raise

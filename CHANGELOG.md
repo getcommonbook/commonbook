@@ -9,9 +9,21 @@
   time (429 when a request waits too long). The Claude Code
   integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
   `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
-- MCP tool `share_skill`: propose a local skill for the organisation's shared skills without a repository of your
-  own. The server checks the text for secrets and private details and opens a pull request with its own token
-  (`COMMONBOOK_SHARE_*`, Gitea only); merging it is the approval. Off unless the administrator sets it up.
+- MCP tool `share_skill`: share a local skill with the organisation without a repository, token or git. The server
+  checks the text for secrets and private details, keeps the proposal (as a pull request in a shared skills repository
+  that only serves as storage; `COMMONBOOK_SHARE_*`, Gitea only) and says it waits for an administrator's approval. The
+  answer no longer holds a link. At most 5 proposals per caller per hour. Off unless the administrator sets it up. The
+  account behind `COMMONBOOK_SHARE_TOKEN` must now also be allowed to merge in that repository.
+- Admin page: `/admin` lists the proposals with their text, the pattern checks and the AI review, and the
+  administrator approves (merges) or rejects (closes) each one there, never on the forge. Administrators are the token
+  names in `COMMONBOOK_ADMINS`; the page is open and holds no data, its API (`/admin/api/proposals`) needs an
+  administrator's bearer token.
+- Optional AI review of each proposal (`COMMONBOOK_REVIEW_URL`, `COMMONBOOK_REVIEW_MODEL`, `COMMONBOOK_REVIEW_KEY`, any
+  OpenAI-compatible endpoint): a verdict (`ok`, `doubt` or `reject`), a summary and points, shown on the admin page. It is
+  advice; the administrator decides.
+- MCP tool `get_skill`: fetches the text of an approved shared skill by name, so another agent can read or install it.
+  Listed together with `share_skill`.
+- New guide `guides/share-skills` in the docs site.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
 - Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in

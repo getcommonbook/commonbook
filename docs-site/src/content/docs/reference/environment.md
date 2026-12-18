@@ -29,10 +29,15 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
 | `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
 | `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off |
-| `COMMONBOOK_SHARE_URL` | unset | base URL of the Gitea server that holds the shared skills repository, for example `https://git.example`. With `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` it switches the [`share_skill`](../mcp/#share_skill) tool on; set all three or none (a partial setup stops the server at start) |
-| `COMMONBOOK_SHARE_REPO` | unset | `owner/name` of the shared skills repository. Add it to the indexed sources too, or merged skills are not found |
-| `COMMONBOOK_SHARE_TOKEN` | unset | a token that may write to that repository and open pull requests in it. Give it to an account that can write there and nowhere else, and that cannot merge without review |
+| `COMMONBOOK_SHARE_URL` | unset | base URL of the Gitea server that holds the shared skills repository, for example `https://git.example`. With `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` it switches the [`share_skill`](../mcp/#share_skill) and [`get_skill`](../mcp/#get_skill) tools on; set all three or none (a partial setup stops the server at start). See [Share skills](../../guides/share-skills/) |
+| `COMMONBOOK_SHARE_REPO` | unset | `owner/name` of the shared skills repository. Add it to the indexed sources too, or approved skills are not found by `find_existing` |
+| `COMMONBOOK_SHARE_TOKEN` | unset | a token of a bot account that has write access to that one repository and is allowed to merge there, because approving a proposal merges it. Give it to an account that can do this and nothing else |
 | `COMMONBOOK_SHARE_ALLOW_HTTP` | unset | `true` allows a plain `http` URL; the token is then readable on the wire |
+| `COMMONBOOK_ADMINS` | unset | the administrators: a comma separated list of token names from `COMMONBOOK_MCP_TOKENS` (the single `COMMONBOOK_MCP_TOKEN` is named `default`). Together with the three `COMMONBOOK_SHARE_*` variables it switches the [admin page](../mcp/#admin-page) at `/admin` on; without it there is no page and no API |
+| `COMMONBOOK_REVIEW_URL` | unset | base URL of an OpenAI-compatible API, for example `https://llm.example/v1`; the server posts to `<URL>/chat/completions`. With `COMMONBOOK_REVIEW_MODEL` it switches the optional AI review of proposals on; set both or neither (a partial setup stops the server at start). The text of each proposal is sent to this endpoint |
+| `COMMONBOOK_REVIEW_MODEL` | unset | the model name that API knows |
+| `COMMONBOOK_REVIEW_KEY` | unset | optional: the key, sent as `Authorization: Bearer`. A local model server may need none |
+| `COMMONBOOK_REVIEW_ALLOW_HTTP` | unset | `true` allows a plain `http` URL; the key is then readable on the wire |
 | `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` | `0.75` | from this cosine similarity `POST /skills/compare` calls an indexed skill `similar` to a local one. Higher than `COMMONBOOK_FIND_MIN_SIM` on purpose: that one asks whether a hit is relevant, this one whether it is probably the same skill. Must be above 0 and at most 1 |
 | `COMMONBOOK_AGENT` | empty | identity for searches and outcomes over stdio |
 | `FASTEMBED_CACHE_PATH` | set by compose | where the models are cached |

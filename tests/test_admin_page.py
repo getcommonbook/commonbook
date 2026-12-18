@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Static properties of the administrator page that the Content-Security-Policy hash and the threat model rely on."""
+
+import re
+from html.parser import HTMLParser
+
+import pytest
+
+from commonbook.mcp.admin_page import PAGE
+
+
+class _Tags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.data: dict[str, list[str]] = {}
+        self._open: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+        if tag in ("style", "script"):
+            self._open = tag
+            self.data.setdefault(tag, []).append("")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == self._open:
+            self._open = None
+
+    def handle_data(self, data: str) -> None:
+        if self._open:
+            self.data[self._open][-1] += data
+
+
+@pytest.fixture(scope="module")
+def parsed() -> _Tags:
+    parser = _Tags()
+    parser.feed(PAGE)
+    parser.close()
+    return parser
+
+
+def test_starts_with_doctype() -> None:
+    assert PAGE.startswith("<!doctype html>")
+
+
+def test_exactly_one_style_and_one_script(parsed: _Tags) -> None:
+    names = [tag for tag, _ in parsed.tags]
+    assert names.count("style") == 1
+    assert names.count("script") == 1
+    assert len(PAGE.lower().split("<style")) == 2
+    assert len(PAGE.lower().split("<script")) == 2
+
+
+def test_script_and_style_are_inline(parsed: _Tags) -> None:
+    for tag, attrs in parsed.tags:
+        if tag in ("style", "script"):
+            assert "src" not in attrs
+    assert parsed.data["script"][0].strip()
+    assert parsed.data["style"][0].strip()
+
+
+def test_no_external_resources(parsed: _Tags) -> None:
+    allowed_tags = {"html", "head", "meta", "title", "style", "body", "header", "h1", "div", "button", "main",
+                    "section", "h2", "p", "form", "label", "input", "script"}
+    for tag, attrs in parsed.tags:
+        assert tag in allowed_tags, f"unexpected tag {tag}"
+        assert tag not in ("link", "img", "iframe", "object", "embed", "source", "video", "audio", "base")
+        for name, value in attrs.items():
+            assert name not in ("src", "href", "srcset", "action", "formaction", "poster", "data"), name
+            assert not re.match(r"\s*(https?:)?//", value or "", re.IGNORECASE), f"{tag}[{name}]={value}"
+            assert "javascript:" not in (value or "").lower()
+
+
+def test_no_http_urls_anywhere() -> None:
+    assert "http://" not in PAGE
+    assert "https://" not in PAGE
+    assert "@import" not in PAGE
+    assert "url(" not in PAGE
+
+
+def test_no_inline_handlers_or_style_attributes(parsed: _Tags) -> None:
+    for tag, attrs in parsed.tags:
+        for name in attrs:
+            assert not name.startswith("on"), f"{tag} has inline handler {name}"
+            assert name != "style", f"{tag} has a style attribute"
+
+
+def test_no_eval_or_dynamic_code() -> None:
+    assert not re.search(r"\beval\s*\(", PAGE)
+    assert not re.search(r"\bnew\s+Function\b", PAGE)
+    assert not re.search(r"\bdocument\.write\b", PAGE)
+    assert not re.search(r"\b(setTimeout|setInterval)\s*\(\s*[\"']", PAGE)
+    assert "javascript:" not in PAGE.lower()
+
+
+def test_no_innerhtml_and_no_other_html_sinks() -> None:
+    assert "innerHTML" not in PAGE
+    assert "outerHTML" not in PAGE
+    assert "insertAdjacentHTML" not in PAGE
+
+
+def test_token_storage_is_session_only() -> None:
+    assert "localStorage" not in PAGE
+    assert "sessionStorage" in PAGE
+    assert "document.cookie" not in PAGE
+
+
+def test_api_paths_present() -> None:
+    assert "/admin/api/proposals" in PAGE
+    assert "/approve" in PAGE
+    assert "/reject" in PAGE
+
+
+def test_required_texts_present() -> None:
+    for text in (
+        "This token was not accepted.",
+        "This token is not an administrator.",
+        "No proposals waiting.",
+        "No findings",
+        "No AI review",
+        "Sign out",
+        "Refresh",
+        "Authorization",
+        "Bearer ",
+        "agents can find it after the next index run.",
+    ):
+        assert text in PAGE, text
+
+
+def test_supports_light_and_dark() -> None:
+    assert "prefers-color-scheme: dark" in PAGE
