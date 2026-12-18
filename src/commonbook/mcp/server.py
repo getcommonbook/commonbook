@@ -510,16 +510,24 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     share_times: dict[str, list[float]] = {}
     share_lock = threading.Lock()
 
-    def share_allowed(agent: str | None, made: bool = False) -> bool:
-        """Whether this caller may propose now; with `made`, count a pull request that was just opened. Only
-        opened pull requests count, so a refused text does not use up the hour."""
+    def share_reserve(agent: str | None) -> float | None:
+        """Take one of this caller's proposals for the hour, or None when none is left. The slot is taken before
+        the forge is called, so calls at the same time cannot all pass; share_release gives it back when no pull
+        request was opened, so a refused text does not use up the hour."""
         now = time.monotonic()
         with share_lock:
             recent = [t for t in share_times.get(agent or "", []) if now - t < 3600]
-            if made:
-                recent.append(now)
             share_times[agent or ""] = recent
-            return len(recent) < SHARE_PER_HOUR
+            if len(recent) >= SHARE_PER_HOUR:
+                return None
+            recent.append(now)
+            return now
+
+    def share_release(agent: str | None, slot: float) -> None:
+        with share_lock:
+            times = share_times.get(agent or "", [])
+            if slot in times:
+                times.remove(slot)
 
     def propose_skill(skill_md: str, agent: str | None) -> dict[str, str]:
         name = share.frontmatter(skill_md)["name"]
@@ -534,11 +542,14 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             match = skill_match(indexed[0])
             raise share.ShareError(f"a skill named {match['name']} is already in the index: "
                                    f"{match['web_url'] or match['repo']}. Extend that one with its owner.")
-        if not share_allowed(agent):
+        slot = share_reserve(agent)
+        if slot is None:
             raise share.ShareError(SHARE_TOO_MANY)
-        made = share.propose(share_target, skill_md)
-        share_allowed(agent, made=True)
-        return made
+        try:
+            return share.propose(share_target, skill_md)
+        except BaseException:
+            share_release(agent, slot)
+            raise
 
     if share_target is not None:
         @server.tool(

@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import anyio
 import pytest
 from mcp import Client
 
@@ -178,7 +179,8 @@ def test_find_private_leaves_ordinary_text(line):
     assert share.find_private(line) == []
 
 
-@pytest.mark.parametrize("line", ["a" * 65536, "a." * 32768, "token" * 13000, "a:" * 32768, "eyJ" * 21000, "1." * 32768])
+@pytest.mark.parametrize("line", ["a" * 65536, "a." * 32768, "token" * 13000, "a:" * 32768, "eyJ" * 21000, "1." * 32768,
+                                  "-eyJ" * 16384, ".eyJaaaaaaaaaaa" * 4000, "sk-" * 21000, "a@" * 32768, "x://a:" * 10000])
 def test_find_private_is_fast_on_a_long_hostile_line(line):
     started = time.monotonic()
     share.find_private(line)
@@ -293,6 +295,28 @@ async def test_tool_limits_proposals_per_caller(gitea, monkeypatch):
         answers = [await client.call_tool("share_skill", {"skill_md": SKILL}) for _ in range(3)]
     assert [a.is_error for a in answers] == [False, False, True]
     assert len(gitea.calls) == 6
+
+
+@pytest.mark.anyio
+async def test_calls_at_the_same_time_cannot_pass_the_limit(gitea, monkeypatch):
+    monkeypatch.setattr(srv, "SHARE_PER_HOUR", 2)
+    real = share.propose
+
+    def slow(target, skill_md):
+        time.sleep(0.3)
+        return real(target, skill_md)
+
+    monkeypatch.setattr(share, "propose", slow)
+    answers = []
+    async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target)) as client:
+        async def one():
+            answers.append(await client.call_tool("share_skill", {"skill_md": SKILL}))
+
+        async with anyio.create_task_group() as group:
+            for _ in range(6):
+                group.start_soon(one)
+    assert sorted(a.is_error for a in answers) == [False, False, True, True, True, True]
+    assert sum(1 for c in gitea.calls if c[1].endswith("/pulls")) == 2
 
 
 @pytest.mark.anyio
