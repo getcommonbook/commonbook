@@ -37,6 +37,9 @@
   forge to merge only that commit. The AI review is signed by the server and names the commit it judged; a review that
   is not signed by this server or is about an older text is not shown. Answers of the admin API carry
   `Cache-Control: no-store`, and `get_skill` and `get_mcp` put the text between the quote fence the other tools use.
+- `COMMONBOOK_REVIEW_API` (`openai`, the default, or `anthropic`) chooses the API shape of the AI review endpoint:
+  `<URL>/chat/completions` or `<URL>/messages`. The review judges a skill or an MCP server description. After
+  `COMMONBOOK_SHARE_TOKEN` is replaced, earlier reviews are no longer shown.
 - New guide `guides/share-skills` (Share skills and MCP servers) in the docs site.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.

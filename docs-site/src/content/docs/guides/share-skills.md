@@ -81,14 +81,23 @@ indexed for this too.
 ## The optional AI review
 
 The administrator can connect an AI model that gives a first judgement of each proposal. It is optional and off
-unless `COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The endpoint can be any OpenAI-compatible API
-(the server posts to `<base URL>/chat/completions`).
+unless `COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The review judges a skill or an MCP server
+description. The endpoint speaks one of two API shapes, chosen with `COMMONBOOK_REVIEW_API`:
+
+| `COMMONBOOK_REVIEW_API` | The server posts to | Extra header | Example |
+|---|---|---|---|
+| `openai` (default) | `<base URL>/chat/completions` (OpenAI-compatible: OpenAI, many hosted services and local model servers) | none | `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
+| `anthropic` | `<base URL>/messages` (the Messages API) | `anthropic-version` | `COMMONBOOK_REVIEW_API=anthropic`, `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
+
+With `COMMONBOOK_REVIEW_KEY` set, the server sends `Authorization: Bearer <key>` in both shapes. The base URL, model
+and key above are placeholders: use the ones your provider documents.
 
 The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
 on the admin page next to the proposal. It has a verdict, a one-line summary and at most 8 short points. The model is
 told to judge three things: hidden, harmful or out-of-scope instructions; private details that are still in the
-text; and whether the skill is clear enough for another agent to follow. The instructions to the model are written
-for skills and are the same for an MCP server's description. The verdicts mean:
+text; and whether the skill is clear enough for another agent to follow. For an MCP server description it also looks at
+install or connect instructions that fetch and run remote code, and at access broader than the description
+justifies. The verdicts mean:
 
 | Verdict | Meaning |
 |---|---|
@@ -97,7 +106,8 @@ for skills and are the same for an MCP server's description. The verdicts mean:
 | `reject` | The model found instructions the skill's description does not cover or that its user would not expect, for example sending data elsewhere, destructive commands, hiding what it does, or running remote code. |
 
 The server signs each review and records which version of the text it judged. A review that this server did not sign,
-or that is about an older version of the text, is not shown.
+or that is about an older version of the text, is not shown. After you replace the storage token
+(`COMMONBOOK_SHARE_TOKEN`), earlier reviews are no longer shown either.
 
 The review is advice. The administrator decides, and an AI review can be wrong or be fooled by a skill that is written
 to steer it. The skill text goes to the review endpoint, so choose an endpoint you trust with it: a model that runs
@@ -204,7 +214,8 @@ indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<n
 
 | Variable | Meaning |
 |---|---|
-| `COMMONBOOK_REVIEW_URL` | base URL of an OpenAI-compatible API, for example `https://llm.example/v1` |
+| `COMMONBOOK_REVIEW_URL` | base URL of the API, for example `https://llm.example/v1`; the server adds `/chat/completions` or `/messages`, depending on `COMMONBOOK_REVIEW_API` |
+| `COMMONBOOK_REVIEW_API` | optional: `openai` (the default) or `anthropic`; anything else stops the server at start |
 | `COMMONBOOK_REVIEW_MODEL` | the model name that API knows |
 | `COMMONBOOK_REVIEW_KEY` | optional: the key, sent as a bearer token. A local model server may need none |
 | `COMMONBOOK_REVIEW_ALLOW_HTTP` | `true` allows a plain `http` URL; the key is then readable on the wire |

@@ -140,7 +140,8 @@ The server does what it does for `share_skill`, with these differences: there is
 (only skills have one), so the name is checked only against the proposals that wait and the shared repository, per
 kind; the file is stored as `mcps/<name>/MCP.md` on a branch `share-mcp/<name>-<random>`; and the hourly limit is the
 same one, shared with `share_skill`. The answer says that MCP server `<name>` is waiting for approval and holds no
-link. The pattern check has the same limits, and so does the AI review: its instructions are written for skills.
+link. The pattern check has the same limits, and the [AI review](../../guides/share-skills/#the-optional-ai-review) judges
+the description too.
 
 ### `get_mcp`
 
