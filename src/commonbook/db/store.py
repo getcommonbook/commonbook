@@ -567,6 +567,28 @@ class Store:
         return stats
 
     # ---------- search ----------
+    def skills_named(self, names: list[str]) -> list[dict]:
+        """The indexed skills whose name is one of `names`, case and surrounding whitespace ignored; the most
+        recently changed first, so the caller's first row per name is the freshest copy. `sim` is None: this is
+        a lookup by name, not a search."""
+        wanted = sorted({n.strip().lower() for n in names if isinstance(n, str) and n.strip()})
+        if not wanted:
+            return []
+        cols = ["repo", "kind", "path", "name", "summary", "owners", "owner_source", "version", "last_commit",
+                "commit_sha", "web_url"]
+        sql = f"""SELECT {', '.join(cols)} FROM artifacts
+                  WHERE kind = 'skill' AND lower(btrim(name)) = ANY(%(names)s)
+                  ORDER BY last_commit DESC NULLS LAST, id"""
+        with self.pool.connection() as c:
+            rows = c.execute(sql, {"names": wanted}).fetchall()
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["last_commit"] = d["last_commit"].isoformat() if d["last_commit"] else None
+            d["sim"] = None
+            out.append(d)
+        return out
+
     def search(self, q: str, k: int = 5, kinds: list[str] | None = None) -> list[dict]:
         dq, sq = embed.embed_query(q)
         kind_where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""

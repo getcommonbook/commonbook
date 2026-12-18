@@ -15,6 +15,7 @@ set -euo pipefail
 
 SKILL_NAME="search-before-you-build"
 HOOK_NAME="commonbook_hint.py"
+SCAN_NAME="commonbook_skills.py"  # the local skill scan, installed next to the hook (it loads the hook for config)
 MCP_NAME="commonbook"
 
 usage() {
@@ -141,9 +142,11 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 SRC_SKILL="$HERE/skills/$SKILL_NAME"
 SRC_HOOK="$HERE/hooks/$HOOK_NAME"
+SRC_SCAN="$HERE/hooks/$SCAN_NAME"
 DST_SKILL="$CFG/skills/$SKILL_NAME"
 DST_HOOKDIR="$CFG/commonbook/hooks"
 DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
+DST_SCAN="$DST_HOOKDIR/$SCAN_NAME"
 SETTINGS="$CFG/settings.json"
 HOOK_CMD="python3 \"$DST_HOOK\""
 MCP_MARKER="$CFG/commonbook/.mcp-added-by-installer"
@@ -317,6 +320,28 @@ uninstall_hook() {
   note_change "hook file: $PREFIX remove $DST_HOOK"
 }
 
+# ---------------------------------------------------------------- skill scan
+
+# Not a hook: the user runs it (python3 "$DST_SCAN" --dry-run). It sits next to the hook because it loads
+# commonbook_hint.py from its own folder for the config, the URL checks and the POST.
+install_scan() {
+  [ -f "$SRC_SCAN" ] || { echo "error: skill scan source not found: $SRC_SCAN" >&2; exit 1; }
+  if [ -f "$DST_SCAN" ] && cmp -s "$SRC_SCAN" "$DST_SCAN" && [ "$(file_mode "$DST_SCAN")" = "644" ]; then
+    return
+  fi
+  if [ "$DRY" -eq 0 ]; then
+    mkdir -p "$DST_HOOKDIR"
+    install -m 644 "$SRC_SCAN" "$DST_SCAN"
+  fi
+  note_change "skill scan: $PREFIX install $DST_SCAN (mode 644)"
+}
+
+uninstall_scan() {
+  [ -f "$DST_SCAN" ] || return 0
+  if [ "$DRY" -eq 0 ]; then rm -f "$DST_SCAN"; fi
+  note_change "skill scan: $PREFIX remove $DST_SCAN"
+}
+
 # ---------------------------------------------------------------- MCP
 
 have_claude() { command -v claude >/dev/null 2>&1; }
@@ -485,6 +510,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   uninstall_skill
   uninstall_hint_config
   uninstall_state
+  uninstall_scan
   uninstall_hook
   if settings_has_ours; then
     if apply_settings "$JQ_UNINSTALL"; then
@@ -497,6 +523,7 @@ else
   [ -z "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ] || check_token_mode "$TOKEN_FILE"
   install_skill
   install_hook
+  install_scan
   install_hint_config
   if apply_settings --arg cmd "$HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER) and PostToolUse($POST_MATCHER) hooks in $SETTINGS"
@@ -515,4 +542,8 @@ else
 fi
 if [ "${#NOTES[@]}" -gt 0 ]; then
   for line in "${NOTES[@]}"; do echo "  $line"; done
+fi
+# Only after a real install that configured a server: how to see which local skills Commonbook does not have yet.
+if [ "$UNINSTALL" -eq 0 ] && [ "$DRY" -eq 0 ] && [ -n "$URL" ]; then
+  echo "skills: to see which of your local skills are not in Commonbook yet, run: python3 $(printf '%q' "$DST_SCAN") --dry-run (shows what would be sent, sends nothing), then without --dry-run"
 fi

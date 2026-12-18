@@ -20,15 +20,25 @@ only), "hits": [{"repo", "kind", "path", "seconds" (used only)}]}. Stored in hin
 and hit (a repeat answers {"recorded": 0}). Never any text of a prompt or a tool call: the body is checked field by
 field and anything else is refused.
 
+POST /skills/compare lets a client ask which of its local skills the index already has, before anything is shared:
+{"skills": [{"name": str, "description": str, "folder": str (optional)}]} (at most SKILLS_MAX entries,
+SKILLS_BODY_MAX bytes) -> one answer per skill in the same order: "indexed" (an indexed skill has the same name, or
+the name of the skill's folder: the indexer falls back to the folder when it cannot read the frontmatter), "similar"
+(the closest indexed skill is at or above COMMONBOOK_SKILL_SIMILAR_MIN_SIM, default 0.75) or "new". Only names,
+descriptions and folder names come in, never the body of a skill; anything else in the request is refused, and no
+text of it is stored: this route writes no search log. What is kept is a count per agent (requests and skills, in
+memory, on /metrics) and one log line with the agent and the number of skills. One comparison runs at a time
+(a request searches once per skill); a request that waits longer than SKILLS_WAIT_SECONDS gets 429.
+
 POST /hint and POST /signal take at most HINT_BODY_MAX bytes (413 above it, also without a Content-Length header) and
-only Content-Type application/json (415 otherwise).
+only Content-Type application/json (415 otherwise). POST /skills/compare has the same rules with SKILLS_BODY_MAX.
 
 GET /metrics (no token by default, like /healthz) gives Prometheus text: the latest retrieval eval (recall, MRR,
 share the hook shows, false alarms, age), artifacts per kind, searches and outcomes per agent, and the hook's hits
 shown and used per agent. Only counts and scores, never an intent or a token. The text is rendered at most once per
 METRICS_CACHE_SECONDS. Set COMMONBOOK_METRICS_TOKEN_REQUIRED=1 and /metrics needs a valid bearer token too.
 
-/hint, /signal and /metrics get the Host and Origin checks the SDK only applies to /mcp (see RouteGuard): when the
+/hint, /signal, /skills/compare and /metrics get the Host and Origin checks the SDK only applies to /mcp (see RouteGuard): when the
 server listens on 127.0.0.1, localhost or ::1, the Host must be one of those and a browser Origin must be a loopback
 origin; on any other host a request that carries an Origin header is refused, because no browser client uses these
 routes.
@@ -56,6 +66,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import sys
 import threading
@@ -63,6 +74,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Annotated, Literal, Protocol, TextIO, get_args
 
+import anyio
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -74,6 +86,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .. import __version__
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
+from ..indexer.detect import clean_line
 from ..search import embed, results
 
 log = logging.getLogger("commonbook.mcp")
@@ -89,6 +102,21 @@ HINT_INTENT_MAX = 1000
 HINT_BODY_MAX = 16 * 1024  # bytes; a hint is {"intent": <=1000 chars, "k": n}
 SIGNAL_PATH = "/signal"
 SIGNAL_KEYS = frozenset({"event", "session", "via", "hits"})
+SKILLS_PATH = "/skills/compare"
+SKILLS_MAX = 50  # skills per request; a client with more sends several requests
+# Bytes. 50 x (120 + 1000) characters, and a client that escapes non-ASCII (json.dumps does by default) spends up to
+# 12 bytes on one character (a surrogate pair of two \uXXXX), so a request within the limits above always fits.
+SKILLS_BODY_MAX = 768 * 1024
+SKILL_NAME_MAX = 120
+SKILL_DESCRIPTION_MAX = 1000
+SKILL_KEYS = frozenset({"name", "description", "folder"})
+SKILLS_WAIT_SECONDS = 10.0  # how long a request waits for the comparison before it; 429 after that
+SKILLS_KEYS = frozenset({"skills"})
+SKILL_K = 5  # closest indexed skills looked at per local skill
+SKILL_SIMILAR_ENV = "COMMONBOOK_SKILL_SIMILAR_MIN_SIM"
+# Cosine similarity at which an indexed skill counts as "probably the same thing" as a local one. Higher than
+# find_existing's floor on purpose: that one asks "is this relevant", this one "is this a duplicate".
+SKILL_SIMILAR_DEFAULT = 0.75
 METRICS_CACHE_SECONDS = 30.0
 METRICS_TOKEN_ENV = "COMMONBOOK_METRICS_TOKEN_REQUIRED"
 TOKEN_ENV = "COMMONBOOK_MCP_TOKEN"
@@ -152,6 +180,8 @@ class CommonbookStore(Protocol):
 
     def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
                             agent: str | None = None) -> int: ...
+
+    def skills_named(self, names: list[str]) -> list[dict]: ...
 
     def close(self) -> None: ...
 
@@ -233,6 +263,25 @@ def find_min_sim(raw: str | None = None) -> float:
         log.warning("%s must be a number from 0 to 1 (0 turns the floor off), not %r; using %s",
                     FIND_MIN_SIM_ENV, text[:40], FIND_MIN_SIM_DEFAULT)
         return FIND_MIN_SIM_DEFAULT
+    return floor
+
+
+def skill_similar_min_sim(raw: str | None = None) -> float:
+    """COMMONBOOK_SKILL_SIMILAR_MIN_SIM (or `raw`): the cosine similarity from which /skills/compare calls an indexed
+    skill "similar" to a local one. Unset or blank is SKILL_SIMILAR_DEFAULT. Anything but a number above 0 and at
+    most 1 is logged as a warning and the default is used: 0 would call every local skill a duplicate."""
+    value = os.environ.get(SKILL_SIMILAR_ENV) if raw is None else raw
+    text = (value or "").strip()
+    if not text:
+        return SKILL_SIMILAR_DEFAULT
+    try:
+        floor = float(text)
+    except ValueError:
+        floor = math.nan
+    if not (math.isfinite(floor) and 0 < floor <= 1):
+        log.warning("%s must be a number above 0 and at most 1, not %r; using %s",
+                    SKILL_SIMILAR_ENV, text[:40], SKILL_SIMILAR_DEFAULT)
+        return SKILL_SIMILAR_DEFAULT
     return floor
 
 
@@ -360,7 +409,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     async def healthz(request: Request) -> Response:
         return PlainTextResponse("ok")
 
-    metrics_cache = _MetricsCache(lambda: _metrics_text(get_store))
+    compare_gate: dict[str, anyio.Lock] = {}
+    compare_counts = _CompareCounts()
+    metrics_cache = _MetricsCache(lambda: _metrics_text(get_store, compare_counts.snapshot()))
 
     @server.custom_route(METRICS_PATH, methods=["GET"], include_in_schema=False)
     async def metrics(request: Request) -> Response:
@@ -405,7 +456,172 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
         return JSONResponse({"recorded": recorded})
 
+    similar_floor = skill_similar_min_sim()
+
+    @server.custom_route(SKILLS_PATH, methods=["POST"], include_in_schema=False)
+    async def skills_compare(request: Request) -> Response:
+        body, refusal = await _json_body(request, SKILLS_BODY_MAX)
+        if refusal is not None:
+            return refusal
+        try:
+            skills = parse_skills(body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        agent = request.scope.get(AGENT_SCOPE_KEY) or local_agent
+        # One comparison at a time: a request searches once per skill, so without this a few clients could keep
+        # every worker thread and the embedding model busy and starve find_existing and /hint. The wait is in the
+        # event loop, so a waiting request holds no worker thread either.
+        if "lock" not in compare_gate:
+            compare_gate["lock"] = anyio.Lock()  # made on first use, inside the running loop
+        gate = compare_gate["lock"]
+        with anyio.move_on_after(SKILLS_WAIT_SECONDS) as waiting:
+            await gate.acquire()
+        if waiting.cancelled_caught:
+            return JSONResponse({"error": "another skills comparison is running; try again in a moment"},
+                                status_code=429, headers={"Retry-After": "5"})
+        try:
+            answers = await run_in_threadpool(compare_skills, get_store, skills, similar_floor)
+        except ToolError:
+            return JSONResponse({"error": UNAVAILABLE}, status_code=503)
+        finally:
+            gate.release()
+        compare_counts.add(agent, len(skills))
+        log.info("skills compare: agent=%s skills=%d", agent or "unknown", len(skills))  # the count, never the text
+        return JSONResponse({"notice": QUOTED_NOTICE, "similar_min_sim": similar_floor, "skills": answers})
+
     return server
+
+
+class _CompareCounts:
+    """Requests and skills per agent on /skills/compare, in memory: the trace this route leaves, with no text in it.
+    It starts at zero when the process starts, which a Prometheus counter may do."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, list[int]] = {}
+
+    def add(self, agent: str | None, skills: int) -> None:
+        with self._lock:
+            entry = self._counts.setdefault(agent or "", [0, 0])
+            entry[0] += 1
+            entry[1] += skills
+
+    def snapshot(self) -> list[tuple[str, int, int]]:
+        with self._lock:
+            return sorted((agent, n[0], n[1]) for agent, n in self._counts.items())
+
+
+def skill_key(name: str) -> str:
+    """How a skill name is compared with the index: cleaned by the indexer's own clean_line (what an indexed name
+    went through), then lower case, which is what Store.skills_named does in SQL."""
+    return clean_line(name, SKILL_NAME_MAX).lower()
+
+
+def _skill_field(value: object, field: str, limit: int, position: int) -> str:
+    """One name, description or folder of a /skills/compare entry: a string, whitespace collapsed, not empty, at
+    most `limit` characters. Too long is refused, not cut: the client decides what it sends."""
+    if not isinstance(value, str):
+        raise ValueError(f"skills[{position}].{field} must be a string")
+    text = " ".join(value.split())
+    if not text:
+        raise ValueError(f"skills[{position}].{field} is empty")
+    if len(text) > limit:
+        raise ValueError(f"skills[{position}].{field} is longer than {limit} characters")
+    return text
+
+
+def parse_skills(body: object) -> list[dict]:
+    """The [{"name", "description"}, optionally with "folder"] of a POST /skills/compare body, or ValueError. Only
+    these fields are accepted, so the content of a skill cannot ride along. A name that appears twice (case ignored) is refused: the answer is
+    matched to the request by position, and two entries with one name mean the client's scan went wrong."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    if not set(body) <= SKILLS_KEYS:
+        raise ValueError(f"unknown field; allowed: {', '.join(sorted(SKILLS_KEYS))}")
+    entries = body.get("skills")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("skills must be a non-empty list")
+    if len(entries) > SKILLS_MAX:
+        raise ValueError(f"at most {SKILLS_MAX} skills per request")
+    skills: list[dict] = []
+    seen: set[str] = set()
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"skills[{position}] must be an object")
+        if not set(entry) <= SKILL_KEYS:
+            raise ValueError(f"skills[{position}]: unknown field; allowed: {', '.join(sorted(SKILL_KEYS))}")
+        name = _skill_field(entry.get("name"), "name", SKILL_NAME_MAX, position)
+        description = _skill_field(entry.get("description"), "description", SKILL_DESCRIPTION_MAX, position)
+        key = skill_key(name)
+        if not key:
+            raise ValueError(f"skills[{position}].name has no visible character")
+        if key in seen:
+            raise ValueError(f"skills[{position}].name is in the list twice")
+        seen.add(key)
+        skill = {"name": name, "description": description}
+        if "folder" in entry:
+            skill["folder"] = _skill_field(entry["folder"], "folder", SKILL_NAME_MAX, position)
+        skills.append(skill)
+    return skills
+
+
+def compare_skills(get_store: Callable[[], CommonbookStore], skills: list[dict], similar_floor: float) -> list[dict]:
+    """One answer per local skill, in the order given: {"name", "status", "match"}.
+
+    indexed  an indexed skill has the same name (case ignored), or, when the client sent a folder, an indexed skill
+             is named after that folder and sits in a folder of that name: the indexer names a skill after its
+             folder when it cannot read the frontmatter. match is that skill.
+    similar  no skill of that name, but the closest indexed skill is at or above `similar_floor`; match is that one.
+    new      neither; match is None.
+
+    The name check is an exact lookup in the store, not a search, so a skill that is indexed is never called new
+    because its description changed. Nothing is written: no search log, no signal. ToolError when the store cannot
+    be opened or a query fails."""
+    store = get_store()
+    try:
+        wanted = [skill_key(s[f]) for s in skills for f in ("name", "folder") if f in s]
+        by_name: dict[str, dict] = {}
+        by_folder: dict[str, dict] = {}
+        for row in store.skills_named([w for w in wanted if w]):
+            key = (row.get("name") or "").strip().lower()
+            by_name.setdefault(key, row)
+            # A skill the indexer named after its folder: its name is the last part of its path. Only such a row
+            # may match a local folder name; a skill that is merely called like the folder is another skill.
+            if posixpath.basename((row.get("path") or "").rstrip("/")).lower() == key:
+                by_folder.setdefault(key, row)
+        answers = []
+        for skill in skills:
+            same = by_name.get(skill_key(skill["name"]))
+            if same is None and "folder" in skill:
+                same = by_folder.get(skill_key(skill["folder"]))
+            if same is not None:
+                answers.append({"name": skill["name"], "status": "indexed", "match": skill_match(same)})
+                continue
+            closest, best = None, None
+            for hit in store.search(f"{skill['name']}: {skill['description']}", SKILL_K, ["skill"]):
+                sim = _similarity(hit)
+                if sim is not None and (best is None or sim > best):
+                    closest, best = hit, sim
+            if closest is not None and best is not None and best >= similar_floor:
+                answers.append({"name": skill["name"], "status": "similar", "match": skill_match(closest)})
+            else:
+                answers.append({"name": skill["name"], "status": "new", "match": None})
+        return answers
+    except ToolError:
+        raise
+    except Exception as e:
+        # Only the kind of error: the message of a database or embedding error may quote what it was given.
+        log.warning("could not compare skills: %s", type(e).__name__)
+        raise ToolError(UNAVAILABLE) from e
+
+
+def skill_match(hit: dict) -> dict:
+    """The indexed skill a local skill matched, for /skills/compare: every indexed field cleaned and capped."""
+    clean = results.sanitize_hit(hit)
+    sim = _similarity(hit)
+    return {"name": clean["name"], "repo": clean["repo"], "path": clean["path"], "web_url": clean["web_url"],
+            "summary": results.clean_text(clean["summary"], HINT_SUMMARY_MAX),
+            "sim": round(sim, 3) if sim is not None else None}
 
 
 async def _json_body(request: Request, limit: int) -> tuple[object, Response | None]:
@@ -504,7 +720,7 @@ def _label(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
 
 
-def _metrics_text(get_store: Callable[[], CommonbookStore]) -> str:
+def _metrics_text(get_store: Callable[[], CommonbookStore], compares: Sequence[tuple[str, int, int]] = ()) -> str:
     """Prometheus text format for GET /metrics."""
     from .. import evals
 
@@ -532,6 +748,12 @@ def _metrics_text(get_store: Callable[[], CommonbookStore]) -> str:
     metric("commonbook_hint_hits_total", "counter",
            "Hits the hook showed (event=shown) and hits the agent then used (event=used), once per hit per session.",
            [({"agent": a or "unknown", "event": e}, n) for a, e, n in sorted(usage["hint_signals"])])
+    metric("commonbook_skill_compare_requests_total", "counter",
+           "POST /skills/compare requests per agent since the server started.",
+           [({"agent": a or "unknown"}, n) for a, n, _ in compares])
+    metric("commonbook_skill_compare_skills_total", "counter",
+           "Local skills compared with the index per agent since the server started.",
+           [({"agent": a or "unknown"}, n) for a, _, n in compares])
     if last:
         r = last["report"]
         metric("commonbook_eval_last_run_timestamp_seconds", "gauge", "When the latest retrieval eval ran.",
@@ -702,7 +924,7 @@ def _matches(value: str, allowed: Sequence[str]) -> bool:
 
 
 class RouteGuard:
-    """ASGI wrapper: Host and Origin checks for /hint, /signal and /metrics.
+    """ASGI wrapper: Host and Origin checks for /hint, /signal, /skills/compare and /metrics.
 
     The SDK's DNS-rebinding protection covers /mcp only, and only when the server is bound to loopback. These custom
     routes get the same rule: bound to loopback, the Host must be a loopback name and an Origin header must be a
@@ -712,7 +934,7 @@ class RouteGuard:
     """
 
     def __init__(self, app: ASGIApp, host: str,
-                 guarded: frozenset[str] = frozenset({HINT_PATH, SIGNAL_PATH, METRICS_PATH})):
+                 guarded: frozenset[str] = frozenset({HINT_PATH, SIGNAL_PATH, SKILLS_PATH, METRICS_PATH})):
         self.app = app
         self.loopback = may_run_tokenless(host)
         self.guarded = guarded
