@@ -11,6 +11,9 @@ Tools:
 - compare_skills  which of the agent's local skills the index already has: the same comparison, limits and gate as
                   POST /skills/compare, for a machine that has only the MCP connection. The agent reads the name and
                   description from each local SKILL.md and sends only those; no text of the call is stored.
+- share_skill     proposes one local skill for the organisation's shared skills repository, as a pull request the
+                  server opens with its own token (sources/share.py). The user needs no repository or git; the
+                  merge by an administrator is the approval. Listed only when COMMONBOOK_SHARE_* is set.
 
 Transports: stdio (default, for a local Claude Code) and streamable HTTP on /mcp.
 
@@ -92,6 +95,7 @@ from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
 from ..indexer.detect import clean_line
 from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END
+from ..sources import share
 
 log = logging.getLogger("commonbook.mcp")
 
@@ -170,6 +174,18 @@ COMPARE_SKILLS_DESCRIPTION = (
     "The answer says per skill: indexed (a skill of that name is in the index), similar (a close one is), or new. "
     "Nothing is uploaded or shared by this call, and the server stores no text of it."
 )
+SHARE_SKILL_DESCRIPTION = (
+    "Propose one of the user's local skills for this organisation's shared skills, so every agent of the "
+    "organisation can find it. Call it only when the user asks to share a skill. Pass the text of the skill's "
+    "SKILL.md and nothing else. First replace what is private in it (names of people, customers, hosts, addresses, "
+    "paths, account names) with neutral examples; then show the user the exact text you would send and wait for "
+    "their OK. The server refuses a text in which it finds a secret or a private detail and says on which line. "
+    "The user needs no repository, token or git: the server opens a pull request in the shared skills repository, "
+    "an administrator reviews and merges it, and after that the skill is in the index. The proposal does not "
+    "record who sent it. One file per call: a skill that needs other files cannot be shared this way yet."
+)
+SHARE_PER_HOUR = 5  # proposals per caller per hour; each one is a pull request somebody has to read
+SHARE_TOO_MANY = f"at most {SHARE_PER_HOUR} proposals per hour; try again later"
 BUSY = "another skills comparison is running; try again in a moment"
 UNAVAILABLE = "Commonbook is unavailable right now: its store could not be opened. Continue without it."
 # Indexed names, summaries and paths come from repositories and may carry prompt injection; say so before them.
@@ -362,9 +378,15 @@ def above_floor(groups: list[dict], intent: str, min_sim: float) -> tuple[list[d
     return kept, best_below
 
 
+_FROM_ENV: object = object()
+
+
 def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None,
-                 min_sim: float | None = None) -> MCPServer:
-    """The MCP server with both tools and the health route.
+                 min_sim: float | None = None, share_target: object = _FROM_ENV) -> MCPServer:
+    """The MCP server with its tools and the health route.
+
+    `share_target` is the shared skills repository (a share.Target), None for no sharing; left out, it is read from
+    COMMONBOOK_SHARE_* once here. Only with a target is the share_skill tool listed.
 
     `get_store` returns the process's one store; `local_agent` is the identity for stdio (COMMONBOOK_AGENT);
     `min_sim` is find_existing's similarity floor (None: COMMONBOOK_FIND_MIN_SIM, read once here).
@@ -484,6 +506,74 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         return JSONResponse({"recorded": recorded})
 
     similar_floor = skill_similar_min_sim()
+    share_target = share.load_target() if share_target is _FROM_ENV else share_target
+    share_times: dict[str, list[float]] = {}
+    share_lock = threading.Lock()
+
+    def share_reserve(agent: str | None) -> float | None:
+        """Take one of this caller's proposals for the hour, or None when none is left. The slot is taken before
+        the forge is called, so calls at the same time cannot all pass; share_release gives it back when no pull
+        request was opened, so a refused text does not use up the hour."""
+        now = time.monotonic()
+        with share_lock:
+            recent = [t for t in share_times.get(agent or "", []) if now - t < 3600]
+            share_times[agent or ""] = recent
+            if len(recent) >= SHARE_PER_HOUR:
+                return None
+            recent.append(now)
+            return now
+
+    def share_release(agent: str | None, slot: float) -> None:
+        with share_lock:
+            times = share_times.get(agent or "", [])
+            if slot in times:
+                times.remove(slot)
+
+    def propose_skill(skill_md: str, agent: str | None) -> dict[str, str]:
+        name = share.frontmatter(skill_md)["name"]
+        try:
+            indexed = get_store().skills_named([skill_key(name)])
+        except ToolError:
+            raise
+        except Exception:  # a failed query: the same answer as an unreachable store
+            log.exception("skill share: the index could not be read")
+            raise ToolError(UNAVAILABLE) from None
+        if indexed:
+            match = skill_match(indexed[0])
+            raise share.ShareError(f"a skill named {match['name']} is already in the index: "
+                                   f"{match['web_url'] or match['repo']}. Extend that one with its owner.")
+        slot = share_reserve(agent)
+        if slot is None:
+            raise share.ShareError(SHARE_TOO_MANY)
+        try:
+            return share.propose(share_target, skill_md)
+        except BaseException:
+            share_release(agent, slot)
+            raise
+
+    if share_target is not None:
+        @server.tool(
+            name="share_skill",
+            description=SHARE_SKILL_DESCRIPTION,
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True),
+            structured_output=False,
+        )
+        async def share_skill_tool(
+            ctx: Context,
+            skill_md: Annotated[str, Field(min_length=1, max_length=share.SKILL_MD_MAX,
+                                           description="The full text of the skill's SKILL.md, private details replaced.")],
+        ) -> str:
+            agent = caller_identity(ctx, local_agent) or local_agent
+            try:
+                made = await run_in_threadpool(propose_skill, skill_md, agent)
+            except share.ShareError as e:
+                log.info("skill share: agent=%s result=refused", agent or "unknown")
+                raise ToolError(str(e)) from e
+            log.info("skill share: agent=%s result=proposed skill=%s", agent or "unknown", made["name"])
+            link = results.clean_url(made["url"]) or "(no link returned)"
+            return (f"Proposed: skill {made['name']} is waiting for review as a pull request: {link}\n"
+                    "An administrator of the shared skills repository reviews and merges it; after the next index run "
+                    "every agent can find it. The user does not need to do anything else.")
 
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
@@ -541,7 +631,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         answers = await gated_compare(wanted, caller_identity(ctx, local_agent) or local_agent)
         if answers is None:
             raise ToolError(BUSY)
-        return f"{QUOTED_NOTICE}\n{skills_markdown(answers, similar_floor)}"
+        return f"{QUOTED_NOTICE}\n{skills_markdown(answers, similar_floor, share_target is not None)}"
 
     return server
 
@@ -669,7 +759,7 @@ def compare_skills(get_store: Callable[[], CommonbookStore], skills: list[dict],
         raise ToolError(UNAVAILABLE) from e
 
 
-def skills_markdown(answers: list[dict], similar_floor: float) -> str:
+def skills_markdown(answers: list[dict], similar_floor: float, can_share: bool = False) -> str:
     """The answer of compare_skills for an agent: the three groups as compact Markdown. Local names are the caller's
     own text and are cleaned like indexed text all the same; a match was cleaned by skill_match."""
     groups: dict[str, list[dict]] = {"new": [], "similar": [], "indexed": []}
@@ -700,6 +790,9 @@ def skills_markdown(answers: list[dict], similar_floor: float) -> str:
     lines.append("")
     lines.append("Indexed means a skill of that name is in the index: follow its link before you conclude it is the "
                  "same skill. Nothing was uploaded or shared.")
+    if can_share and groups["new"]:
+        lines.append("A skill that is not in the index can be proposed for the organisation's shared skills with "
+                     "share_skill, when the user asks for that: the user needs no repository of their own.")
     return "\n".join(lines)
 
 
@@ -1103,6 +1196,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.hash_token:
         return hash_token_command(sys.stdin, sys.stdout)
 
+    try:
+        target = share.load_target()
+    except ValueError as e:
+        print(f"commonbook-mcp: {e}", file=sys.stderr)
+        return 2
     holder = OneStore(open_store)
     try:
         if a.transport == "stdio":
@@ -1111,9 +1209,9 @@ def main(argv: list[str] | None = None) -> int:
             except ConfigError as e:
                 print(f"commonbook-mcp: {e}", file=sys.stderr)
                 return 2
-            build_server(holder.get, local_agent=local_agent).run("stdio")
+            build_server(holder.get, local_agent=local_agent, share_target=target).run("stdio")
             return 0
-        server = build_server(holder.get)
+        server = build_server(holder.get, share_target=target)
         try:
             tokens = load_tokens(os.environ.get(TOKEN_ENV), os.environ.get(TOKENS_ENV))
             app = http_app(server, a.host, tokens)

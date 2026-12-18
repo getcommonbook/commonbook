@@ -96,6 +96,8 @@ It reads the frontmatter of `~/.claude/skills/*/SKILL.md` (more folders with `--
 
 Without the installer, on a machine that has only the MCP connection, the `compare_skills` tool does the same comparison: ask the agent which of your skills are not in Commonbook yet. The agent then reads the frontmatter and sends the names and descriptions itself, so there is no `--dry-run`; the tool tells it to show them to you first and to wait for your OK.
 
+A skill that is not in the index can be proposed with the `share_skill` tool, once the administrator has set `COMMONBOOK_SHARE_URL`, `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` (Gitea only for now). The user needs no repository or git: the agent removes private details, shows the user the text and waits for their OK; the server checks it for secrets and private details and opens a pull request in the shared skills repository. Merging that pull request is the approval.
+
 ### `POST /hint` and `POST /signal`
 
 The hook's endpoint, behind the same bearer tokens as `/mcp`: `{"intent": "...", "k": 1..5}` returns `{"notice", "hits": [{"kind", "name", "repo", "path", "web_url", "summary", "sim", "copies"}]}`. Each call is logged in the `searches` table with agent `<name>:hook`, next to the agents' own `find_existing` calls. The body is limited to 16 KiB and must be `application/json`; a request with an `Origin` header is refused (no browser uses this route). Search texts stay in your own Postgres and are deleted after `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them; deleted searches stay counted in `/metrics`).

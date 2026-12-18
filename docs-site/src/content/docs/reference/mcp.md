@@ -67,6 +67,34 @@ Unlike the [scan script](../../guides/claude-code/#which-of-my-skills-are-not-in
 what it sends: there is no `--dry-run`. The tool description tells the agent to show the user the names and descriptions
 first, to wait for their OK, and to leave out what the user does not want compared.
 
+### `share_skill`
+
+Proposes one local skill for the organisation's shared skills, as a pull request that the server opens with its
+own token. The user needs no repository, token or git. The tool is listed only when the administrator has set the
+[`COMMONBOOK_SHARE_*`](../environment/) variables; Gitea is the only forge for now.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `skill_md` | string, at most 65536 characters | the full text of the skill's `SKILL.md`, private details replaced |
+
+What the server does, in this order:
+
+1. It reads `name` and `description` from the frontmatter; both are required.
+2. It refuses when a skill of that name is already in the index, and gives its link.
+3. It checks the text by pattern for secrets (private keys, access tokens, passwords, a password in a URL) and
+   private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the call; the answer
+   names the line and the kind, never the value.
+4. It puts the file at `skills/<name>/SKILL.md` on a new branch `share/<name>-<random>` and opens a pull request.
+
+The answer is the link of the pull request. Merging it is the approval: nothing reaches the index before that, and
+the indexer picks the skill up afterwards, provided the shared skills repository is one of the indexed
+[sources](../../guides/configure/). The pull request does not record who sent it; the server log has the caller's name
+and the skill's folder name. A caller can make 5 proposals per hour.
+
+Limits to know: the pattern check cannot recognise a host name, a person or a customer, so the tool description
+tells the agent to replace those and to show the user the exact text first, and whoever merges still reads the
+file. One file per call: a skill that needs scripts or other files cannot be shared this way yet.
+
 ### Try it with curl
 
 MCP over streamable HTTP is a short conversation: `initialize` first, then every call carries the session id the
