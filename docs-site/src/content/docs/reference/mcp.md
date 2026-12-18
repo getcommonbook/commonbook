@@ -161,17 +161,21 @@ An approved description is indexed as kind `mcp` after the next index run: the i
 
 ### Admin page
 
-Sharing has a small web page for the administrator. It exists only when both the
-[`COMMONBOOK_SHARE_*`](../environment/) variables and [`COMMONBOOK_ADMINS`](../environment/) are set, and only over the
-HTTP transport. Without them `GET /admin` answers 404.
+Sharing has a small web page for the administrator. It exists only when the
+[`COMMONBOOK_SHARE_*`](../environment/) variables are set and administrators are named, through
+[`COMMONBOOK_ADMINS`](../environment/), [sign-in with an identity provider](../../guides/share-skills/#sign-in-with-your-identity-provider)
+(`COMMONBOOK_OIDC_*`), or both; and only over the HTTP transport. Without them `GET /admin` answers 404.
 
 `GET /admin` serves the page. It holds no data and needs no token, so a browser can load it; it has a
 `Content-Security-Policy` that allows only its own script and style and requests to the same origin, and the answer is
-not cached. The administrator pastes their token into the page; the page keeps it in the tab's `sessionStorage` and
-sends it as `Authorization: Bearer <token>` to the routes below. The token's name must be in `COMMONBOOK_ADMINS`.
+not cached. The page asks `GET /admin/api/config` how one can sign in, then either the administrator pastes their
+token, which the page keeps in the tab's `sessionStorage` and sends as `Authorization: Bearer <token>` (the token's
+name must be in `COMMONBOOK_ADMINS`), or they sign in with the identity provider, after which the browser sends the
+session cookie and the page sends no token.
 
 | Route | What |
 |---|---|
+| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up. Nothing else |
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
@@ -197,8 +201,9 @@ reject that proposal. A body that is missing, is not JSON, has another content t
 |---|---|
 | 200 | done |
 | 400 | approve without a valid body `{"sha": "..."}` |
-| 401 | no token, or a token the server does not know |
-| 403 | the token is not an administrator |
+| 401 | no token and no valid session, or a token the server does not know |
+| 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
+| 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
 | 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
 | 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
@@ -208,8 +213,27 @@ The AI review that comes with a proposal is signed by the server and names the c
 server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
 
 The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
-Approvals and rejections are written to the server log with the administrator's token name, the proposal number and
-the skill's folder name.
+With a bearer token they need no `Origin`. With the session cookie, `POST` needs an `Origin` equal to
+`COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even where
+`SameSite` does not hold. Approvals and rejections are written to the server log with who did it
+(`admin=<token name> via=token` or `admin=<subject> via=oidc`), the proposal number and the skill's folder name.
+
+#### Sign-in with an identity provider
+
+These routes exist only when `COMMONBOOK_OIDC_*` is set. They need no bearer token; each checks the sign-in or the
+session itself. The answers are not cached and send no `Referer`.
+
+| Route | What |
+|---|---|
+| `GET /admin/login` | starts a sign-in: a redirect to the provider's authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`, redirect URI `<COMMONBOOK_PUBLIC_URL>/admin/callback`) and a signed, `HttpOnly`, `SameSite=Lax` cookie with those values for 10 minutes. 503 when the provider's discovery document cannot be read or used |
+| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 503 when its discovery document cannot be read |
+| `POST /admin/logout` | clears the session cookie (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
+| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 401 otherwise |
+
+The session cookie is `__Host-commonbook-admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, path `/`; without the
+prefix and `Secure` only when `COMMONBOOK_PUBLIC_URL` is plain `http`). It holds the subject, a display name and the
+expiry, signed with HMAC-SHA256 under a key derived from the client secret. The server keeps no session list: a
+session lasts until it expires (`COMMONBOOK_OIDC_SESSION_SECONDS`) or the browser drops the cookie at sign-out.
 
 ### Try it with curl
 
@@ -259,8 +283,10 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
-| `GET /admin` | no | the administration page for shared skills; only when sharing and `COMMONBOOK_ADMINS` are set. See [Admin page](#admin-page) |
-| `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | yes, and the token must be an administrator's | the API of the admin page. See [Admin page](#admin-page) |
+| `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
+| `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
+| `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
+| `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
 

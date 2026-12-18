@@ -6,7 +6,10 @@ The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other
 
 1. **Put a reverse proxy with TLS in front of it** (Caddy, Traefik, nginx or your load balancer), and proxy
    `/mcp`, `/hint`, `/signal`, `/skills/compare`, `/healthz` and `/metrics` to port 8080. When you set up
-   [skill sharing](../share-skills/), also proxy `/admin` and `/admin/api/proposals`.
+   [skill sharing](../share-skills/), also proxy `/admin` and everything under `/admin/` (the page's API and, with
+   [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider), `/admin/login`,
+   `/admin/callback`, `/admin/logout` and `/admin/api/me`). Pass the `Origin` header through unchanged, and set
+   `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
 3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does

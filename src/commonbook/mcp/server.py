@@ -60,6 +60,12 @@ Either one is enough; without any token the server listens only on 127.0.0.1, lo
 protects against DNS rebinding. COMMONBOOK_MCP_TOKEN must be at least 32 characters.
 The matching token's name is recorded with each outcome. Over stdio the identity is COMMONBOOK_AGENT.
 
+The admin page (/admin, with sharing set up) takes an administrator's bearer token (COMMONBOOK_ADMINS) or, with
+COMMONBOOK_OIDC_* set, a session cookie from the sign-in with the organisation's identity provider (oidc.py). Then
+GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me are open paths that check the sign-in
+or the session themselves, and the admin API takes the session cookie in place of a token; a request with the cookie
+that changes something needs an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON Content-Type.
+
 The process keeps one Store, opened on first use, so the database pool and the embedding models load once.
 """
 from __future__ import annotations
@@ -78,6 +84,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Sequence
 from typing import Annotated, Literal, Protocol, TextIO, get_args
 
@@ -88,7 +95,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .. import __version__
@@ -98,6 +105,7 @@ from ..indexer.detect import clean_line
 from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END
 from ..sources import share
+from . import oidc as oidc_mod
 from .admin_page import PAGE as ADMIN_PAGE
 
 log = logging.getLogger("commonbook.mcp")
@@ -105,11 +113,20 @@ log = logging.getLogger("commonbook.mcp")
 MCP_PATH = "/mcp"
 HEALTH_PATH = "/healthz"
 METRICS_PATH = "/metrics"
-ADMIN_PATH = "/admin"  # the page itself holds no data; its API below needs an administrator's token
+ADMIN_PATH = "/admin"  # the page itself holds no data; its API below needs an administrator's token or session
 ADMIN_API = "/admin/api/proposals"
+ADMIN_CONFIG = "/admin/api/config"  # open: only whether sign-in with a provider and tokens are on, for the page
 NO_STORE = {"Cache-Control": "no-store"}
 ADMINS_ENV = "COMMONBOOK_ADMINS"  # names from COMMONBOOK_MCP_TOKENS that may approve proposals, comma separated
-OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH})
+OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
+# Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
+OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
+# The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?")
+ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
+# Answers of the sign-in routes: never cached, the code in the callback URL never sent on as a Referer.
+OIDC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
 HINT_PATH = "/hint"
 HINT_K_MAX = 5
 HINT_SUMMARY_MAX = 160
@@ -429,11 +446,15 @@ def _csp(page: str) -> str:
 
 def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None,
                  min_sim: float | None = None, share_target: object = _FROM_ENV,
-                 admins: frozenset[str] | None = None, reviewer: object = _FROM_ENV) -> MCPServer:
+                 admins: frozenset[str] | None = None, reviewer: object = _FROM_ENV,
+                 oidc: object = _FROM_ENV) -> MCPServer:
     """The MCP server with its tools and the health route.
 
     `share_target` is the shared skills repository (a share.Target), None for no sharing; left out, it is read from
     COMMONBOOK_SHARE_* once here. Only with a target is the share_skill tool listed.
+
+    `oidc` is the sign-in with an identity provider (an oidc.OidcLogin), None for none; left out, it is read from
+    COMMONBOOK_OIDC_* once here. Pass the same object to http_app, which reads the session cookies.
 
     `get_store` returns the process's one store; `local_agent` is the identity for stdio (COMMONBOOK_AGENT);
     `min_sim` is find_existing's similarity floor (None: COMMONBOOK_FIND_MIN_SIM, read once here).
@@ -556,6 +577,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     share_target = share.load_target() if share_target is _FROM_ENV else share_target
     admins = admin_names() if admins is None else admins
     reviewer = review_mod.load_reviewer() if reviewer is _FROM_ENV else reviewer
+    login = load_login() if oidc is _FROM_ENV else oidc
+    if login is not None and not isinstance(login, oidc_mod.OidcLogin):
+        raise TypeError(f"oidc must be an oidc.OidcLogin or None, not {type(login).__name__}")
 
     def review_proposal(number: int, skill_md: str, sha: str) -> None:
         """Ask the AI reviewer and keep its answer with the proposal. Runs beside the call that proposed it; a
@@ -689,29 +713,41 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         ) -> str:
             return await shared_text("skill", name, "a skill")
 
-    if share_target is not None and admins:
+    if share_target is not None and (admins or login is not None):
         page_headers = {"Content-Security-Policy": _csp(ADMIN_PAGE), "X-Content-Type-Options": "nosniff",
                         "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
-        def admin_refusal(request: Request) -> JSONResponse | None:
+        def admin_caller(request: Request) -> tuple[str, str] | JSONResponse:
+            """(who, how) of an administrator: a token name and "token", or a session's subject and "oidc"; or the
+            refusal. A bearer token wins over a session cookie. A request with a session cookie that changes something
+            must come from the page itself: an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON body, so a form or
+            link on another site cannot use the cookie even where SameSite does not hold."""
             agent = request.scope.get(AGENT_SCOPE_KEY)
-            if not agent:
+            if agent:
+                if agent not in admins:
+                    return JSONResponse({"error": "this token is not an administrator"}, status_code=403)
+                return agent, "token"
+            session = request.scope.get(ADMIN_SESSION_KEY)
+            if login is None or not isinstance(session, oidc_mod.Session):
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
-            if agent not in admins:
-                return JSONResponse({"error": "this token is not an administrator"}, status_code=403)
-            return None
+            if request.method != "GET":
+                refusal = _page_request_refusal(request, login.config.public_url)
+                if refusal is not None:
+                    return refusal
+            return session.sub, "oidc"
 
         async def admin_do(request: Request, action: Callable[..., object], *args: object) -> JSONResponse:
-            refusal = admin_refusal(request)
-            if refusal is not None:
-                return refusal
+            caller = admin_caller(request)
+            if isinstance(caller, JSONResponse):
+                return caller
+            who, how = caller
             try:
                 answer = await run_in_threadpool(action, share_target, *args)
             except share.ShareError as e:
                 return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
-            agent = request.scope.get(AGENT_SCOPE_KEY)
             if args:
-                log.info("skill share: admin=%s %s proposal=%s name=%s", agent, action.__name__, args[0], answer)
+                log.info("skill share: admin=%s via=%s %s proposal=%s name=%s", who, how, action.__name__, args[0],
+                         answer)
                 return JSONResponse({"ok": True}, headers=NO_STORE)
             return JSONResponse({"proposals": answer}, headers=NO_STORE)  # holds the proposed texts
 
@@ -731,11 +767,15 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         async def admin_list(request: Request) -> JSONResponse:
             return await admin_do(request, share.proposals)
 
+        @server.custom_route(ADMIN_CONFIG, methods=["GET"], include_in_schema=False)
+        async def admin_config(_: Request) -> JSONResponse:
+            return JSONResponse({"oidc": login is not None, "tokens": bool(admins)}, headers=NO_STORE)
+
         @server.custom_route(ADMIN_API + "/{number:int}/approve", methods=["POST"], include_in_schema=False)
         async def admin_approve(request: Request) -> JSONResponse:
-            refusal = admin_refusal(request)
-            if refusal is not None:
-                return refusal
+            caller = admin_caller(request)
+            if isinstance(caller, JSONResponse):
+                return caller
             sha = await seen_sha(request)
             if sha is None:
                 return JSONResponse({"error": "send the commit you were shown as {\"sha\": ...}"}, status_code=400)
@@ -744,6 +784,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         @server.custom_route(ADMIN_API + "/{number:int}/reject", methods=["POST"], include_in_schema=False)
         async def admin_reject(request: Request) -> JSONResponse:
             return await admin_do(request, share.reject, request.path_params["number"])
+
+        if login is not None:
+            _oidc_routes(server, login, admins)
 
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
@@ -1131,6 +1174,156 @@ def hint_hit(group: dict) -> dict:
             "copies": group.get("copies") or 0}
 
 
+# ---------- sign-in with an identity provider ----------
+def load_login(env: dict[str, str] | None = None) -> oidc_mod.OidcLogin | None:
+    """The sign-in from COMMONBOOK_OIDC_* (or `env`); None when it is not set up. ValueError for a partial or invalid
+    setup."""
+    config = oidc_mod.load_config(os.environ if env is None else env)
+    return None if config is None else oidc_mod.OidcLogin(config)
+
+
+def _single_header(request: Request, name: bytes) -> str | None:
+    """The value of a header that must appear once; None when it is missing or repeated."""
+    values = [v for k, v in request.scope.get("headers") or [] if k.lower() == name]
+    return values[0].decode("latin-1") if len(values) == 1 else None
+
+
+def _page_request_refusal(request: Request, origin: str) -> JSONResponse | None:
+    """403 unless the request's one Origin header is exactly `origin`; 415 unless it says it carries JSON. Browsers
+    send Origin with every POST, and a cross-site form cannot send application/json without a CORS preflight, which
+    this server never grants."""
+    if _single_header(request, b"origin") != origin:
+        return JSONResponse({"error": "this request must come from the admin page"}, status_code=403, headers=NO_STORE)
+    content_type = (_single_header(request, b"content-type") or "").partition(";")[0].strip().lower()
+    if content_type != "application/json":
+        return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415, headers=NO_STORE)
+    return None
+
+
+def _sign_in_page(status: int, text: str) -> PlainTextResponse:
+    """A plain text answer of the sign-in routes: no markup, so nothing in it can run."""
+    return PlainTextResponse(f"{text}\n\nCommonbook administration: {ADMIN_PATH}\n", status_code=status,
+                             headers=OIDC_HEADERS)
+
+
+NOT_AN_ADMINISTRATOR = ("You are signed in at your identity provider, but your account is not a Commonbook "
+                        "administrator, so you are not signed in to Commonbook. Ask an administrator to add you to an "
+                        "administrator group.")
+
+
+def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset[str]) -> None:
+    """GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me."""
+    cfg = login.config
+
+    def clear(response: Response, name: str, samesite: Literal["lax", "strict"]) -> None:
+        response.delete_cookie(name, path="/", secure=cfg.secure, httponly=True, samesite=samesite)
+
+    @server.custom_route(oidc_mod.LOGIN_PATH, methods=["GET"], include_in_schema=False)
+    async def oidc_login(_: Request) -> Response:
+        try:
+            started = await run_in_threadpool(login.start)
+        except oidc_mod.OidcError as e:
+            log.warning("oidc: sign-in could not start: %s", e)
+            return _sign_in_page(503, "Sign-in with your identity provider is unavailable right now. Try again in a "
+                                      "minute, or sign in with a Commonbook token if you have one.")
+        response = RedirectResponse(started.url, status_code=302, headers=OIDC_HEADERS)
+        # Lax, not Strict: the provider sends the browser back with a cross-site navigation, and a Strict cookie is
+        # not sent with that. It holds only this one sign-in, is signed, and is cleared at the callback.
+        response.set_cookie(login.login_cookie, started.cookie, max_age=oidc_mod.LOGIN_SECONDS, path="/",
+                            secure=cfg.secure, httponly=True, samesite="lax")
+        return response
+
+    @server.custom_route(oidc_mod.CALLBACK_PATH, methods=["GET"], include_in_schema=False)
+    async def oidc_callback(request: Request) -> Response:
+        items = request.query_params.multi_items()
+        params = dict(items)
+        response: Response
+        try:
+            if len(params) != len(items):
+                raise oidc_mod.OidcError("the answer repeats a parameter", 400)
+            done = await run_in_threadpool(login.finish, params, request.cookies.get(login.login_cookie))
+        except oidc_mod.OidcError as e:
+            log.info("oidc: sign-in failed: %s", e)
+            response = _sign_in_page(e.status, f"Sign-in failed: {e}.")
+            clear(response, login.session_cookie, "strict")
+        except Exception as e:  # only the kind: a message here may quote what the provider sent
+            log.error("oidc: sign-in failed on an unexpected %s", type(e).__name__)
+            response = _sign_in_page(502, "Sign-in failed: the identity provider's answer could not be handled.")
+            clear(response, login.session_cookie, "strict")
+        else:
+            if done.session is None or done.cookie is None:
+                log.info("oidc: sign-in refused: sub=%s is not an administrator", done.sub)
+                response = _sign_in_page(403, NOT_AN_ADMINISTRATOR)
+                clear(response, login.session_cookie, "strict")
+            else:
+                log.info("oidc: signed in: admin=%s via=oidc (%s)", done.sub, done.via)
+                response = RedirectResponse(ADMIN_PATH, status_code=303, headers=OIDC_HEADERS)
+                # Strict: the page's own requests are same-origin, and the browser stores a Strict cookie from this
+                # top-level navigation even though it arrives from the provider's site.
+                response.set_cookie(login.session_cookie, done.cookie, max_age=cfg.session_seconds, path="/",
+                                    secure=cfg.secure, httponly=True, samesite="strict")
+        clear(response, login.login_cookie, "lax")
+        return response
+
+    @server.custom_route(oidc_mod.LOGOUT_PATH, methods=["POST"], include_in_schema=False)
+    async def oidc_logout(request: Request) -> Response:
+        refusal = _page_request_refusal(request, cfg.public_url)
+        if refusal is not None:
+            return refusal
+        session = request.scope.get(ADMIN_SESSION_KEY)
+        if isinstance(session, oidc_mod.Session):
+            log.info("oidc: signed out: admin=%s via=oidc", session.sub)
+        response = Response(status_code=204, headers=NO_STORE)
+        clear(response, login.session_cookie, "strict")
+        return response
+
+    @server.custom_route(oidc_mod.ME_PATH, methods=["GET"], include_in_schema=False)
+    async def oidc_me(request: Request) -> JSONResponse:
+        agent = request.scope.get(AGENT_SCOPE_KEY)
+        if agent:
+            if agent not in admins:
+                return JSONResponse({"error": "this token is not an administrator"}, status_code=403, headers=NO_STORE)
+            return JSONResponse({"via": "token", "name": agent}, headers=NO_STORE)
+        session = request.scope.get(ADMIN_SESSION_KEY)
+        if not isinstance(session, oidc_mod.Session):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers=NO_STORE)
+        return JSONResponse({"via": "oidc", "name": session.name, "sub": session.sub, "expires": session.expires},
+                            headers=NO_STORE)
+
+
+class HideCallbackQuery(logging.Filter):
+    """uvicorn's access log writes each path with its query (args: client, method, path, version, status). For the
+    sign-in callback the query is the provider's code and state; this keeps them out of the log. The path is compared
+    unquoted, the way the router sees it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path, query, _ = args[2].partition("?")
+            if query and urllib.parse.unquote(path) == oidc_mod.CALLBACK_PATH:
+                record.args = (*args[:2], f"{path}?(hidden)", *args[3:])
+        return True
+
+
+class AdminSessions:
+    """ASGI wrapper: puts the oidc.Session of a valid session cookie into the scope (ADMIN_SESSION_KEY), for the admin
+    API paths, the sign-out and /admin/api/me only. Any value already under that key is removed first."""
+
+    def __init__(self, app: ASGIApp, login: oidc_mod.OidcLogin):
+        self.app = app
+        self.login = login
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            scope.pop(ADMIN_SESSION_KEY, None)
+            path = scope["path"]
+            if ADMIN_SESSION_PATHS.fullmatch(path) or path in (oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH):
+                session = self.login.read_session(Request(scope).cookies.get(self.login.session_cookie))
+                if session is not None:
+                    scope[ADMIN_SESSION_KEY] = session
+        await self.app(scope, receive, send)
+
+
 # ---------- tokens ----------
 class ConfigError(ValueError):
     """The auth settings are malformed, or would expose the server without authentication.
@@ -1212,6 +1405,9 @@ def may_run_tokenless(host: str) -> bool:
 class BearerAuth:
     """ASGI wrapper: every request except GET /healthz needs `Authorization: Bearer <token>` of a known agent.
 
+    Exceptions: the paths in `open_paths` (exact matches), and the admin API paths (ADMIN_SESSION_PATHS) for a request
+    that AdminSessions found a valid session cookie on.
+
     The presented token is hashed and compared in constant time against every configured hash (no early exit), so
     neither a token, its length nor which entry matched leaks through timing. The matching name goes into the
     ASGI scope under AGENT_SCOPE_KEY.
@@ -1257,6 +1453,9 @@ class BearerAuth:
             await self.app(scope, receive, send)
         elif kind == "http" and scope["path"] in self.open_paths and not self._duplicated(scope):
             await self.app(scope, receive, send)
+        elif (kind == "http" and ADMIN_SESSION_KEY in scope and ADMIN_SESSION_PATHS.fullmatch(scope["path"])
+              and not self._duplicated(scope)):
+            await self.app(scope, receive, send)  # an administrator's session, put there by AdminSessions
         elif kind == "http":
             deny = JSONResponse({"error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="commonbook"'})
@@ -1312,8 +1511,10 @@ def metrics_token_required(raw: str | None = None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes")
 
 
-def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics_needs_token: bool | None = None) -> ASGIApp:
-    """The streamable HTTP app on /mcp, behind BearerAuth when tokens are configured, and behind RouteGuard.
+def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics_needs_token: bool | None = None,
+             oidc: oidc_mod.OidcLogin | None = None) -> ASGIApp:
+    """The streamable HTTP app on /mcp, behind BearerAuth when tokens are configured, and behind RouteGuard. With
+    `oidc` (the same object build_server got), the sign-in routes are open and session cookies are read.
 
     Refuses (ConfigError) to build an app without tokens for any host outside TOKENLESS_HOSTS, and a
     metrics-token requirement (argument, or COMMONBOOK_METRICS_TOKEN_REQUIRED when None) without any token.
@@ -1326,8 +1527,11 @@ def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics
     if metrics_needs_token and not tokens:
         raise ConfigError(f"{METRICS_TOKEN_ENV} is set but no token is configured: set {TOKENS_ENV} or {TOKEN_ENV}")
     app: ASGIApp = server.streamable_http_app(streamable_http_path=MCP_PATH, host=host)
+    open_paths = OPEN_PATHS - {METRICS_PATH} if metrics_needs_token else OPEN_PATHS
     if tokens:
-        app = BearerAuth(app, tokens, OPEN_PATHS - {METRICS_PATH} if metrics_needs_token else OPEN_PATHS)
+        app = BearerAuth(app, tokens, open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths)
+    if oidc is not None:
+        app = AdminSessions(app, oidc)
     return RouteGuard(app, host)
 
 
@@ -1368,7 +1572,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         target = share.load_target()
-    except ValueError as e:
+        login = load_login()
+        if login is not None and target is None:  # without sharing there is nothing to administer
+            raise ConfigError(f"sign-in with an identity provider ({oidc_mod.ISSUER_ENV} and the rest) needs sharing "
+                              f"to be set up too: set COMMONBOOK_SHARE_URL, COMMONBOOK_SHARE_REPO and "
+                              f"COMMONBOOK_SHARE_TOKEN, or unset the COMMONBOOK_OIDC_* variables")
+    except ValueError as e:  # ConfigError is a ValueError
         print(f"commonbook-mcp: {e}", file=sys.stderr)
         return 2
     holder = OneStore(open_store)
@@ -1379,24 +1588,29 @@ def main(argv: list[str] | None = None) -> int:
             except ConfigError as e:
                 print(f"commonbook-mcp: {e}", file=sys.stderr)
                 return 2
-            build_server(holder.get, local_agent=local_agent, share_target=target).run("stdio")
+            build_server(holder.get, local_agent=local_agent, share_target=target, oidc=None).run("stdio")
             return 0
-        server = build_server(holder.get, share_target=target)
+        server = build_server(holder.get, share_target=target, oidc=login)
         try:
             tokens = load_tokens(os.environ.get(TOKEN_ENV), os.environ.get(TOKENS_ENV))
             unknown = sorted(admin_names() - {name for name, _ in tokens})
             if unknown:  # a typo would otherwise leave the organisation without an administrator, silently
                 raise ConfigError(f"{ADMINS_ENV} names no token in {TOKENS_ENV}: {', '.join(unknown)}")
-            app = http_app(server, a.host, tokens)
+            app = http_app(server, a.host, tokens, oidc=login)
         except ConfigError as e:
             print(f"commonbook-mcp: {e}", file=sys.stderr)
             return 2
+        if login is not None:
+            log.info("admin sign-in with the identity provider %s on; sessions last %d seconds", login.config.issuer,
+                     login.config.session_seconds)
         if tokens:
             log.info("bearer auth on for %d agent(s): %s", len(tokens), ", ".join(name for name, _ in tokens))
         else:
             log.warning("no %s or %s set: /mcp is open to anyone who can reach %s", TOKENS_ENV, TOKEN_ENV, a.host)
         import uvicorn  # a dependency of mcp; only the HTTP transport needs it
 
+        if login is not None:  # uvicorn's logging setup keeps a filter that is already on its logger
+            logging.getLogger("uvicorn.access").addFilter(HideCallbackQuery())
         uvicorn.run(app, host=a.host, port=a.port, log_level="info")
         return 0
     finally:

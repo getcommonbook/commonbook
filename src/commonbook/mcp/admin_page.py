@@ -4,6 +4,11 @@
 The server sends it with a Content-Security-Policy that carries the sha256 hash of exactly those two elements, so the
 page has no inline event handler attributes, no style attributes, no external resource and no eval. All server text is
 placed in the DOM with textContent or text nodes only; the skill text is untrusted.
+
+It signs in one of two ways, as GET /admin/api/config says is possible: a pasted bearer token kept in sessionStorage
+(sent as an Authorization header, cookies omitted), or the identity provider through the plain link to /admin/login,
+after which the browser holds an HttpOnly session cookie the page never reads (requests then send same-origin
+cookies and no Authorization header).
 """
 
 PAGE: str = r"""<!doctype html>
@@ -65,6 +70,18 @@ button {
   color: var(--fg);
   cursor: pointer;
 }
+a.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  text-decoration: none;
+}
+.who { margin: 0; color: var(--muted); overflow-wrap: anywhere; align-self: center; }
 button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 button.danger { color: var(--danger); border-color: var(--danger); }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -117,6 +134,7 @@ pre {
 <header>
   <h1>Commonbook administration</h1>
   <div class="bar" id="session-bar" hidden>
+    <p class="who" id="who"></p>
     <button type="button" id="refresh">Refresh</button>
     <button type="button" id="signout">Sign out</button>
   </div>
@@ -124,13 +142,19 @@ pre {
 <main>
   <section id="signin-view" aria-labelledby="signin-title" hidden>
     <h2 id="signin-title">Sign in</h2>
-    <p class="hint">Paste your Commonbook token. It is kept in this browser tab only
-      and is gone when you close it or sign out.</p>
-    <form id="signin-form" autocomplete="off">
-      <label for="token">Commonbook token</label>
-      <input type="password" id="token" name="token" autocomplete="off" spellcheck="false" required>
-      <div class="bar"><button type="submit" class="primary" id="signin-button">Sign in</button></div>
-    </form>
+    <div id="oidc-signin" hidden>
+      <p class="hint">Sign in with your organisation's account. Only administrators get in.</p>
+      <div class="bar"><a class="button" id="oidc-link" href="/admin/login">Sign in with your identity provider</a></div>
+    </div>
+    <div id="token-signin" hidden>
+      <p class="hint">Paste your Commonbook token. It is kept in this browser tab only
+        and is gone when you close it or sign out.</p>
+      <form id="signin-form" autocomplete="off">
+        <label for="token">Commonbook token</label>
+        <input type="password" id="token" name="token" autocomplete="off" spellcheck="false" required>
+        <div class="bar"><button type="submit" class="primary" id="signin-button">Sign in</button></div>
+      </form>
+    </div>
     <p class="error" id="signin-error" role="alert"></p>
   </section>
   <section id="list-view" aria-labelledby="list-title" hidden>
@@ -147,14 +171,25 @@ pre {
   "use strict";
 
   var API = "/admin/api/proposals";
+  var CONFIG = "/admin/api/config";
+  var ME = "/admin/api/me";
+  var LOGOUT = "/admin/logout";
   var KEY = "commonbook-admin-token";
   var TIMEOUT_MS = 30000;
 
+  // How this tab is signed in: "token" (a bearer token from sessionStorage), "oidc" (the session cookie the
+  // identity provider sign-in left; HttpOnly, so this page never sees it) or "" (not signed in).
+  var mode = "";
+  var config = { oidc: false, tokens: false };
+
   var el = {
     bar: document.getElementById("session-bar"),
+    who: document.getElementById("who"),
     refresh: document.getElementById("refresh"),
     signout: document.getElementById("signout"),
     signinView: document.getElementById("signin-view"),
+    oidcSignin: document.getElementById("oidc-signin"),
+    tokenSignin: document.getElementById("token-signin"),
     signinForm: document.getElementById("signin-form"),
     signinButton: document.getElementById("signin-button"),
     token: document.getElementById("token"),
@@ -189,18 +224,23 @@ pre {
   }
 
   function showSignIn(message) {
+    mode = "";
     el.listView.hidden = true;
     el.bar.hidden = true;
+    el.who.textContent = "";
     el.signinView.hidden = false;
+    el.oidcSignin.hidden = !config.oidc;
+    el.tokenSignin.hidden = !config.tokens;
     el.signinError.textContent = message || "";
     el.token.value = "";
-    el.token.focus();
+    if (config.tokens) { el.token.focus(); }
   }
 
-  function showList() {
+  function showList(who) {
     el.signinView.hidden = true;
     el.listView.hidden = false;
     el.bar.hidden = false;
+    el.who.textContent = who;
   }
 
   function errorText(status, body) {
@@ -211,16 +251,18 @@ pre {
     return "The server answered with status " + status + ".";
   }
 
-  // Resolves to {status, body}; rejects with Error(message) when the request itself failed.
+  // Resolves to {status, body}; rejects with Error(message) when the request itself failed. With a token the request
+  // carries it and no cookie; otherwise it carries the same-origin session cookie, if the browser has one.
   function request(method, path, payload) {
     var controller = new AbortController();
     var timer = window.setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
+    var headers = { "Accept": "application/json", "Content-Type": "application/json" };
+    if (mode === "token") { headers["Authorization"] = "Bearer " + getToken(); }
     return window.fetch(path, {
       method: method,
-      headers: { "Authorization": "Bearer " + getToken(), "Accept": "application/json",
-                 "Content-Type": "application/json" },
+      headers: headers,
       body: payload === undefined ? undefined : JSON.stringify(payload),
-      credentials: "omit",
+      credentials: mode === "token" ? "omit" : "same-origin",
       cache: "no-store",
       signal: controller.signal
     }).then(function (response) {
@@ -243,8 +285,17 @@ pre {
 
   // Returns true when the response was an auth failure and the page went back to sign-in.
   function handleAuth(status) {
-    if (status === 401) { setToken(""); showSignIn("This token was not accepted."); return true; }
-    if (status === 403) { setToken(""); showSignIn("This token is not an administrator."); return true; }
+    var viaToken = mode === "token";
+    if (status === 401) {
+      setToken("");
+      showSignIn(viaToken ? "This token was not accepted." : "Your session has ended. Sign in again.");
+      return true;
+    }
+    if (status === 403) {
+      setToken("");
+      showSignIn(viaToken ? "This token is not an administrator." : "This account is not an administrator.");
+      return true;
+    }
     return false;
   }
 
@@ -403,10 +454,11 @@ pre {
   }
 
   var loadSerial = 0;
+  var whoText = "";
 
   function load(keepStatus) {
     var serial = ++loadSerial;
-    showList();
+    showList(whoText);
     if (!keepStatus) { setStatus("", ""); }
     el.listError.hidden = true;
     el.empty.hidden = true;
@@ -444,18 +496,61 @@ pre {
     setToken(value);
     el.token.value = "";
     el.signinError.textContent = "";
+    mode = "token";
+    whoText = "Signed in with a Commonbook token";
     load(false);
   });
   el.refresh.addEventListener("click", function () { load(false); });
   el.signout.addEventListener("click", function () {
-    setToken("");
     loadSerial++;
     el.proposals.textContent = "";
     setStatus("", "");
-    showSignIn("");
+    if (mode !== "oidc") {
+      setToken("");
+      showSignIn("");
+      return;
+    }
+    el.signout.disabled = true;
+    // The session cookie is HttpOnly: only the server can clear it.
+    request("POST", LOGOUT, {}).then(function (result) {
+      el.signout.disabled = false;
+      if (result.status === 204) { showSignIn("You are signed out of Commonbook."); return; }
+      setStatus("Sign-out failed: " + errorText(result.status, result.body), "bad");
+    }, function (err) {
+      el.signout.disabled = false;
+      setStatus("Sign-out failed: " + err.message, "bad");
+    });
   });
 
-  if (getToken()) { load(false); } else { showSignIn(""); }
+  // What this server offers decides the sign-in view; an earlier session (token or cookie) is picked up again.
+  function start() {
+    request("GET", CONFIG).then(function (result) {
+      if (result.status !== 200 || !result.body) { throw new Error(errorText(result.status, result.body)); }
+      config.oidc = result.body.oidc === true;
+      config.tokens = result.body.tokens === true;
+      if (config.tokens && getToken()) {
+        mode = "token";
+        whoText = "Signed in with a Commonbook token";
+        load(false);
+        return;
+      }
+      if (!config.oidc) { showSignIn(""); return; }
+      return request("GET", ME).then(function (me) {
+        if (me.status === 200 && me.body && me.body.via === "oidc") {
+          mode = "oidc";
+          whoText = "Signed in as " + String(me.body.name);
+          load(false);
+          return;
+        }
+        showSignIn("");
+      });
+    }).then(null, function (err) {
+      config.tokens = true;
+      showSignIn("The sign-in options could not be loaded: " + err.message);
+    });
+  }
+
+  start();
 }());
 </script>
 </body>
