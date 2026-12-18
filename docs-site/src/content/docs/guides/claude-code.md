@@ -108,6 +108,11 @@ which of those skills the index already has:
 | similar | no indexed skill has this name, but the closest one has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75); it is shown with its link |
 | indexed | an indexed skill has the same name, or the name of the skill's folder |
 
+On a machine with only the MCP connection (no installer run), ask the agent which of your skills are not in
+Commonbook yet: it uses the [`compare_skills`](../../reference/mcp/#compare_skills) tool, which does the same
+comparison. There the agent decides what it sends, so there is no `--dry-run`; it is told to show you the names
+and descriptions first and to wait for your OK.
+
 "Indexed" means a skill with that name is in the index. Follow its link before you conclude it is yours: a common
 name such as `deploy` can belong to another team's skill.
 
