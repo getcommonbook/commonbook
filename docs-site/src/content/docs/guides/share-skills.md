@@ -96,6 +96,9 @@ for skills and are the same for an MCP server's description. The verdicts mean:
 | `doubt` | The model found private details, or cannot tell, or finds the skill too unclear or incomplete to use. |
 | `reject` | The model found instructions the skill's description does not cover or that its user would not expect, for example sending data elsewhere, destructive commands, hiding what it does, or running remote code. |
 
+The server signs each review and records which version of the text it judged. A review that this server did not sign,
+or that is about an older version of the text, is not shown.
+
 The review is advice. The administrator decides, and an AI review can be wrong or be fooled by a skill that is written
 to steer it. The skill text goes to the review endpoint, so choose an endpoint you trust with it: a model that runs
 on your own network is the safest choice. If the review fails (the endpoint is down, or its answer is not usable), the
@@ -115,6 +118,15 @@ administrator is named (see [Setup](#setup-for-the-administrator)).
 3. Read the text. After approval agents read it as instructions, so check that it does what its description says
    and nothing else.
 4. Choose Approve or Reject. The page asks for confirmation first.
+
+Approving is bound to what the page showed you. If the proposal changed after you opened it, the approval is refused
+("this proposal changed after you opened it; refresh and read it again"), and the server tells the forge to merge only
+the commit you read. If the name has meanwhile become part of the shared list, the approval is refused too: reject
+that proposal.
+
+Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
+fork) into its default branch that changes exactly its one file. Any other pull request in that repository is not
+listed and cannot be approved or rejected through Commonbook.
 
 Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
 `get_skill` at once, and `find_existing` finds it after the next index run. Rejecting closes the proposal and removes

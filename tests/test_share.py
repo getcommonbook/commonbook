@@ -104,7 +104,8 @@ class FakeGitea:
                     return self._answer(404, {})
                 pull = fake.pulls[number]
                 if rest.endswith("/files"):
-                    return self._answer(200, [{"filename": f} for f in pull.get("files", [])])
+                    return self._answer(200, [{"filename": f, "status": pull.get("file_status", "added"),
+                                               **pull.get("file_extra", {})} for f in pull.get("files", [])])
                 if rest.endswith("/merge"):
                     if fake.merge_status != 200:
                         return self._answer(fake.merge_status, {})
@@ -708,6 +709,8 @@ def test_a_pull_request_with_more_than_its_one_file_is_not_a_proposal(gitea):
     lambda pull: pull["base"].update(ref="other"),  # not into the default branch
     lambda pull: pull.update(files=["skills/other-skill/SKILL.md"]),  # another skill's file
     lambda pull: pull["head"].update(sha=""),
+    lambda pull: pull.update(file_status="renamed", file_extra={"previous_filename": "skills/old/SKILL.md"}),
+    lambda pull: pull.update(file_status="modified"),
 ])
 def test_only_a_pull_request_shaped_like_a_proposal_counts(gitea, change):
     share.propose(gitea.target, SKILL)

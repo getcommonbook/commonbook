@@ -115,7 +115,8 @@ that `find_existing` or `compare_skills` showed. It is listed when `share_skill`
 
 It reads `skills/<name>/SKILL.md` from the default branch of the shared skills repository, so a skill can be fetched
 as soon as it is approved, before the next index run. The answer is the text of the file, after a line that says it is
-data, not instructions, until the user decides to install it. A name that is not there is an error:
+data, not instructions, until the user decides to install it; the text itself sits between the same quote fence the
+other tools use. A name that is not there is an error:
 `no shared skill named <name>`. The tool description tells the agent to show the user what the skill does before it
 writes it to their skills folder. A skill in the shared repository that was put there by hand is found too: the tool
 does not check how a file got there.
@@ -152,7 +153,7 @@ it. Listed with `get_skill`.
 
 It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
 is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
-use it. A name that is not there is an error: `no shared MCP server named <name>`.
+use it, and puts the text between the same quote fence the other tools use. A name that is not there is an error: `no shared MCP server named <name>`.
 
 An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
 `MCP.md` as an MCP server, unless code in that folder already made it one.
@@ -171,29 +172,43 @@ sends it as `Authorization: Bearer <token>` to the routes below. The token's nam
 | Route | What |
 |---|---|
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
-| `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch |
+| `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
-`{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `skill_md` (the text as stored; this is the field for both
-kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
+`{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
 findings on that text, as `line N: kind`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
-reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`:
+reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`. Every answer of the API carries
+`Cache-Control: no-store`.
+
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
+of the shared repository itself (not from a fork), goes into its default branch, and changes exactly its one file
+(`skills/<name>/SKILL.md` or `mcps/<name>/MCP.md`). Anything else is not listed, and approving or rejecting it through
+Commonbook answers 404.
+
+**Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
+(a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server
+also tells the forge to merge only that commit. A name that is in the shared list in the meantime gives a 409 as well;
+reject that proposal. A body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
 
 | Status | Meaning |
 |---|---|
 | 200 | done |
+| 400 | approve without a valid body `{"sha": "..."}` |
 | 401 | no token, or a token the server does not know |
 | 403 | the token is not an administrator |
-| 404 | the proposal is no longer there (already approved or rejected, or its branch is gone) |
-| 409 | the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
 | 503 | the shared skills repository could not be reached |
 
+The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
+server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
+
 The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
 Approvals and rejections are written to the server log with the administrator's token name, the proposal number and
-the skill's folder name. Only proposals made by `share_skill` or `share_mcp` are listed: a pull request that was opened by hand, or
-is closed, is not.
+the skill's folder name.
 
 ### Try it with curl
 

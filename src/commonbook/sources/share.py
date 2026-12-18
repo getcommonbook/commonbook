@@ -290,7 +290,11 @@ def _only_its_file(target: Target, number: int, kind: str, name: str) -> bool:
     request, so anything more would be merged without the administrator having seen it."""
     folder, file, _ = SHARED[kind]
     files = _call(target, "GET", f"/pulls/{number}/files?limit=5", kind=list)
-    return len(files) == 1 and isinstance(files[0], dict) and files[0].get("filename") == f"{folder}/{name}/{file}"
+    if len(files) != 1 or not isinstance(files[0], dict):
+        return False
+    one = files[0]  # a new file only: a rename would move an approved text here and delete it where it was
+    return (one.get("filename") == f"{folder}/{name}/{file}" and one.get("status") == "added"
+            and not one.get("previous_filename"))
 
 
 def _default_branch(target: Target) -> str:

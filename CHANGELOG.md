@@ -30,6 +30,13 @@
   `mcp`), unless code in that folder already made it one.
 - A skill or MCP server whose name is already waiting for approval is refused, per kind. Over HTTP the server now
   refuses to start when `COMMONBOOK_ADMINS` names something that is not a token name.
+- Approval is bound to what the administrator saw. A proposal is only listed when it is an open pull request from a
+  share branch of the shared repository itself (not a fork) into its default branch that changes exactly its one file.
+  Each listed proposal has a `sha`; `POST /admin/api/proposals/<id>/approve` needs the body `{"sha": ...}` (400
+  without), answers 409 when the proposal changed since, or when its name is meanwhile in the shared list, and tells the
+  forge to merge only that commit. The AI review is signed by the server and names the commit it judged; a review that
+  is not signed by this server or is about an older text is not shown. Answers of the admin API carry
+  `Cache-Control: no-store`, and `get_skill` and `get_mcp` put the text between the quote fence the other tools use.
 - New guide `guides/share-skills` (Share skills and MCP servers) in the docs site.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.

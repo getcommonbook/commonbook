@@ -236,13 +236,17 @@ def _skill(root: Path, p: Path) -> Artifact:
     return Artifact("skill", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
 
 
-def _mcp_listing(root: Path, p: Path) -> Artifact:
-    """A directory with MCP.md: an MCP server described for others (what it does, how to connect), without the code."""
+def _mcp_listing(root: Path, p: Path) -> Artifact | None:
+    """A directory with MCP.md: an MCP server described for others (what it does, how to connect), without the code.
+    Only with a name and a description in its frontmatter: a file that merely is called MCP.md (notes about MCP) is
+    an ordinary document."""
     text = _read(root, p)
     meta, body = _frontmatter(text)
     d = p.parent
-    name = _scalar(meta.get("name"), NAME_CHARS) or d.name
-    summary = _scalar(meta.get("description"), SUMMARY_CHARS) or _first_paragraph(body)
+    name = _scalar(meta.get("name"), NAME_CHARS)
+    summary = _scalar(meta.get("description"), SUMMARY_CHARS)
+    if not name or not summary:
+        return None
     return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
 
 
@@ -422,6 +426,7 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
     owned_dirs: set[Path] = set()  # skill and MCP directories: their README is part of them, not a separate doc
     files = [p for p in _walk(root, deadline) if not p.is_symlink() and _rel(root, p) not in skip]
     mcp_dirs: set[Path] = set()
+    listings: set[Path] = set()  # MCP.md files that are an MCP server: not also a document
     for p in files:
         deadline.check()
         if p.name in ("package.json", "pyproject.toml") and p.parent in mcp_dirs:
@@ -439,13 +444,13 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
             mcp_dirs.add(p.parent)
     for p in files:  # a description counts only where the code did not already make the directory an MCP server
         deadline.check()
-        if p.name == "MCP.md" and p.parent not in mcp_dirs:
-            found.append(_mcp_listing(root, p))
-            owned_dirs.add(p.parent)
+        if p.name == "MCP.md" and p.parent not in mcp_dirs and (a := _mcp_listing(root, p)):
+            found.append(a)
             mcp_dirs.add(p.parent)
+            listings.add(p)
     for p in files:
         deadline.check()
-        if p.parent in owned_dirs and p.name.lower() == "readme.md":
+        if (p.parent in owned_dirs and p.name.lower() == "readme.md") or p in listings:
             continue
         a = _tool(root, p) or _doc(root, p)
         if a:
