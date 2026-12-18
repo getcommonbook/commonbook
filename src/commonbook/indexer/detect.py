@@ -3,7 +3,8 @@
 
 Four kinds, each detected from files that already exist (nobody registers anything):
   skill  a directory with SKILL.md (Claude Code / Agent Skills); name and summary from its frontmatter
-  mcp    an MCP server: a package.json or pyproject.toml that depends on an MCP SDK
+  mcp    an MCP server: a package.json or pyproject.toml that depends on an MCP SDK, or a directory with MCP.md
+         (a description of an MCP server without its code: name and summary from its frontmatter)
   tool   a script or CLI: an executable file with a shebang in a script-like place
   doc    README.md files and Markdown under docs/
 
@@ -235,6 +236,20 @@ def _skill(root: Path, p: Path) -> Artifact:
     return Artifact("skill", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
 
 
+def _mcp_listing(root: Path, p: Path) -> Artifact | None:
+    """A directory with MCP.md: an MCP server described for others (what it does, how to connect), without the code.
+    Only with a name and a description in its frontmatter: a file that merely is called MCP.md (notes about MCP) is
+    an ordinary document."""
+    text = _read(root, p)
+    meta, body = _frontmatter(text)
+    d = p.parent
+    name = _scalar(meta.get("name"), NAME_CHARS)
+    summary = _scalar(meta.get("description"), SUMMARY_CHARS)
+    if not name or not summary:
+        return None
+    return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
+
+
 def _mcp_npm(root: Path, p: Path) -> Artifact | None:
     try:
         pkg = json.loads(_read(root, p) or "{}")
@@ -410,20 +425,32 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
     found: list[Artifact] = []
     owned_dirs: set[Path] = set()  # skill and MCP directories: their README is part of them, not a separate doc
     files = [p for p in _walk(root, deadline) if not p.is_symlink() and _rel(root, p) not in skip]
+    mcp_dirs: set[Path] = set()
+    listings: set[Path] = set()  # MCP.md files that are an MCP server: not also a document
     for p in files:
         deadline.check()
+        if p.name in ("package.json", "pyproject.toml") and p.parent in mcp_dirs:
+            continue  # this directory is already an MCP server
         if p.name == "SKILL.md":
             found.append(_skill(root, p))
             owned_dirs.add(p.parent)
         elif p.name == "package.json" and (a := _mcp_npm(root, p)):
             found.append(a)
             owned_dirs.add(p.parent)
+            mcp_dirs.add(p.parent)
         elif p.name == "pyproject.toml" and (a := _mcp_py(root, p)):
             found.append(a)
             owned_dirs.add(p.parent)
+            mcp_dirs.add(p.parent)
+    for p in files:  # a description counts only where the code did not already make the directory an MCP server
+        deadline.check()
+        if p.name == "MCP.md" and p.parent not in mcp_dirs and (a := _mcp_listing(root, p)):
+            found.append(a)
+            mcp_dirs.add(p.parent)
+            listings.add(p)
     for p in files:
         deadline.check()
-        if p.parent in owned_dirs and p.name.lower() == "readme.md":
+        if (p.parent in owned_dirs and p.name.lower() == "readme.md") or p in listings:
             continue
         a = _tool(root, p) or _doc(root, p)
         if a:

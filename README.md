@@ -96,7 +96,7 @@ It reads the frontmatter of `~/.claude/skills/*/SKILL.md` (more folders with `--
 
 Without the installer, on a machine that has only the MCP connection, the `compare_skills` tool does the same comparison: ask the agent which of your skills are not in Commonbook yet. The agent then reads the frontmatter and sends the names and descriptions itself, so there is no `--dry-run`; the tool tells it to show them to you first and to wait for your OK.
 
-A skill that is not in the index can be proposed with the `share_skill` tool, once the administrator has set `COMMONBOOK_SHARE_URL`, `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` (Gitea only for now). The user needs no repository or git: the agent removes private details, shows the user the text and waits for their OK; the server checks it for secrets and private details and opens a pull request in the shared skills repository. Merging that pull request is the approval.
+A skill that is not in the index can be shared with the `share_skill` tool. The user needs no repository, token or git: the agent removes private details, shows the user the text and waits for their OK, and the server checks it for secrets and private details. An administrator approves or rejects each proposal on Commonbook's `/admin` page, optionally with a first judgement from an AI model, and other agents fetch an approved skill with `get_skill`. MCP servers go the same way with `share_mcp` and `get_mcp`: what is shared is a description (`MCP.md`), never the code. The administrator sets this up once (Gitea only for now); see [Share skills](docs-site/src/content/docs/guides/share-skills.md).
 
 ### `POST /hint` and `POST /signal`
 

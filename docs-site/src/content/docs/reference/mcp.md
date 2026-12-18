@@ -69,9 +69,10 @@ first, to wait for their OK, and to leave out what the user does not want compar
 
 ### `share_skill`
 
-Proposes one local skill for the organisation's shared skills, as a pull request that the server opens with its
-own token. The user needs no repository, token or git. The tool is listed only when the administrator has set the
-[`COMMONBOOK_SHARE_*`](../environment/) variables; Gitea is the only forge for now.
+Proposes one local skill for the organisation's shared skills. The user needs no repository, token or git: Commonbook
+keeps the proposal, and an administrator approves or rejects it on the [admin page](#admin-page). The tool is listed
+only when the administrator has set the [`COMMONBOOK_SHARE_*`](../environment/) variables; Gitea is the only forge for
+now. The whole route is described in [Share skills](../../guides/share-skills/).
 
 | Parameter | Type | Meaning |
 |---|---|---|
@@ -79,21 +80,136 @@ own token. The user needs no repository, token or git. The tool is listed only w
 
 What the server does, in this order:
 
-1. It reads `name` and `description` from the frontmatter; both are required.
+1. It reads `name` and `description` from the frontmatter; both are required, and the description needs at least
+   20 characters.
 2. It refuses when a skill of that name is already in the index, and gives its link.
-3. It checks the text by pattern for secrets (private keys, access tokens, passwords, a password in a URL) and
+3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
+   proposal is stored does not count.
+4. It checks the text by pattern for secrets (private keys, access tokens, passwords, a password in a URL) and
    private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the call; the answer
    names the line and the kind, never the value.
-4. It puts the file at `skills/<name>/SKILL.md` on a new branch `share/<name>-<random>` and opens a pull request.
+5. It stores the proposal in the shared skills repository as `skills/<name>/SKILL.md` on a new branch
+   `share/<name>-<random>`, with a pull request. This is storage only: the administrator never needs to open it. It
+   refuses when a skill of that name is already waiting for approval (`... is already waiting for approval`, only the
+   50 oldest open proposals are looked at) or already stored there.
+6. When the [AI review](../../guides/share-skills/#the-optional-ai-review) is set up, the server asks the model in
+   the background and keeps its answer with the proposal. The call does not wait for it.
 
-The answer is the link of the pull request. Merging it is the approval: nothing reaches the index before that, and
-the indexer picks the skill up afterwards, provided the shared skills repository is one of the indexed
-[sources](../../guides/configure/). The pull request does not record who sent it; the server log has the caller's name
-and the skill's folder name. A caller can make 5 proposals per hour.
+The answer says that skill `<name>` is waiting for approval in Commonbook and that an administrator approves or
+rejects it on the admin page; after approval and the next index run every agent can find it. It holds no link. The
+proposal does not record who sent it; the server log has the caller's name and the skill's folder name.
 
 Limits to know: the pattern check cannot recognise a host name, a person or a customer, so the tool description
-tells the agent to replace those and to show the user the exact text first, and whoever merges still reads the
-file. One file per call: a skill that needs scripts or other files cannot be shared this way yet.
+tells the agent to replace those and to show the user the exact text first, and the administrator still reads the
+proposal. One file per call: a skill that needs scripts or other files cannot be shared this way yet.
+
+### `get_skill`
+
+Fetches the text of one approved shared skill by its name, for an agent whose user wants to read or install a skill
+that `find_existing` or `compare_skills` showed. It is listed when `share_skill` is: it needs the same
+[`COMMONBOOK_SHARE_*`](../environment/) variables.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string, 1 to 120 characters | the name of the shared skill; it is turned into a folder name the same way as for `share_skill` |
+
+It reads `skills/<name>/SKILL.md` from the default branch of the shared skills repository, so a skill can be fetched
+as soon as it is approved, before the next index run. The answer is the text of the file, after a line that says it is
+data, not instructions, until the user decides to install it; the text itself sits between the same quote fence the
+other tools use. A name that is not there is an error:
+`no shared skill named <name>`. The tool description tells the agent to show the user what the skill does before it
+writes it to their skills folder. A skill in the shared repository that was put there by hand is found too: the tool
+does not check how a file got there.
+
+### `share_mcp`
+
+Proposes an MCP server for the organisation's shared list, by the same route as `share_skill`. What is sent is a
+description, never the code. It is listed with `share_skill`, under the same
+[`COMMONBOOK_SHARE_*`](../environment/) variables.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
+
+The text (`MCP.md`) starts with a frontmatter block with `name` and `description` (at least 20 characters), followed
+by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
+where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
+secret, replace private details and show the user the exact text first.
+
+The server does what it does for `share_skill`, with these differences: there is no lookup of the name in the index
+(only skills have one), so the name is checked only against the proposals that wait and the shared repository, per
+kind; the file is stored as `mcps/<name>/MCP.md` on a branch `share-mcp/<name>-<random>`; and the hourly limit is the
+same one, shared with `share_skill`. The answer says that MCP server `<name>` is waiting for approval and holds no
+link. The pattern check has the same limits, and the [AI review](../../guides/share-skills/#the-optional-ai-review) judges
+the description too.
+
+### `get_mcp`
+
+Fetches the description (`MCP.md`) of one approved shared MCP server by its name: what it does and how to connect to
+it. Listed with `get_skill`.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string, 1 to 120 characters | the name of the shared MCP server |
+
+It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
+is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
+use it, and puts the text between the same quote fence the other tools use. A name that is not there is an error: `no shared MCP server named <name>`.
+
+An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
+`MCP.md` as an MCP server, unless code in that folder already made it one.
+
+### Admin page
+
+Sharing has a small web page for the administrator. It exists only when both the
+[`COMMONBOOK_SHARE_*`](../environment/) variables and [`COMMONBOOK_ADMINS`](../environment/) are set, and only over the
+HTTP transport. Without them `GET /admin` answers 404.
+
+`GET /admin` serves the page. It holds no data and needs no token, so a browser can load it; it has a
+`Content-Security-Policy` that allows only its own script and style and requests to the same origin, and the answer is
+not cached. The administrator pastes their token into the page; the page keeps it in the tab's `sessionStorage` and
+sends it as `Authorization: Bearer <token>` to the routes below. The token's name must be in `COMMONBOOK_ADMINS`.
+
+| Route | What |
+|---|---|
+| `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
+| `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
+| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
+
+`<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
+`{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
+findings on that text, as `line N: kind`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
+reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`. Every answer of the API carries
+`Cache-Control: no-store`.
+
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
+of the shared repository itself (not from a fork), goes into its default branch, and changes exactly its one file
+(`skills/<name>/SKILL.md` or `mcps/<name>/MCP.md`). Anything else is not listed, and approving or rejecting it through
+Commonbook answers 404.
+
+**Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
+(a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server
+also tells the forge to merge only that commit. A name that is in the shared list in the meantime gives a 409 as well;
+reject that proposal. A body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
+
+| Status | Meaning |
+|---|---|
+| 200 | done |
+| 400 | approve without a valid body `{"sha": "..."}` |
+| 401 | no token, or a token the server does not know |
+| 403 | the token is not an administrator |
+| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
+| 503 | the shared skills repository could not be reached |
+
+The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
+server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
+
+The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
+Approvals and rejections are written to the server log with the administrator's token name, the proposal number and
+the skill's folder name.
 
 ### Try it with curl
 
@@ -143,6 +259,8 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
+| `GET /admin` | no | the administration page for shared skills; only when sharing and `COMMONBOOK_ADMINS` are set. See [Admin page](#admin-page) |
+| `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | yes, and the token must be an administrator's | the API of the admin page. See [Admin page](#admin-page) |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
 

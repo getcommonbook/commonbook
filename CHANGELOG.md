@@ -9,9 +9,38 @@
   time (429 when a request waits too long). The Claude Code
   integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
   `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
-- MCP tool `share_skill`: propose a local skill for the organisation's shared skills without a repository of your
-  own. The server checks the text for secrets and private details and opens a pull request with its own token
-  (`COMMONBOOK_SHARE_*`, Gitea only); merging it is the approval. Off unless the administrator sets it up.
+- MCP tool `share_skill`: share a local skill with the organisation without a repository, token or git. The server
+  checks the text for secrets and private details, keeps the proposal (as a pull request in a shared skills repository
+  that only serves as storage; `COMMONBOOK_SHARE_*`, Gitea only) and says it waits for an administrator's approval. The
+  answer no longer holds a link. At most 5 proposals per caller per hour. Off unless the administrator sets it up. The
+  account behind `COMMONBOOK_SHARE_TOKEN` must now also be allowed to merge in that repository.
+- Admin page: `/admin` lists the proposals with their text, the pattern checks and the AI review, and the
+  administrator approves (merges) or rejects (closes) each one there, never on the forge. Administrators are the token
+  names in `COMMONBOOK_ADMINS`; the page is open and holds no data, its API (`/admin/api/proposals`) needs an
+  administrator's bearer token.
+- Optional AI review of each proposal (`COMMONBOOK_REVIEW_URL`, `COMMONBOOK_REVIEW_MODEL`, `COMMONBOOK_REVIEW_KEY`, any
+  OpenAI-compatible endpoint): a verdict (`ok`, `doubt` or `reject`), a summary and points, shown on the admin page. It is
+  advice; the administrator decides.
+- MCP tool `get_skill`: fetches the text of an approved shared skill by name, so another agent can read or install it.
+  Listed together with `share_skill`.
+- MCP servers are shared by the same route: `share_mcp` (argument `mcp_md`) and `get_mcp`. What is shared is a
+  description, never the code: an `MCP.md` with frontmatter (name, description), what the server does, its tools, how
+  to connect with placeholders and what access it needs. It is stored as `mcps/<name>/MCP.md` and approved on the
+  same admin page, which now shows the `kind`. The indexer lists a folder with an `MCP.md` as an MCP server (kind
+  `mcp`), unless code in that folder already made it one.
+- A skill or MCP server whose name is already waiting for approval is refused, per kind. Over HTTP the server now
+  refuses to start when `COMMONBOOK_ADMINS` names something that is not a token name.
+- Approval is bound to what the administrator saw. A proposal is only listed when it is an open pull request from a
+  share branch of the shared repository itself (not a fork) into its default branch that changes exactly its one file.
+  Each listed proposal has a `sha`; `POST /admin/api/proposals/<id>/approve` needs the body `{"sha": ...}` (400
+  without), answers 409 when the proposal changed since, or when its name is meanwhile in the shared list, and tells the
+  forge to merge only that commit. The AI review is signed by the server and names the commit it judged; a review that
+  is not signed by this server or is about an older text is not shown. Answers of the admin API carry
+  `Cache-Control: no-store`, and `get_skill` and `get_mcp` put the text between the quote fence the other tools use.
+- `COMMONBOOK_REVIEW_API` (`openai`, the default, or `anthropic`) chooses the API shape of the AI review endpoint:
+  `<URL>/chat/completions` or `<URL>/messages`. The review judges a skill or an MCP server description. After
+  `COMMONBOOK_SHARE_TOKEN` is replaced, earlier reviews are no longer shown.
+- New guide `guides/share-skills` (Share skills and MCP servers) in the docs site.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
 - Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in
