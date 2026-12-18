@@ -89,7 +89,7 @@ description. The endpoint speaks one of two API shapes, chosen with `COMMONBOOK_
 | `openai` (default) | `<base URL>/chat/completions` (OpenAI-compatible: OpenAI, many hosted services and local model servers) | none | `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
 | `anthropic` | `<base URL>/messages` (the Messages API) | `anthropic-version` | `COMMONBOOK_REVIEW_API=anthropic`, `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
 
-With `COMMONBOOK_REVIEW_KEY` set, the server sends `Authorization: Bearer <key>` in both shapes. The base URL, model
+With `COMMONBOOK_REVIEW_KEY` set, the server sends it as `Authorization: Bearer <key>` in the `openai` shape and as `x-api-key` in the `anthropic` shape. The base URL, model
 and key above are placeholders: use the ones your provider documents.
 
 The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
@@ -217,7 +217,7 @@ indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<n
 | `COMMONBOOK_REVIEW_URL` | base URL of the API, for example `https://llm.example/v1`; the server adds `/chat/completions` or `/messages`, depending on `COMMONBOOK_REVIEW_API` |
 | `COMMONBOOK_REVIEW_API` | optional: `openai` (the default) or `anthropic`; anything else stops the server at start |
 | `COMMONBOOK_REVIEW_MODEL` | the model name that API knows |
-| `COMMONBOOK_REVIEW_KEY` | optional: the key, sent as a bearer token. A local model server may need none |
+| `COMMONBOOK_REVIEW_KEY` | optional: the key, sent as a bearer token (`openai`) or as `x-api-key` (`anthropic`). A local model server may need none |
 | `COMMONBOOK_REVIEW_ALLOW_HTTP` | `true` allows a plain `http` URL; the key is then readable on the wire |
 
 Set the URL and the model together or neither. A partial setup stops the server at start. A review needs the share

@@ -37,7 +37,7 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_REVIEW_URL` | unset | base URL of the review API, for example `https://llm.example/v1`; the server posts to `<URL>/chat/completions` (`COMMONBOOK_REVIEW_API=openai`) or `<URL>/messages` (`anthropic`). With `COMMONBOOK_REVIEW_MODEL` it switches the optional AI review of proposals on; set both or neither (a partial setup stops the server at start). The text of each proposal is sent to this endpoint |
 | `COMMONBOOK_REVIEW_API` | `openai` | the API shape of the review endpoint: `openai` (Chat Completions, also spoken by many hosted services and local model servers) or `anthropic` (Messages API; the server adds an `anthropic-version` header). Any other value stops the server at start |
 | `COMMONBOOK_REVIEW_MODEL` | unset | the model name that API knows |
-| `COMMONBOOK_REVIEW_KEY` | unset | optional: the key, sent as `Authorization: Bearer`. A local model server may need none |
+| `COMMONBOOK_REVIEW_KEY` | unset | optional: the key, sent as `Authorization: Bearer` (`openai`) or `x-api-key` (`anthropic`). A local model server may need none |
 | `COMMONBOOK_REVIEW_ALLOW_HTTP` | unset | `true` allows a plain `http` URL; the key is then readable on the wire |
 | `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` | `0.75` | from this cosine similarity `POST /skills/compare` calls an indexed skill `similar` to a local one. Higher than `COMMONBOOK_FIND_MIN_SIM` on purpose: that one asks whether a hit is relevant, this one whether it is probably the same skill. Must be above 0 and at most 1 |
 | `COMMONBOOK_AGENT` | empty | identity for searches and outcomes over stdio |

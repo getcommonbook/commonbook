@@ -35,14 +35,17 @@ class Repo:
 
 
 class _AuthStripRedirect(urllib.request.HTTPRedirectHandler):
-    """Follow redirects, but keep Authorization only while scheme and host stay what they were."""
+    """Follow redirects, but keep the credential (Authorization, X-Api-Key) only while scheme and host stay what
+    they were."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]  # stdlib signature
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None:
             old, nxt = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(new.full_url)
             if (old.scheme, old.netloc.lower()) != (nxt.scheme, nxt.netloc.lower()):
-                new.remove_header("Authorization")
+                for name in list(new.headers):  # urllib stores header names capitalised
+                    if name.lower() in ("authorization", "x-api-key"):
+                        new.remove_header(name)
         return new
 
 

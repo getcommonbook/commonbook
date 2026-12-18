@@ -45,7 +45,7 @@ class FakeLLM:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
-                fake.calls.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization"),
+                fake.calls.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization"), "api_key": self.headers.get("X-Api-Key"),
                                    "type": self.headers.get("Content-Type")})
                 status, answer, delay = fake.reply(body) if callable(fake.reply) else fake.reply
                 time.sleep(delay)
@@ -391,7 +391,7 @@ def test_anthropic_request_shape(llm):
     assert reviewer.review(SKILL) == OK
     (call,) = fake.calls
     assert call["path"] == "/v1/messages"
-    assert call["auth"] == f"Bearer {KEY}"
+    assert call["api_key"] == KEY and call["auth"] is None
     body = call["body"]
     assert body["model"] == "judge-1" and body["max_tokens"] == review.ANTHROPIC_MAX_TOKENS
     assert body["system"] == review.SYSTEM_PROMPT
@@ -404,7 +404,19 @@ def test_anthropic_request_headers(llm, monkeypatch):
     seen = spy_headers(monkeypatch)
     llm(anthropic_answering(json.dumps(OK))).reviewer(api="anthropic").review(SKILL)
     assert seen["anthropic-version"] == review.ANTHROPIC_VERSION
-    assert seen["content-type"] == "application/json" and seen["authorization"] == f"Bearer {KEY}"
+    assert seen["content-type"] == "application/json" and seen["x-api-key"] == KEY and "authorization" not in seen
+
+
+def test_a_redirect_to_another_host_drops_both_kinds_of_credential():
+    from commonbook.sources.forges import _AuthStripRedirect
+    import urllib.request
+
+    for target, kept in (("https://other.example/v1/messages", False), ("https://llm.example/elsewhere", True)):
+        req = urllib.request.Request("https://llm.example/v1/messages", method="GET")
+        req.add_header("X-Api-Key", KEY)
+        req.add_header("Authorization", f"Bearer {KEY}")
+        new = _AuthStripRedirect().redirect_request(req, None, 302, "Found", {}, target)
+        assert (KEY in str(new.headers)) is kept
 
 
 def test_openai_request_has_no_anthropic_header(llm, monkeypatch):
