@@ -9,6 +9,8 @@
   time (429 when a request waits too long). The Claude Code
   integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
   `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
+- MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
+  and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
 - Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in
   `http_proxy` and friends; `http://` goes direct (no_proxy cannot undo that), `https://` still uses the proxy.
 

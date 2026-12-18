@@ -45,6 +45,28 @@ example why it built instead of reusing.
 | `repo`, `kind`, `path` | strings | the work it reused or extended |
 | `reason` | string | required for `built`: why nothing that exists fits |
 
+### `compare_skills`
+
+Says which of the agent's local skills the index already has. Use it on a machine that has only the MCP connection;
+it is the same comparison as [`POST /skills/compare`](#http-endpoints), with the same limits, the same one-at-a-time
+gate and the same counters. The agent reads the frontmatter of each local `SKILL.md` and passes only what is in the
+table. Nothing is uploaded or shared.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `skills` | list of 1 to 50 objects | the local skills to compare |
+| `skills[].name` | string, at most 120 characters | the name from the frontmatter |
+| `skills[].description` | string, at most 1000 characters | the description from the frontmatter |
+| `skills[].folder` | string, optional | the name of the skill's folder, when it differs from the name |
+
+Any other field is refused, so the content of a skill cannot be sent along. It returns Markdown with three groups:
+not in the index, a similar skill is in the index (with its name, similarity and link), and a skill of this name is
+in the index (with its link). The server stores no text of the call.
+
+Unlike the [scan script](../../guides/claude-code/#which-of-my-skills-are-not-in-commonbook-yet), the agent decides
+what it sends: there is no `--dry-run`. The tool description tells the agent to show the user the names and descriptions
+first, to wait for their OK, and to leave out what the user does not want compared.
+
 ### Try it with curl
 
 MCP over streamable HTTP is a short conversation: `initialize` first, then every call carries the session id the
