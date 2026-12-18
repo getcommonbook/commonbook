@@ -9,6 +9,9 @@
   time (429 when a request waits too long). The Claude Code
   integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
   `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
+- MCP tool `share_skill`: propose a local skill for the organisation's shared skills without a repository of your
+  own. The server checks the text for secrets and private details and opens a pull request with its own token
+  (`COMMONBOOK_SHARE_*`, Gitea only); merging it is the approval. Off unless the administrator sets it up.
 - MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
   and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
 - Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in

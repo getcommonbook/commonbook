@@ -29,6 +29,10 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
 | `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
 | `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off |
+| `COMMONBOOK_SHARE_URL` | unset | base URL of the Gitea server that holds the shared skills repository, for example `https://git.example`. With `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` it switches the [`share_skill`](../mcp/#share_skill) tool on; set all three or none (a partial setup stops the server at start) |
+| `COMMONBOOK_SHARE_REPO` | unset | `owner/name` of the shared skills repository. Add it to the indexed sources too, or merged skills are not found |
+| `COMMONBOOK_SHARE_TOKEN` | unset | a token that may write to that repository and open pull requests in it. Give it to an account that can write there and nowhere else, and that cannot merge without review |
+| `COMMONBOOK_SHARE_ALLOW_HTTP` | unset | `true` allows a plain `http` URL; the token is then readable on the wire |
 | `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` | `0.75` | from this cosine similarity `POST /skills/compare` calls an indexed skill `similar` to a local one. Higher than `COMMONBOOK_FIND_MIN_SIM` on purpose: that one asks whether a hit is relevant, this one whether it is probably the same skill. Must be above 0 and at most 1 |
 | `COMMONBOOK_AGENT` | empty | identity for searches and outcomes over stdio |
 | `FASTEMBED_CACHE_PATH` | set by compose | where the models are cached |
