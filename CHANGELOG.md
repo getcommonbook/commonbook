@@ -9,6 +9,8 @@
   time (429 when a request waits too long). The Claude Code
   integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
   `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
+- Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in
+  `http_proxy` and friends; `http://` goes direct (no_proxy cannot undo that), `https://` still uses the proxy.
 
 ## 0.1.0 (2026-12-09)
 
