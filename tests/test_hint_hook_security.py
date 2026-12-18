@@ -457,3 +457,62 @@ def test_a_name_that_looks_like_a_rendered_line_does_not_hide_a_hit():
     entry = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context",
                                                              "content": [hint.render_hits([attacker])]}})
     assert hint.new_relevant_hits([victim], entry, 0.4) == [victim]
+
+
+# --- 4. the bearer token never goes to a proxy in the clear ---------------------------------------------------------
+
+_PROXY_VARS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY")
+_SIGNAL_HIT = {"repo": "git.example/acme/infra", "kind": "tool", "path": "scripts/sensor-get.sh",
+               "name": "sensor-get.sh", "web_url": "https://git.example/acme/infra/x", "sim": 0.9}
+
+
+def _proxy_env(proxy, **extra):
+    """Every way an environment can name a proxy points at ``proxy`` (a fake proxy that records what it receives)."""
+    url = "http://127.0.0.1:{}".format(proxy.port)
+    env = {name: "" for name in _PROXY_VARS}  # run_hook inherits os.environ: blank what the machine may set
+    env.update(http_proxy=url, HTTP_PROXY=url, https_proxy=url, HTTPS_PROXY=url, all_proxy=url, ALL_PROXY=url)
+    env.update(extra)
+    return env
+
+
+@pytest.mark.parametrize("no_proxy", ["", "example.org", "*"])
+def test_http_url_bypasses_the_proxy_so_the_token_stays_off_it(tmp_path, transcript, no_proxy):
+    """/hint and the ``shown`` /signal, with every proxy variable set, and with no_proxy unset, unrelated or ``*``."""
+    hits = [_SIGNAL_HIT]
+    with _server(hits) as proxy, _server(hits) as target:
+        env = dict(target.env, COMMONBOOK_HINT_STATE_DIR=str(tmp_path / "state"),
+                   **_proxy_env(proxy, no_proxy=no_proxy, NO_PROXY=no_proxy))
+        out = run_hook(dict(task_event(TASK, transcript), session_id="s-proxy"), env)
+        assert proxy.seen == []  # a request through the proxy would have shown its Authorization header here
+        assert "sensor-get.sh" in context(out)
+        assert [s["path"] for s in target.seen] == ["/hint", "/signal"]  # both callers of _post_json reached the target
+        assert all(s["auth"] == "Bearer secret-token" for s in target.seen)
+
+
+def test_https_url_still_uses_the_proxy_and_sends_no_token_in_the_clear(tmp_path, transcript):
+    """A corporate proxy keeps working for https: the proxy gets a CONNECT (no Authorization header, the token is
+    inside the tunnel that follows), not the request itself. The fake proxy answers 502, so the hook falls back."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            seen.append({"line": self.requestline, "auth": self.headers.get("Authorization")})
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        config = _config(tmp_path, "https://hint.example.com/hint")
+        url = "http://127.0.0.1:{}".format(httpd.server_port)
+        env = {name: "" for name in _PROXY_VARS}
+        env.update(https_proxy=url, HTTPS_PROXY=url, COMMONBOOK_HINT_CONFIG=str(config))
+        out = run_hook(task_event(TASK, transcript), env)
+    finally:
+        httpd.shutdown()
+    assert context(out) == hint.TASK_HINT
+    assert seen == [{"line": "CONNECT hint.example.com:443 HTTP/1.1", "auth": None}]
