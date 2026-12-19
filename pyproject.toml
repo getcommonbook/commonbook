@@ -23,7 +23,7 @@ commonbook-report = "commonbook.cli:report"
 [project.optional-dependencies]
 # Store and search: embeddings on CPU and Postgres. Needs glibc (onnxruntime has no musl wheels).
 server = [
-  "fastembed==0.9.1",
+  "fastembed==0.10.0",
   "psycopg[binary]>=3.3,<3.4",
   "psycopg-pool>=3.3,<3.4",
 ]
