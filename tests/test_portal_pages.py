@@ -484,7 +484,9 @@ def test_administrators_see_who_has_not_confirmed_and_can_export_it(tmp_path, id
         summary = next(t for t in tree.all("table") if "Per guideline" in t.text())
         rows = [[" ".join(c.text().split()) for c in tr.walk() if c.tag == "td"] for tr in summary.walk() if tr.tag == "tr"]
         rows = [row for row in rows if row]
-        assert rows[0] == ["Working with AI assistants", "1", "0", "2"]  # Uma confirmed; the hostile name and Ada not
+        page = admin.get(portal_app.GUIDELINE_PATH, params={"id": "working-with-ai"}).text
+        code = TEXT["guideline_version_code"].format(code=_version(page)[:12])
+        assert rows[0] == [f"Working with AI assistants{code}", "1", "0", "2"]  # Uma confirmed; the hostile name and Ada not
         r = admin.get(portal_app.CONFIRMATIONS_PATH, params={"missing": "working-with-ai"})
         audit("admin-confirmations-not-yet", r)
         assert "Ada Admin" in r.text and "Uma User" not in r.text

@@ -80,7 +80,14 @@ def tokens_css() -> str:
     """The tokens as custom properties, each a light-dark() pair, and the prefers-contrast: more overrides."""
     props = "".join(f"--{name}:light-dark({light},{dark});" for name, (light, dark) in TOKENS.items())
     more = "".join(f"--{name}:var(--{to});" for name, to in MORE_CONTRAST.items())
-    return f":root{{{props}}}\n@media (prefers-contrast:more){{:root{{{more}}}}}\n"
+    # Browsers without light-dark() (Baseline since May 2024) would drop every token; give them plain values,
+    # with the dark ones by system preference or the chosen theme.
+    light = "".join(f"--{name}:{pair[0]};" for name, pair in TOKENS.items())
+    dark = "".join(f"--{name}:{pair[1]};" for name, pair in TOKENS.items())
+    fallback = (f"@supports not (color:light-dark(#000,#fff)){{:root{{{light}}}"
+                f"@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{{dark}}}}}"
+                f":root[data-theme=dark]{{{dark}}}}}\n")
+    return f":root{{{props}}}\n{fallback}@media (prefers-contrast:more){{:root{{{more}}}}}\n"
 
 
 def _luminance(colour: str) -> float:

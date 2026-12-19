@@ -695,10 +695,9 @@ class Portal:
     @staticmethod
     def version_line(doc: Doc) -> str:
         if doc.updated:
-            return (f'<p class="version">{icon("clock")}{fmt("guideline_version_dated", {"date": when(doc.updated)})}'
-                    f' <span class="meta">({esc(t("guideline_version_code", code=doc.version[:12]))})'
-                    "</span></p>\n")
-        return f'<p class="version">{icon("clock")}{esc(t("guideline_version_code", code=doc.version[:12]))}</p>\n'
+            # The date is what a reader needs; the version code is for administrators (confirmations page).
+            return f'<p class="version">{icon("clock")}<span>{fmt("guideline_version_dated", {"date": when(doc.updated)})}</span></p>\n'
+        return f'<p class="version">{icon("clock")}<span>{esc(t("guideline_version_code", code=doc.version[:12]))}</span></p>\n'
 
     # ---------- the front page ----------
     async def home(self, request: Request, viewer: Viewer) -> Response:
@@ -741,7 +740,8 @@ class Portal:
                              f'{esc(plural("home_to_confirm_count", len(waiting)))}</h2><ul>'
                              + "".join(f'<li><a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a></li>'
                                        for d in waiting)
-                             + f'</ul><p><a class="btn" href="{first}">{esc(t("home_read_confirm"))}</a></p></section>\n')
+                             + f'</ul><p><a class="btn" href="{first}">{esc(t("home_read_first", title=waiting[0].title))}</a></p>'
+                             '</section>\n')
             else:
                 parts.append(f'<section class="band"><p>{icon("check")}{esc(t("home_all_confirmed"))}</p></section>\n')
         elif not viewer.signed_in and self.login is not None and content.guidelines:
@@ -765,13 +765,15 @@ class Portal:
     def week(self, content: Content, statuses: dict[str, tuple[str, str]] | None) -> str:
         """The first-week trail on the front page; the script marks the steps ticked in this browser."""
         items = []
-        for doc in content.onboarding:
+        for number, doc in enumerate(content.onboarding, 1):
             state = self.computed(doc, statuses)
             attrs = f' data-step="{esc(doc.id)}" data-title="{esc(doc.title)}"'
             attrs += f' data-computed="{state}"' if state else ""
             cls = ' class="done"' if state == "done" else ""
             items.append(f'<li{cls}{attrs}><a href="{link(START_PATH, fragment="step-" + doc.id)}">'
-                         f'<span class="dot" aria-hidden="true"></span>{esc(doc.title)}</a></li>')
+                         f'<span class="dot" aria-hidden="true"><span class="n">{number}</span>{icon("check")}</span>'
+                         f'{esc(doc.title)}<span class="sr-only" data-said>'
+                         f'{", " + esc(t("start_status_done")) if state == "done" else ""}</span></a></li>')
         progress = esc(t("home_week_progress", done="{done}", total="{total}"))
         return (f'<aside class="week" aria-labelledby="week-h"><h2 id="week-h">{esc(t("home_week"))}</h2>'
                 f'<p class="meta" data-progress="{progress}" data-js hidden></p><ol class="trail">{"".join(items)}</ol>'
@@ -985,12 +987,12 @@ class Portal:
         pair = []
         if index > 0:
             prev = content.guidelines[index - 1]
-            pair.append(f'<a rel="prev" href="{link(GUIDELINE_PATH, {"id": prev.id})}"><span class="meta">'
-                        f'{esc(t("guideline_prev"))}</span> {esc(prev.title)}</a>')
+            pair.append(f'<p class="prev"><span class="meta">{esc(t("guideline_prev"))}</span> '
+                        f'<a rel="prev" href="{link(GUIDELINE_PATH, {"id": prev.id})}">{esc(prev.title)}</a></p>')
         if index + 1 < len(content.guidelines):
             nxt = content.guidelines[index + 1]
-            pair.append(f'<a rel="next" href="{link(GUIDELINE_PATH, {"id": nxt.id})}"><span class="meta">'
-                        f'{esc(t("guideline_next"))}</span> {esc(nxt.title)}</a>')
+            pair.append(f'<p class="next"><span class="meta">{esc(t("guideline_next"))}</span> '
+                        f'<a rel="next" href="{link(GUIDELINE_PATH, {"id": nxt.id})}">{esc(nxt.title)}</a></p>')
         if pair:
             parts.append(f'<nav class="prevnext" aria-label="{esc(t("guidelines_title"))}">{"".join(pair)}</nav>\n')
         url = self.cfg.public_url + GUIDELINE_PATH + "?" + urllib.parse.urlencode({"id": doc.id})
@@ -1118,10 +1120,8 @@ class Portal:
         h = results.sanitize_hit(dict(raw))
         ico = h["kind"] if h["kind"] in KINDS else "doc"
         owners = ", ".join(h["owners"])
-        initials = f'<span class="initials" aria-hidden="true">{esc(_initials(h["owners"][0]))}</span>' if owners \
-            else '<span class="initials none" aria-hidden="true">?</span>'
-        ask = esc(t("item_ask", owners=owners)) if owners else esc(t("item_owners_unknown"))
-        facts = []
+        # One meta line: whom to ask, last change, where it lives.
+        facts = [f'<strong>{esc(t("item_ask", owners=owners))}</strong>' if owners else esc(t("item_owners_unknown"))]
         ago = pages.age(h.get("last_commit"))
         if ago:
             facts.append(fmt("item_last_change", {"age": pages.ago(h.get("last_commit"))}))
@@ -1131,7 +1131,7 @@ class Portal:
         tags = chip(_kind(h["kind"]), "line", ico) + (" " + chip(t("catalog_best"), "sun") if best else "")
         return (f'<li class="result{" best" if best else ""}"><{tag}><a href="{self.item_link(raw)}">{esc(h["name"])}</a></{tag}>'
                 f'<p class="tags">{tags}</p>' + (f"<p>{esc(h['summary'])}</p>" if h["summary"] else "")
-                + f'<p class="ask">{initials}{ask}</p><p class="meta">{" · ".join(facts)}</p></li>\n')
+                + f'<p class="meta">{" · ".join(facts)}</p></li>\n')
 
     async def catalog(self, request: Request, viewer: Viewer) -> Response:
         query = " ".join((request.query_params.get("q") or "").split())[:QUERY_MAX]
@@ -1498,7 +1498,9 @@ class Portal:
                 count = "—" if missing is None else str(len(missing))
                 missing_cell = (f'<a href="{link(CONFIRMATIONS_PATH, {"missing": doc.id})}">{esc(count)}</a>'
                                 if missing else esc(count))
-                summary.append((f'<a href="{link(CONFIRMATIONS_PATH, {"guideline": doc.id})}">{esc(doc.title)}</a>',
+                # The version code lives here, for administrators matching exports; readers see the date only.
+                summary.append((f'<a href="{link(CONFIRMATIONS_PATH, {"guideline": doc.id})}">{esc(doc.title)}</a>'
+                                f'<span class="meta code">{esc(t("guideline_version_code", code=doc.version[:12]))}</span>',
                                 esc(str(len(current))), esc(str(len(older))), missing_cell))
             body += pages.table([t("col_guideline"), t("col_current"), t("col_older"), t("col_missing")], summary,
                                 t("confirmations_summary"), "summary")

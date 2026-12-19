@@ -56,7 +56,7 @@ order: 1
 - **`date`** is required in `news/`, as `YYYY-MM-DD`. Posts are shown newest first.
 - **`summary`** (guidelines): one line under the guideline's title in the list.
 - **`updated`** (guidelines): the day of this version, as `YYYY-MM-DD`; the page says "Version of 18 December
-  2026" and the confirm box "You are confirming the version of ...". Without it the page shows the version code.
+  2026" and the confirm box "You are confirming the version of ...". Without it the page shows the version code; administrators see the code under each guideline on the confirmations page.
 - **`change`** (guidelines): one sentence on what changed, shown to people who confirmed an older version. Without
   it they read that the author did not describe the change.
 - **`done`** (onboarding): the sentence after "Done when:" on the step.

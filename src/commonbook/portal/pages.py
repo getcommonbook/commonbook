@@ -30,9 +30,14 @@ __all__ = ["STYLE", "SCRIPT", "csp"]
 SCRIPT = """
 (() => {
   const root = document.documentElement;
+  // localStorage, or this page's memory where the browser refuses storage: ticks then last until the page closes.
+  const memory = new Map();
   const keep = {
-    get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+    get(key) {
+      try { return localStorage.getItem(key); } catch (e) { return memory.has(key) ? memory.get(key) : null; }
+    },
     set(key, value) {
+      if (value === null) memory.delete(key); else memory.set(key, value);
       try { if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch (e) {}
     },
   };
@@ -103,6 +108,8 @@ SCRIPT = """
         li.classList.toggle("done", yes);
         const box = li.querySelector("input[data-tick]");
         if (box) box.checked = yes;
+        const said = li.querySelector("[data-said]");
+        if (said) said.textContent = yes ? ", " + say.tDone : "";
         const state = li.querySelector("[data-state]");
         if (state) {
           state.textContent = yes ? say.tDone : say.tTodo;
@@ -313,9 +320,11 @@ def page(chrome: Chrome, current: str, title: str, body: str, search: bool = Tru
         who = f'<a class="btn sm" href="{esc(chrome.sign_in)}">{esc(t("sign_in"))}</a>'
     else:
         who = ""
-    theme = (f'<div class="theme" role="group" aria-label="{esc(t("theme_label"))}" data-js hidden>'
+    # In the footer with a visible label and visible names; hidden without the script, which is what runs it.
+    theme = (f'<div class="theme" role="group" aria-labelledby="theme-l" data-js hidden>'
+             f'<span id="theme-l" class="theme-l">{esc(t("theme_label"))}</span>'
              + "".join(f'<button type="button" data-theme-set="{value}" aria-pressed="false">{icon(ico)}'
-                       f'<span class="sr-only">{esc(t(key))}</span></button>'
+                       f'<span>{esc(t(key))}</span></button>'
                        for value, key, ico in (("system", "theme_system", "monitor"), ("light", "theme_light", "sun"),
                                                ("dark", "theme_dark", "moon")))
              + "</div>")
@@ -334,10 +343,10 @@ def page(chrome: Chrome, current: str, title: str, body: str, search: bool = Tru
             f'<title>{esc(title)} - {esc(t("site"))}</title>\n<style>{STYLE}</style>\n<script>{SCRIPT}</script>\n'
             f'</head>\n<body{data}>\n{SYMBOLS}\n<a class="skip" href="#main">{esc(t("skip"))}</a>\n'
             f'<header class="wrap">\n<div class="top"><a class="brand" href="{esc(chrome.home)}"{home_current}>{mark()}'
-            f'{wordmark(esc(t("site")))}</a>{head_search}<div class="who">{who}{theme}</div></div>\n{nav}</header>\n'
+            f'{wordmark(esc(t("site")))}</a>{head_search}<div class="who">{who}</div></div>\n{nav}</header>\n'
             f'<main id="main"><div class="wrap">\n{body}\n</div></main>\n'
-            f'<footer class="wrap"><p class="help"><a href="{esc(chrome.help)}">{esc(t("footer_help"))}</a></p>'
-            f'<p>{esc(t("footer"))}</p></footer>\n</body>\n</html>\n')
+            f'<footer><div class="wrap"><p class="help"><a href="{esc(chrome.help)}">{esc(t("footer_help"))}</a></p>'
+            f'<p>{esc(t("footer"))}</p>{theme}</div></footer>\n</body>\n</html>\n')
 
 
 # ---------- pieces ----------
