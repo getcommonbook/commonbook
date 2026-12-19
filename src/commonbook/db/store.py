@@ -14,6 +14,7 @@ cb_meta pins the models and the dimension; a different model needs a fresh datab
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -206,7 +207,9 @@ def _create_signal_tables(c) -> None:
         PRIMARY KEY (agent, event))""")
 
 
-ROLES = ("admin",)  # roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add
+# Roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add. "member" lets
+# a person into the portal (commonbook.portal) when its member groups would not.
+ROLES = ("admin", "member")
 AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget")
 AUDIT_MAX = 500  # entries one audit() call returns at most
 
@@ -302,6 +305,53 @@ _WHO = """CASE WHEN {t} IS NOT NULL THEN 'token ' || {t}
                ELSE NULL END"""
 
 
+def _create_portal_tables(c) -> None:
+    # After _create_account_tables: a confirmation points at a person.
+    # When each artifact was first loaded and when its content last changed, for the portal's news. Kept per
+    # (repo, kind, path) after the artifact is gone, so one that comes back is not new again. `initial` marks the rows
+    # of the first load into an empty table: at installation or upgrade everything is there at once, which is no news.
+    c.execute("""CREATE TABLE IF NOT EXISTS artifact_seen (
+        repo       text NOT NULL,
+        kind       text NOT NULL,
+        path       text NOT NULL,
+        digest     text NOT NULL,
+        first_seen timestamptz NOT NULL DEFAULT now(),
+        changed_at timestamptz NOT NULL DEFAULT now(),
+        initial    boolean NOT NULL DEFAULT false,
+        PRIMARY KEY (repo, kind, path))""")
+    # Guideline confirmations, the evidence: who (a person in `people`), which guideline, which version of its text (a
+    # hash), and when. One row per person, guideline and version. Removing the person (forget_person) removes them.
+    c.execute("""CREATE TABLE IF NOT EXISTS guideline_confirmations (
+        id        bigserial PRIMARY KEY,
+        at        timestamptz NOT NULL DEFAULT now(),
+        person    bigint NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+        guideline text NOT NULL,
+        version   text NOT NULL,
+        UNIQUE (person, guideline, version))""")
+    c.execute("CREATE INDEX IF NOT EXISTS guideline_confirmations_at ON guideline_confirmations (at)")
+
+
+def artifact_digest(row: dict) -> str:
+    """What counts as a change of an artifact for the news: its name, summary, version, owners and text."""
+    keys = ("name", "summary", "version", "owners", "body")
+    return hashlib.sha256(json.dumps([row.get(k) for k in keys], ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+CONFIRM_TEXT_MAX = 255  # subject (OpenID Connect caps it at 255), guideline id and version
+ISSUER_MAX = 2000
+
+
+def check_confirmation(issuer: object, subject: object, guideline: object, version: object) -> tuple[str, str, str, str]:
+    """A guideline confirmation as it is stored, or ValueError (quoting nothing of the input)."""
+    values = []
+    for field, value, most in (("issuer", issuer, ISSUER_MAX), ("subject", subject, CONFIRM_TEXT_MAX),
+                               ("guideline", guideline, CONFIRM_TEXT_MAX), ("version", version, CONFIRM_TEXT_MAX)):
+        if not isinstance(value, str) or not value or len(value) > most or _ANY_CONTROL.search(value):
+            raise ValueError(f"{field} must be 1 to {most} characters without control characters")
+        values.append(value)
+    return values[0], values[1], values[2], values[3]
+
+
 class Store:
     def __init__(self, dsn: str = DSN):
         from psycopg_pool import ConnectionPool
@@ -391,6 +441,14 @@ class Store:
                 report    jsonb NOT NULL)""")
             _create_signal_tables(c)
             _create_account_tables(c)
+            _create_portal_tables(c)
+
+    def ensure_portal_tables(self):
+        """Only the portal's tables, and the people table they point at. The portal calls this once before it first
+        uses them, so it works right after an upgrade, before the sync job's next cycle runs ensure()."""
+        with self.pool.connection() as c:
+            _create_account_tables(c)
+            _create_portal_tables(c)
 
     def ensure_signal_tables(self):
         """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
@@ -413,6 +471,16 @@ class Store:
                 """SELECT p.subject FROM people p JOIN person_roles r ON r.person = p.id
                    WHERE p.issuer = %s AND r.role = 'admin'""", (issuer,)).fetchall() if issuer else []
         return [(int(i), n, bytes(d)) for i, n, d in tokens], [s for (s,) in admins]
+
+    def portal_snapshot(self, issuer: str) -> tuple[list[str], list[str]]:
+        """What the portal checks on each request (accounts.py, with the portal on): the subjects at `issuer` of
+        everyone recorded in people, and of those who hold the member role."""
+        with self.pool.connection() as c:
+            people = c.execute("SELECT subject FROM people WHERE issuer = %s", (issuer,)).fetchall()
+            members = c.execute(
+                """SELECT p.subject FROM people p JOIN person_roles r ON r.person = p.id
+                   WHERE p.issuer = %s AND r.role = 'member'""", (issuer,)).fetchall()
+        return [s for (s,) in people], [s for (s,) in members]
 
     def touch_tokens(self, database: dict[int, float], environment: dict[str, float]) -> None:
         """Last-used times (epoch seconds) of database tokens by id and environment tokens by name; never moves a
@@ -583,8 +651,11 @@ class Store:
         with self.pool.connection() as c:
             return {k: (s, v) for k, s, v in c.execute("SELECT key, commit_sha, index_version FROM repos").fetchall()}
 
-    def replace_repo(self, key: str, sha: str, rows: list[dict], index_version: int | None = None):
-        """Swap all artifacts of one repository in one transaction: searchers never see half a repo."""
+    def replace_repo(self, key: str, sha: str, rows: list[dict], index_version: int | None = None,
+                     initial: bool = False):
+        """Swap all artifacts of one repository in one transaction: searchers never see half a repo. artifact_seen
+        notes each artifact the first time it is loaded and each change of its content (artifact_digest); `initial`
+        marks the first load into an empty index, which the news leaves out."""
         rows = [clean_row(r) for r in rows]
         dv, sv = embed.embed_passages([embed.artifact_text(r) for r in rows]) if rows else ([], [])
         with self.pool.connection() as c, c.transaction():
@@ -603,6 +674,10 @@ class Store:
                      embed.vec_literal(d))).fetchone()
                 if aid is None:
                     continue
+                c.execute("""INSERT INTO artifact_seen (repo, kind, path, digest, initial) VALUES (%s,%s,%s,%s,%s)
+                             ON CONFLICT (repo, kind, path) DO UPDATE SET digest = EXCLUDED.digest, changed_at = now()
+                             WHERE artifact_seen.digest <> EXCLUDED.digest""",
+                          (key, r["kind"], r["path"], artifact_digest(r), initial))
                 tok, tw = embed.sparse_terms(s)
                 terms.extend((t, aid[0], w) for t, w in zip(tok, tw))
             with c.cursor() as cur, cur.copy("COPY artifact_terms (token, artifact, w) FROM STDIN") as cp:
@@ -630,6 +705,8 @@ class Store:
         version = state.get("_version")
         version = version if isinstance(version, int) and not isinstance(version, bool) else None
         have = self.loaded_versions()
+        with self.pool.connection() as c:
+            initial = not c.execute("SELECT EXISTS (SELECT 1 FROM artifact_seen)").fetchone()[0]
         stats: dict = {"loaded": 0, "unchanged": 0, "dropped": 0, "artifacts": 0, "failed": [], "stale": [],
                        "searches_pruned": 0}
         files: dict[str, list[dict]] = {}
@@ -650,7 +727,7 @@ class Store:
                 continue  # already reported; keep what is loaded
             rows = files.get(key, [])
             try:
-                self.replace_repo(key, sha, rows, version)
+                self.replace_repo(key, sha, rows, version, initial=initial)
             except Exception as e:  # one bad repository must not stop the others (the transaction rolled back)
                 stats["failed"].append(f"{key}: {type(e).__name__}: {str(e)[:300]}")
                 continue
@@ -841,6 +918,94 @@ class Store:
         for outcome, n in rows:
             stats[outcome] = int(n)
         return stats
+
+    # ---------- the portal ----------
+    _ROW_COLS = ("repo", "kind", "path", "name", "summary", "owners", "owner_source", "version", "last_commit",
+                 "commit_sha", "web_url")
+
+    def _rows(self, sql: str, args: dict, extra: tuple[str, ...] = ()) -> list[dict]:
+        cols = self._ROW_COLS + extra
+        with self.pool.connection() as c:
+            rows = c.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            for k in ("last_commit", "at"):
+                if k in d and d[k] is not None:
+                    d[k] = d[k].isoformat()
+            out.append(d)
+        return out
+
+    def browse(self, kinds: list[str] | None = None, offset: int = 0, limit: int = 20) -> list[dict]:
+        """Indexed artifacts in name order (case ignored), for people browsing without a search."""
+        for name, value in (("offset", offset), ("limit", limit)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be 0 or a positive whole number")
+        where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""
+        return self._rows(f"""SELECT {', '.join(self._ROW_COLS)} FROM artifacts {where}
+                              ORDER BY lower(name), repo, kind, path OFFSET %(offset)s LIMIT %(limit)s""",
+                          {"kinds": kinds, "offset": offset, "limit": limit})
+
+    def artifact(self, repo: str, kind: str, path: str) -> dict | None:
+        """One indexed artifact by its key, without its text; None when it is not in the index."""
+        rows = self._rows(f"SELECT {', '.join(self._ROW_COLS)} FROM artifacts WHERE repo = %(repo)s AND kind = %(kind)s"
+                          " AND path = %(path)s", {"repo": repo, "kind": kind, "path": path})
+        return rows[0] if rows else None
+
+    def news(self, days: int = 30, limit: int = 50) -> list[dict]:
+        """Artifacts that are new (first loaded) or updated (their content changed) in the last `days` days, newest
+        first: each row has `event` ("new" or "updated") and `at`. Only artifacts still in the index; the first load
+        of an empty index is left out."""
+        for name, value in (("days", days), ("limit", limit)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive whole number")
+        cols = ", ".join(f"a.{c}" for c in self._ROW_COLS)
+        return self._rows(
+            f"""SELECT {cols}, e.event, e.at FROM artifacts a
+                JOIN LATERAL (
+                    SELECT CASE WHEN s.changed_at > s.first_seen THEN 'updated' ELSE 'new' END AS event,
+                           s.changed_at AS at
+                    FROM artifact_seen s
+                    WHERE s.repo = a.repo AND s.kind = a.kind AND s.path = a.path
+                      AND s.changed_at >= now() - make_interval(days => %(days)s::int)
+                      AND NOT (s.initial AND s.changed_at = s.first_seen)) e ON true
+                ORDER BY e.at DESC, a.id LIMIT %(limit)s""", {"days": days, "limit": limit}, ("event", "at"))
+
+    def confirm_guideline(self, issuer: str, subject: str, name: str | None, guideline: str, version: str) -> str:
+        """Record that the person (issuer, subject) confirmed this version of a guideline; returns when (ISO 8601).
+        Confirming the same version again keeps the first time. A person without a row (the sign-in could not record
+        them) gets one, as the admin page's changes do."""
+        issuer, subject, guideline, version = check_confirmation(issuer, subject, guideline, version)
+        with self.pool.connection() as c, c.transaction():
+            c.execute("""INSERT INTO people (issuer, subject, name) VALUES (%s, %s, %s)
+                         ON CONFLICT (issuer, subject) DO NOTHING""", (issuer, subject, _opt_text(name or None)))
+            person = c.execute("SELECT id FROM people WHERE issuer = %s AND subject = %s",
+                               (issuer, subject)).fetchone()[0]
+            c.execute("""INSERT INTO guideline_confirmations (person, guideline, version) VALUES (%s, %s, %s)
+                         ON CONFLICT (person, guideline, version) DO NOTHING""", (person, guideline, version))
+            row = c.execute("""SELECT at FROM guideline_confirmations WHERE person = %s AND guideline = %s
+                               AND version = %s""", (person, guideline, version)).fetchone()
+        return row[0].isoformat()
+
+    def confirmations_of(self, issuer: str, subject: str) -> list[dict]:
+        """What one person confirmed: guideline, version and when, newest first."""
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT g.guideline, g.version, g.at FROM guideline_confirmations g
+                                JOIN people p ON p.id = g.person WHERE p.issuer = %s AND p.subject = %s
+                                ORDER BY g.at DESC, g.id DESC""", (issuer, subject)).fetchall()
+        return [{"guideline": g, "version": v, "at": at.isoformat()} for g, v, at in rows]
+
+    def confirmations(self, limit: int = 10000) -> list[dict]:
+        """Every confirmation, newest first, for an administrator: the person (id, subject, current name and e-mail),
+        guideline, version and when."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive whole number")
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT p.id, p.subject, p.name, p.email, g.guideline, g.version, g.at
+                                FROM guideline_confirmations g JOIN people p ON p.id = g.person
+                                ORDER BY g.at DESC, g.id DESC LIMIT %s""", (limit,)).fetchall()
+        return [{"person": int(i), "subject": s, "name": n or "", "email": e, "guideline": g, "version": v,
+                 "at": at.isoformat()} for i, s, n, e, g, v, at in rows]
 
     # ---------- search ----------
     def skills_named(self, names: list[str]) -> list[dict]:

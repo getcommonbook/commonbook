@@ -17,6 +17,28 @@
   people with a role granted in Commonbook apart, with who granted it and when. Every change is written to the audit trail (`admin_audit`), which the page shows. New routes
   under `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators` and `/admin/api/audit`; see the guide
   section "Users and tokens". The tables are created by the server and by the sync job. `--hash-token` works as before.
+- Portal: web pages for the people of the organisation at `/portal`, generated from git and served by the MCP server
+  over HTTP. Optional, off unless `COMMONBOOK_PORTAL_DIR`, or `COMMONBOOK_PORTAL_URL`, `COMMONBOOK_PORTAL_REPO` and
+  `COMMONBOOK_PORTAL_TOKEN` (a Gitea repository), are set; a partial or invalid setup stops the server at start. Pages:
+  a welcome text with the latest news, "Help, I am new" (a checklist), "How do I connect" (setup commands with this
+  server's address, never a token), guidelines, questions with a filter, news, and search and browse through the
+  index with a detail page per item (owners, link, and the text of a shared skill or MCP server). The content is
+  Markdown with frontmatter in a documented layout; a starter pack ships in `integrations/portal-starter/` and in the
+  image at `/app/portal-starter`. `COMMONBOOK_PORTAL_ACCESS` is `signed-in` (default; needs `COMMONBOOK_OIDC_*`) or
+  `network`. Sign-in with the identity provider now also works without sharing set up when the portal is on: anyone
+  the provider signs in (or, with `COMMONBOOK_PORTAL_MEMBER_GROUPS`, a member of those groups, or a person given the
+  new `member` role on the admin page) gets a member session in its own cookie, `__Host-commonbook-member`, which
+  never reaches the admin API and is checked on each request: removing the person or the role it rests on ends it.
+  Portal sign-ins are recorded in `people` like admin sign-ins. At most 2 portal searches run at once (429 after 5
+  seconds of waiting). The account routes now log a failed store call by the kind of error only, not its message. A signed-in person
+  confirms a version of a guideline; each confirmation (the person, guideline, version hash, time) is stored in the
+  new table `guideline_confirmations` and removed with the person, and a changed guideline asks for a new confirmation. Administrators see them at
+  `/portal/admin/confirmations` and export them as JSON (also with an administrator's token). The sync now records
+  when each indexed item is first loaded and when its content changes (new table `artifact_seen`, no personal data),
+  for the news; the first load into an empty table is not news. Markdown is rendered with raw HTML off and an
+  allow-list of elements; links only to `https:`, `http:`, `mailto:` and within the site; images as their
+  description. Every page has a strict hash-based Content Security Policy with `frame-ancestors 'none'`. New
+  dependency: `markdown-it-py` (MIT, with `mdurl`, MIT). See the guide "The portal".
 - Admin page: administrators can sign in with the organisation's OpenID Connect identity provider (any provider that
   follows the standard, for example authentik, Keycloak or Authelia), instead of pasting a token. Optional, off unless
   `COMMONBOOK_OIDC_ISSUER`, `COMMONBOOK_OIDC_CLIENT_ID`, `COMMONBOOK_OIDC_CLIENT_SECRET`, `COMMONBOOK_PUBLIC_URL` and

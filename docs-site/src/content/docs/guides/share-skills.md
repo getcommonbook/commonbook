@@ -274,7 +274,8 @@ The client secret must be at least 32 characters: Commonbook derives the key tha
 | `COMMONBOOK_OIDC_ALLOW_HTTP` | `true` allows plain `http` for the issuer, its endpoints and the public URL, for a local test only. With an `http` public URL the cookies lose `Secure` and the `__Host-` prefix |
 
 Set the issuer, client id, client secret, public URL and at least one of the two administrator lists, or none of the
-`COMMONBOOK_OIDC_*` variables: a partial setup stops the server at start, and so does sign-in without the share setup.
+`COMMONBOOK_OIDC_*` variables: a partial setup stops the server at start, and so does sign-in without the share setup
+or the [portal](../portal/), which uses the same sign-in for its members.
 As with the other variables, add the ones you use to the `mcp` service's `environment:` in `compose.yaml`.
 
 ### The issuer URL of some providers
@@ -406,9 +407,14 @@ The section **Administrators and why** lists the administrator tokens, groups an
 settings, and the people who are an administrator, with the reason: a group or e-mail address (as at their last
 sign-in) or a role granted in Commonbook, with who granted it and when. People with a granted role are listed apart.
 
-**Remove a person** deletes their record and their roles. The audit trail keeps its entries without their name: they
+**Remove a person** deletes their record, their roles and their [guideline confirmations](../portal/#guidelines-and-confirmations). The audit trail keeps its entries without their name: they
 show "a removed person". Tokens they made stay until someone revokes them. A person who signs in again is recorded
 again. See [What is stored](../production/#what-is-stored) for the data that is kept.
+
+With the [portal](../portal/) on, the page also offers the role **member** (**Give portal access**). It lets a
+person into the portal when `COMMONBOOK_PORTAL_MEMBER_GROUPS` would not; it gives nothing on the admin page. It
+counts from the person's next sign-in; taking it away, or removing the person, ends their portal session at once
+(within 5 seconds in other server processes).
 
 Roles given in Commonbook are a second source next to your identity provider. If your provider manages groups, an
 administrator group there is easier to review and to take away when someone leaves; use the role here when that is

@@ -26,8 +26,10 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
-        c.execute("DROP TABLE IF EXISTS admin_audit, env_token_usage, agent_tokens, person_roles, people CASCADE")
-        c.execute("DROP TABLE IF EXISTS hint_signal_totals, hint_signals, search_totals, searches, events, artifact_terms, "
+        c.execute("DROP TABLE IF EXISTS guideline_confirmations, admin_audit, env_token_usage, agent_tokens, "
+                  "person_roles, people CASCADE")
+        c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_totals, searches, events, "
+                  "artifact_terms, "
                   "artifacts, repos, cb_meta CASCADE")
     s.ensure()
     yield s
@@ -387,3 +389,76 @@ def test_people_roles_and_removal(store):
     assert len(store.audit(1)) == 1
     with pytest.raises(ValueError):
         store.audit(0)
+
+
+# ---------- the portal ----------
+def _load(tmp_path, sha, rows):
+    (tmp_path / "state.json").write_text(json.dumps({"_version": 2, "repos": {"git.example/acme/tools": sha}}))
+    (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_news_leaves_out_the_first_load_and_shows_new_and_updated(store, tmp_path):
+    pdf = _row("skill", "skills/pdf-invoices", "pdf-invoices", "Extract totals from PDF invoices.")
+    backup = _row("tool", "scripts/backup.sh", "backup.sh", "Back up Postgres volumes.")
+    _load(tmp_path, "a" * 40, [pdf, backup])
+    store.sync(tmp_path)
+    assert store.news() == []  # the first load into an empty index is no news
+
+    jira = _row("mcp", "mcp/jira", "jira-mcp", "Read and create Jira tickets.")
+    _load(tmp_path, "b" * 40, [{**pdf, "summary": "Extract totals and VAT from PDF invoices."}, backup, jira])
+    store.sync(tmp_path)
+    news = {(n["path"], n["event"]) for n in store.news()}
+    assert news == {("skills/pdf-invoices", "updated"), ("mcp/jira", "new")}  # backup.sh did not change
+    assert all(isinstance(n["at"], str) and n["owners"] == ["@team-a"] for n in store.news())
+
+    with store.pool.connection() as c:
+        c.execute("UPDATE artifact_seen SET first_seen = first_seen - interval '40 days', "
+                  "changed_at = changed_at - interval '40 days'")
+    assert store.news(days=30) == [] and len(store.news(days=60)) == 2
+    assert len(store.news(days=60, limit=1)) == 1
+    for bad in (0, -1, True, "30"):
+        with pytest.raises(ValueError):
+            store.news(days=bad)
+
+    _load(tmp_path, "c" * 40, [backup])  # jira and the pdf skill leave the index: not in the news
+    store.sync(tmp_path)
+    assert store.news(days=60) == []
+
+
+def test_browse_and_artifact(store, tmp_path):
+    _load(tmp_path, "a" * 40, [_row("skill", "skills/b", "Beta", "b"), _row("tool", "t/a", "alpha", "a"),
+                               _row("skill", "skills/c", "gamma", "c")])
+    store.sync(tmp_path)
+    assert [r["name"] for r in store.browse()] == ["alpha", "Beta", "gamma"]
+    assert [r["name"] for r in store.browse(["skill"], offset=1, limit=5)] == ["gamma"]
+    one = store.artifact("git.example/acme/tools", "tool", "t/a")
+    assert one["name"] == "alpha" and "body" not in one and isinstance(one["last_commit"], str)
+    assert store.artifact("git.example/acme/tools", "skill", "t/a") is None
+    with pytest.raises(ValueError):
+        store.browse(offset=-1)
+
+
+def test_guideline_confirmations_keep_the_first_time_per_version(store):
+    # u-1 signed in (a people row); u-2 did not get one, so confirming adds it.
+    one = store.record_sign_in(ISSUER, "u-1", "Ann Example", "ann@example.org", True, "")
+    first = store.confirm_guideline(ISSUER, "u-1", "ignored: the row has a name", "working-with-ai", "v1")
+    assert store.confirm_guideline(ISSUER, "u-1", "Ann Example", "working-with-ai", "v1") == first
+    store.confirm_guideline(ISSUER, "u-1", "Ann Example", "working-with-ai", "v2")
+    store.confirm_guideline(ISSUER, "u-2", "Bo\x00b", "data-and-secrets", "v1")
+    store.confirm_guideline("https://other.example", "u-1", "", "data-and-secrets", "v1")  # another person
+    mine = store.confirmations_of(ISSUER, "u-1")
+    assert [(m["guideline"], m["version"]) for m in mine] == [("working-with-ai", "v2"), ("working-with-ai", "v1")]
+    assert mine[1]["at"] == first
+    every = store.confirmations()
+    assert len(every) == 4 and {e["subject"] for e in every} == {"u-1", "u-2"}
+    assert {e["name"] for e in every if e["person"] == one} == {"Ann Example"}
+    assert {e["name"] for e in every if e["subject"] == "u-2"} == {"Bob"}  # control characters removed
+    assert len(store.confirmations(limit=1)) == 1
+    for bad in (("", "u", "n", "g", "v"), (ISSUER, "", "n", "g", "v"), (ISSUER, "u", "n", "g", "x" * 256),
+                (ISSUER, "u", "n", "g\n", "v"), (ISSUER, None, "n", "g", "v")):
+        with pytest.raises(ValueError):
+            store.confirm_guideline(*bad)
+    store.ensure_portal_tables()  # harmless when they exist
+    assert store.forget_person(one, ALICE) is True  # removing the person on the admin page removes their confirmations
+    assert store.confirmations_of(ISSUER, "u-1") == [] and len(store.confirmations()) == 2
+    assert store.set_role(store.list_people()[0]["id"], "member", True, ALICE) is True  # the portal's role

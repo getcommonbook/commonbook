@@ -8,8 +8,10 @@ The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other
    `/mcp`, `/hint`, `/signal`, `/skills/compare`, `/healthz` and `/metrics` to port 8080. When you set up
    [skill sharing](../share-skills/), also proxy `/admin` and everything under `/admin/` (the page's API and, with
    [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider), `/admin/login`,
-   `/admin/callback`, `/admin/logout` and `/admin/api/me`). Pass the `Origin` header through unchanged, and set
-   `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
+   `/admin/callback`, `/admin/logout` and `/admin/api/me`). When you set up the [portal](../portal/), also proxy
+   `/portal` and everything under `/portal/`, and `/admin/callback` when people sign in to it. Pass the `Host` and
+   `Origin` headers through unchanged, and set `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
+   Keep the security headers the portal sends; a proxy that adds its own `Content-Security-Policy` must not loosen it.
 
    **The proxy's own access log records `/admin/callback?code=…&state=…`.** Commonbook hides that query in its own
    log, but a proxy logs the full request line. The code is single-use and only works with the browser's PKCE
@@ -109,6 +111,8 @@ Everything lives in your own Postgres. Nothing is sent anywhere else.
 | Eval runs | the scores and cases of the retrieval eval | kept |
 | People (`people`) | for everyone who signed in with the identity provider: the issuer and subject (`sub`), the name and e-mail address the provider gave, whether the e-mail address is verified, whether the provider's groups or e-mail list made them an administrator, first and last sign-in. Only with [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider) | until an administrator removes the person |
 | Roles (`person_roles`) | the roles given in Commonbook, with when and by whom | until taken away, or the person is removed |
+| Guideline confirmations (`guideline_confirmations`) | with the [portal](../portal/): per person who confirmed a guideline, its id, the version (a hash) and when | until the person is removed |
+| First seen and changed (`artifact_seen`) | with the portal: per indexed item a hash of its content and when it was first loaded and last changed, for the news. No personal data | kept |
 | Agent tokens made on the admin page (`agent_tokens`) | the name, the sha256 of the token (never the token), when and by whom it was made and revoked, when it was last used | kept, also after revocation, for the list and the audit |
 | Use of environment tokens (`env_token_usage`) | per token name, when it was last used | kept |
 | Audit (`admin_audit`) | each token made or revoked, role given or taken away and person removed: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
@@ -123,7 +127,7 @@ logs go (for example Docker's logging driver and its rotation, or your log colle
 ### Remove a person
 
 On the admin page, under **People and roles**, choose **Remove person** next to them and confirm. This deletes their
-record and roles; the audit keeps its entries, without their name or e-mail address. The same through the API:
+record, roles and guideline confirmations; the audit keeps its entries, without their name or e-mail address. The same through the API:
 `POST /admin/api/people/<id>/forget` (see [Tokens, people and the audit](../../reference/mcp/#tokens-people-and-the-audit)).
 Someone who signs in again is recorded again: to keep a person out, take them out of the client at your identity
 provider. Searches and outcomes are recorded per agent token, not per person, so they are not part of this; tokens the

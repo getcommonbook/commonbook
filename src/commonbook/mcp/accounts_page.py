@@ -357,9 +357,11 @@ SCRIPT: str = r"""
   // ----- people -----
   function loadPeople() { fetchInto(PEOPLE, acc.people, renderPeople); }
 
-  function hasAdminRole(person) {
-    return Array.isArray(person.roles) && person.roles.indexOf("admin") >= 0;
+  function hasRole(person, role) {
+    return Array.isArray(person.roles) && person.roles.indexOf(role) >= 0;
   }
+
+  function hasAdminRole(person) { return hasRole(person, "admin"); }
 
   // "role granted in Commonbook by <who> on <date>", from {by, at}; such a role outlasts removal from a group.
   function grantText(grant) {
@@ -367,9 +369,11 @@ SCRIPT: str = r"""
     return "role granted in Commonbook by " + by + " on " + dateOr(grant && grant.at, "an unknown date");
   }
 
-  function adminGrant(person) {
-    return person.granted && typeof person.granted === "object" ? person.granted.admin : null;
+  function roleGrant(person, role) {
+    return person.granted && typeof person.granted === "object" ? person.granted[role] : null;
   }
+
+  function adminGrant(person) { return roleGrant(person, "admin"); }
 
   function adminReasons(person) {
     var why = [];
@@ -389,7 +393,9 @@ SCRIPT: str = r"""
       target.appendChild(make("p", "hint", "Sign-in with an identity provider is not set up, so nobody signs in here."));
     }
     var people = Array.isArray(body.people) ? body.people : [];
-    var t = table("People who signed in", ["Name", "E-mail", "Last sign-in", "Administrator", "Action"]);
+    acc.portal = body.portal === true;  // the portal is on: show its member role too
+    var t = table("People who signed in", ["Name", "E-mail", "Last sign-in", "Administrator"]
+      .concat(acc.portal ? ["Portal member role"] : [], ["Action"]));
     people.forEach(function (person) {
       if (!person || typeof person.id !== "number") { return; }
       var row = make("tr", "");
@@ -399,6 +405,9 @@ SCRIPT: str = r"""
       cell(row, dateOr(person.last_sign_in, "-"));
       var reasons = cell(row, adminReasons(person));
       if (hasAdminRole(person)) { reasons.className = "granted"; }
+      if (acc.portal) {
+        cell(row, hasRole(person, "member") ? "yes, " + grantText(roleGrant(person, "member")) : "no");
+      }
       offerPerson(cell(row, ""), person);
       t.body.appendChild(row);
     });
@@ -422,9 +431,21 @@ SCRIPT: str = r"""
       yes: "Yes, take it away",
       done: function (name) { return name + " no longer has the administrator role."; }
     },
+    grantMember: {
+      path: "/grant", body: { role: "member" }, label: "Give portal access", className: "",
+      question: function (name) { return "Let " + name + " into the portal, also outside its member groups?"; },
+      yes: "Yes, give access",
+      done: function (name) { return name + " can use the portal from their next sign-in."; }
+    },
+    revokeMember: {
+      path: "/revoke", body: { role: "member" }, label: "Take away portal access", className: "danger",
+      question: function (name) { return "Take the portal member role away from " + name + "? It counts from their next sign-in."; },
+      yes: "Yes, take it away",
+      done: function (name) { return name + " no longer has the portal member role."; }
+    },
     forget: {
       path: "/forget", body: {}, label: "Remove person", className: "danger",
-      question: function (name) { return "Remove " + name + " from Commonbook? Name, e-mail address and roles are deleted. They are added again when they sign in."; },
+      question: function (name) { return "Remove " + name + " from Commonbook? Name, e-mail address, roles and guideline confirmations are deleted. They are added again when they sign in."; },
       yes: "Yes, remove",
       done: function (name) { return name + " was removed."; }
     }
@@ -438,7 +459,9 @@ SCRIPT: str = r"""
     }
     var name = personName(person);
     var box = make("div", "actions");
-    [hasAdminRole(person) ? "revoke" : "grant", "forget"].forEach(function (kind) {
+    var kinds = [hasAdminRole(person) ? "revoke" : "grant"];
+    if (acc.portal) { kinds.push(hasRole(person, "member") ? "revokeMember" : "grantMember"); }
+    kinds.concat(["forget"]).forEach(function (kind) {
       var spec = PERSON_CHANGES[kind];
       var choice = button(spec.label, spec.className, spec.label + ": " + name);
       choice.addEventListener("click", function () { confirmPerson(action, person, kind); });
