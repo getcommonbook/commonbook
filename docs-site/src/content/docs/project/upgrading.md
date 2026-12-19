@@ -2,6 +2,27 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## To pgvector 1.0
+
+The `postgres` image moves from pgvector 0.8.7 to 1.0.0. Your data stays, but the new image is built on Debian 13,
+which ships a newer C library, and the extension inside the database is not updated by a new image. After you pull
+and start the new image, PostgreSQL logs `database "commonbook" has a collation version mismatch` on every
+connection until you run this once:
+
+```sh
+docker compose exec postgres psql -U commonbook -d commonbook \
+  -c 'ALTER EXTENSION vector UPDATE' \
+  -c 'REINDEX DATABASE commonbook' \
+  -c 'ALTER DATABASE commonbook REFRESH COLLATION VERSION' \
+  -c 'ALTER DATABASE postgres REFRESH COLLATION VERSION' \
+  -c 'ALTER DATABASE template1 REFRESH COLLATION VERSION'
+```
+
+The reindex rebuilds the indexes on text columns, whose sort order can differ between the two C libraries. Searches
+wait while it runs; on a small index that is seconds. Commonbook's own queries use no HNSW or IVFFlat index, so the
+changed defaults in [pgvector 1.0](https://github.com/pgvector/pgvector#10) do not affect them. A new install needs
+none of this.
+
 ## Reuse signals
 
 Run `integrations/claude-code/install.sh` again on every machine with the hook: it installs the new hook script and
