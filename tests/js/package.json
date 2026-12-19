@@ -1,0 +1,12 @@
+{
+  "name": "commonbook-admin-page-tests",
+  "private": true,
+  "description": "Behaviour tests of the admin page in jsdom, run with bun test (no npm).",
+  "license": "AGPL-3.0-or-later",
+  "devDependencies": {
+    "license-checker-rseidelsohn": "5.0.1"
+  },
+  "dependencies": {
+    "jsdom": "26.1.0"
+  }
+}

@@ -227,8 +227,16 @@ administrator's token, for example:
 curl -H "Authorization: Bearer $TOKEN" https://commonbook.example/portal/admin/confirmations.json
 ```
 
-In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so a
-spreadsheet shows a name such as `=HYPERLINK(...)` as text instead of running it.
+In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return, a line feed or a full-width
+`＝` `＋` `－` `＠` (also after leading spaces) gets a `'` in front, so a spreadsheet shows a name such as
+`=HYPERLINK(...)` as text instead of running it.
+
+The [admin page](../share-skills/#guideline-confirmations) adds counts per guideline and version, and lists the
+people who have not confirmed the current version (or any other group) on request, with a CSV export. Both pages count
+with the same code (`src/commonbook/confirmations.py`), so their numbers are always the same: only people who signed
+in at least once through this server's identity provider, from the newest 10000 confirmations (with a warning, and no
+CSV, when there are more). With skill sharing on, this page and `/portal/admin` link to the admin page, and the admin
+page's **Portal administration** link comes back here.
 
 ## Search, browse and news
 

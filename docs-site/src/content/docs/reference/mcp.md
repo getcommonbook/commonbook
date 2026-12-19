@@ -175,7 +175,7 @@ session cookie and the page sends no token.
 
 | Route | What |
 |---|---|
-| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on. Nothing else |
+| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on, and `"portal": true` when the [portal](../../guides/portal/) is on too (the page then links to it and shows the guideline confirmations). Nothing else |
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
@@ -252,6 +252,23 @@ again after 5 seconds. A revocation takes effect at once in the process that han
 others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
 role) until it can. Environment tokens never wait for the database. Each change is logged as
 `accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
+
+#### Guideline confirmations
+
+With the [portal](../../guides/portal/) on as well, the admin page shows who confirmed which
+[guideline](../../guides/portal/#guidelines-and-confirmations). Same sign-in as above; these routes only read, so they
+need no `Origin`. Without the portal they answer 404.
+
+| Route | What |
+|---|---|
+| `GET /admin/api/confirmations` | counts only, no names: `{"people_known", "limited", "rows_max", "guidelines": [...]}`. Each guideline (the portal's current ones) has `id`, `title`, `version` (the current hash), `current`, `older` and `open` (how many known people confirmed the current version, only an older one, or none), `missing` (`older` plus `open`: everyone without the current version, the portal's "not confirmed yet") and `versions` (per confirmed version: `version`, `current`, `people`). `people_known` is the number of people who signed in at least once at the configured issuer; someone who never signed in is unknown to Commonbook and not counted. `limited` is `true` when there are more than `rows_max` (10000) confirmations, so the counts rest on the newest ones only. The counting is the same as on `/portal/admin/confirmations` (`commonbook.confirmations`) |
+| `GET /admin/api/confirmations?guideline=<id>` | the same, plus `guideline` (`id`, `title`, `version`) and `people`: every known person with `name`, `email`, `state` (`current`, `older`, `open`), `version` (the version they confirmed last, or `null`) and `at`, people who did not confirm the current version first. 404 for a guideline the portal does not have |
+| `GET /admin/api/confirmations.csv?guideline=<id>&state=<state>` | that list as CSV (`text/csv; charset=utf-8`, `Content-Disposition: attachment`), `state` one of `current`, `older`, `open`, `missing` (older or none) or `all` (default). Columns: `guideline`, `guideline_title`, `current_version`, `name`, `email`, `state`, `confirmed_version`, `confirmed_at`. A cell that starts, after any leading spaces, with `=`, `+`, `-`, `@`, a tab, a carriage return, a line feed or a full-width `＝` `＋` `－` `＠` gets a leading `'`, so a spreadsheet shows it as text ([OWASP: CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection)). 409 when there are more than 10000 confirmations (`limited`): the file could call an early confirmer not confirmed, so it is refused |
+
+400 for a `guideline` or `state` that does not follow these rules; 401 and 403 as above; 503 when the database or the
+portal's content cannot be read. Each list of names and each export is logged as
+`confirmations: admin=<name> via=token|oidc listed people guideline=<id> (<n>)` or `... exported people ...`.
+`/portal/admin/confirmations` and its exports count with the same code, so both pages show the same numbers.
 
 #### Sign-in with an identity provider
 

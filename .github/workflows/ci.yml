@@ -24,6 +24,20 @@ jobs:
           # GitHub runs the job on the host (service on localhost); Gitea/act runs it in a container (service by name).
           h=127.0.0.1; getent hosts postgres >/dev/null && h=postgres
           COMMONBOOK_TEST_DSN="host=$h port=5432 dbname=cbtest user=cb password=cb" uv run --locked --extra server pytest -q -rs
+  admin-page-behaviour:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.13.13" }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: "1.4.5" }
+      - name: Admin page behaviour in jsdom (bun test, no npm)
+        run: |
+          uv sync --locked --extra server
+          uv run --locked --extra server python -m commonbook.mcp.admin_page > tests/js/admin.html
+          cd tests/js && bun install --frozen-lockfile && bun test
   no-enterprise-code:
     runs-on: ubuntu-latest
     steps:
@@ -59,6 +73,15 @@ jobs:
           bun install --frozen-lockfile
           bun x license-checker-rseidelsohn@5.0.1 --production --summary \
             --onlyAllow "MIT;ISC;BSD-2-Clause;BSD-3-Clause;Apache-2.0;BlueOak-1.0.0;OFL-1.1;MPL-2.0;CC0-1.0;LGPL-3.0-or-later"
+      - name: Dependency license check (tests/js, jsdom for the admin page tests)
+        # Test-only: jsdom (the one dependency) and its tree, never shipped. The checker is a devDependency, pinned with
+        # hashes in tests/js/bun.lock; bunx without a version runs that local copy (Bun docs, bunx: "checks for a locally
+        # installed package first"; with a version it would not use it). --production leaves the checker's own tree out.
+        working-directory: tests/js
+        run: |
+          bun install --frozen-lockfile
+          bun x license-checker-rseidelsohn --production --excludePrivatePackages --summary \
+            --onlyAllow "MIT;MIT-0;ISC;BSD-2-Clause;BSD-3-Clause;Apache-2.0"
   image-scan:
     runs-on: ubuntu-latest
     permissions:
@@ -73,13 +96,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      # SBOM of the source, from the lockfiles only (uv.lock, docs-site/bun.lock), taken before the image build and
+      # SBOM of the source, from the lockfiles only (uv.lock, docs-site/bun.lock, tests/js/bun.lock), taken before the image build and
       # before any install step so no build-time node_modules or .venv can leak in. Only the lockfiles and the
       # manifests are copied into the Syft container (docker cp: on a Gitea runner the job's working directory is not a host path).
       - name: SBOM of the source (Syft, lockfiles only)
         run: |
           mkdir -p sbom stage
-          cp --parents pyproject.toml uv.lock docs-site/package.json docs-site/bun.lock stage/
+          cp --parents pyproject.toml uv.lock docs-site/package.json docs-site/bun.lock tests/js/package.json tests/js/bun.lock stage/
           cid=$(docker create "$SYFT_IMAGE" scan dir:/src --source-name commonbook-source --source-version "$GITHUB_SHA" -o cyclonedx-json@1.6)
           trap 'docker rm -f "$cid" >/dev/null' EXIT
           docker cp stage "$cid:/src"

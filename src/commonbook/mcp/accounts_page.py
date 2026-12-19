@@ -1,82 +1,136 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The admin page's sections for tokens, people, administrators and the audit (accounts.py).
+"""The admin page's sections for tokens, people, guideline confirmations, administrators and the audit (accounts.py,
+confirmations.py).
 
 admin_page.py puts these three parts into its one style element, its main element and its one script, so the page
 keeps exactly one inline style and one inline script, both hashed in the Content-Security-Policy. The script part runs
-inside the page's own function and uses its helpers (request, handleAuth, make, formatDate, errorText, addList, config).
-Server text goes into the page with textContent only. A new token is shown once, in a read-only field, until the
-administrator presses "Done, hide it"; it is never stored in the browser.
+inside the page's own function and uses its helpers (request, handleAuth, make, formatDate, timeNode, errorText,
+addList, askConfirm, setBusy, isBusy, focusable, setCount, config). Server text goes into the page with textContent
+only. A new token is shown once, in a read-only field, until the administrator presses "Done, hide it"; it is never
+stored in the browser. Tables turn into stacked cards on a narrow screen (data-label on every cell, see table.cards in commonbook.ui and ADMIN_STYLE).
+
+The guideline confirmations section shows only with the portal on (config.portal). It shows counts per guideline;
+names only after the administrator picks a guideline and a state and asks for them, and the CSV export of that list.
 """
+
+from ..ui import icon
 
 STYLE: str = r"""
-.accounts { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
-input[type="text"] {
-  font: inherit;
-  width: 100%;
-  max-width: 28rem;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--fg);
-}
-input.secret { max-width: 100%; font: 0.95rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.warning { color: var(--warn); font-weight: 700; }
-.table-wrap { overflow-x: auto; margin: 0.5rem 0 1rem; }
-table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
-caption { text-align: left; font-weight: 600; padding: 0 0 0.25rem; }
-th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere; }
-td .actions { margin-top: 0; }
-.granted { color: var(--warn); font-weight: 700; }
+.secret,input.secret{font-family:var(--mono);font-size:var(--t-s)}
+.once{background:var(--sun);border-radius:var(--r-card);padding:var(--s5);margin-block:var(--s4);display:grid;gap:var(--s3)}
+.once h3{margin:0;font-size:var(--t-l)}
+.once .warning{margin:0}
+.warning{color:var(--sun-ink);font-weight:700}
+.table-wrap{overflow-x:auto;margin-block:var(--s2) var(--s4);border:0;border-radius:0}  /* cards draw their own borders */
+.ro{color:var(--ink-2);font-style:italic;font-size:var(--t-s);overflow-wrap:anywhere}
+.granted { color: var(--sun-ink); font-weight: 700; }
+.more{display:inline-block}
+.more>summary{cursor:pointer;display:inline-flex;align-items:center;min-block-size:40px;padding:.35rem .9rem;border-radius:10px;
+  border:2px solid var(--line);font-weight:700;font-size:var(--t-s);color:var(--ink)}
+.more[open]>summary{margin-block-end:var(--s2)}
+.filter{display:flex;flex-wrap:wrap;gap:var(--s3);align-items:end;margin-block:var(--s3)}
+.filter>div{flex:1 1 14rem;min-inline-size:0}
+.filter select{inline-size:100%}
+.filter>div.narrow{flex:0 1 auto}
+.counts{font-weight:700}
 """
 
+_KEY, _USERS, _BOOK, _SHIELD, _LIST = (icon(name) for name in ("key", "users", "book", "shield", "list"))
+
 SECTIONS: str = r"""
-  <section id="tokens-view" class="accounts" aria-labelledby="tokens-title" hidden>
-    <h2 id="tokens-title">Agent tokens</h2>
-    <p class="hint">Agents connect with a token. Tokens from the environment are shown but can only be changed where
-      they are defined. Last use is written about once a minute.</p>
+  <section id="tokens-view" class="section" aria-labelledby="tokens-title" hidden>
+    <h2 id="tokens-title">""" + _KEY + r"""Agent tokens</h2>
+    <p class="hint">Agents connect with a token. Members do not make their own: create one here for each agent and
+      give it to its owner. Tokens from the environment are shown but can only be changed where they are defined. Last
+      use is written about once a minute.</p>
     <form id="token-form" autocomplete="off" hidden>
-      <label for="token-name">Name of the agent for a new token</label>
+      <label class="lab" for="token-name">Name of the agent for a new token</label>
       <p class="hint" id="token-name-hint">1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit.</p>
-      <input type="text" id="token-name" name="token-name" autocomplete="off" spellcheck="false" maxlength="64"
-        aria-describedby="token-name-hint" required>
-      <div class="bar"><button type="submit" class="primary" id="token-create">Create token</button></div>
+      <div class="addr">
+        <input type="text" id="token-name" name="token-name" autocomplete="off" spellcheck="false" maxlength="64"
+          aria-describedby="token-name-hint" required>
+        <button type="submit" class="btn" id="token-create">Create token</button>
+      </div>
     </form>
-    <div id="new-token" class="card" hidden></div>
+    <div id="new-token" class="once" hidden></div>
     <p class="status" id="tokens-status" role="status" aria-live="polite" tabindex="-1"></p>
     <div id="tokens"></div>
   </section>
-  <section id="people-view" class="accounts" aria-labelledby="people-title" hidden>
-    <h2 id="people-title">People and roles</h2>
+  <section id="people-view" class="section" aria-labelledby="people-title" hidden>
+    <h2 id="people-title">""" + _USERS + r"""People and roles</h2>
     <p class="hint">Everyone who signed in with the identity provider at least once. Administrators by group or e-mail
       address come from the settings and stay administrators whatever you do here.</p>
+    <div class="filter" id="people-filter-box" hidden>
+      <div><label class="lab" for="people-filter">Filter by name or e-mail</label>
+        <input type="search" id="people-filter" name="people-filter" autocomplete="off" spellcheck="false"
+          aria-describedby="people-shown"></div>
+    </div>
+    <p class="hint" id="people-shown" role="status"></p>
     <p class="status" id="people-status" role="status" aria-live="polite" tabindex="-1"></p>
     <div id="people"></div>
   </section>
-  <section id="admins-view" class="accounts" aria-labelledby="admins-title" hidden>
-    <h2 id="admins-title">Administrators and why</h2>
+  <section id="confirmations-view" class="section" aria-labelledby="confirmations-title" hidden>
+    <h2 id="confirmations-title">""" + _BOOK + r"""Guideline confirmations</h2>
+    <p class="hint">Who confirmed which version of each guideline in the portal. Commonbook only knows people who
+      signed in at least once: someone who never signed in is unknown here and is not counted.</p>
+    <p class="hint" id="confirm-portal"></p>
+    <div id="confirmations"></div>
+    <form id="confirm-filter" class="filter" hidden>
+      <div><label class="lab" for="confirm-guideline">Guideline</label>
+        <select id="confirm-guideline" name="confirm-guideline"></select></div>
+      <div><label class="lab" for="confirm-state">People who</label>
+        <select id="confirm-state" name="confirm-state">
+          <option value="missing">have not confirmed the current version</option>
+          <option value="older">confirmed an older version only</option>
+          <option value="open">confirmed no version</option>
+          <option value="current">confirmed the current version</option>
+          <option value="all">any of these</option>
+        </select></div>
+      <div class="narrow"><button type="submit" class="btn soft" id="confirm-show">Show names</button></div>
+    </form>
+    <p class="status" id="confirmations-status" role="status" aria-live="polite" tabindex="-1"></p>
+    <div id="confirmation-people"></div>
+  </section>
+  <section id="admins-view" class="section" aria-labelledby="admins-title" hidden>
+    <h2 id="admins-title">""" + _SHIELD + r"""Administrators and why</h2>
     <div id="admins"></div>
   </section>
-  <section id="audit-view" class="accounts" aria-labelledby="audit-title" hidden>
-    <h2 id="audit-title">Audit trail</h2>
+  <section id="audit-view" class="section" aria-labelledby="audit-title" hidden>
+    <h2 id="audit-title">""" + _LIST + r"""Audit trail</h2>
     <p class="hint">Every token created or revoked and every role given or taken away, newest first.</p>
+    <div class="filter" id="audit-filter-box" hidden>
+      <div><label class="lab" for="audit-filter">Show</label>
+        <select id="audit-filter" name="audit-filter">
+          <option value="">All changes</option>
+          <option value="token_create">Created token</option>
+          <option value="token_revoke">Revoked token</option>
+          <option value="role_grant">Gave role</option>
+          <option value="role_revoke">Took away role</option>
+          <option value="person_forget">Removed person</option>
+        </select></div>
+    </div>
+    <p class="hint" id="audit-shown" role="status"></p>
     <div id="audit"></div>
   </section>
 """
 
 SCRIPT: str = r"""
-  // ---------- tokens, people, administrators and the audit ----------
+  // ---------- tokens, people, guideline confirmations, administrators and the audit ----------
   var TOKENS = "/admin/api/tokens";
   var PEOPLE = "/admin/api/people";
+  var CONFIRMATIONS = "/admin/api/confirmations";
   var ADMINISTRATORS = "/admin/api/administrators";
   var AUDIT = "/admin/api/audit";
+  var AUDIT_LIMIT = 100;  // what /admin/api/audit answers without a limit (accounts.AUDIT_DEFAULT)
   var NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
   var accountsSerial = 0;
+  var tableSerial = 0;
 
   var acc = {
     views: ["tokens-view", "people-view", "admins-view", "audit-view"].map(function (id) {
+      return document.getElementById(id);
+    }),
+    navItems: ["nav-tokens", "nav-people", "nav-admins", "nav-audit"].map(function (id) {
       return document.getElementById(id);
     }),
     form: document.getElementById("token-form"),
@@ -85,9 +139,24 @@ SCRIPT: str = r"""
     created: document.getElementById("new-token"),
     tokensStatus: document.getElementById("tokens-status"),
     tokens: document.getElementById("tokens"),
+    peopleFilterBox: document.getElementById("people-filter-box"),
+    peopleFilter: document.getElementById("people-filter"),
+    peopleShown: document.getElementById("people-shown"),
     peopleStatus: document.getElementById("people-status"),
     people: document.getElementById("people"),
+    confView: document.getElementById("confirmations-view"),
+    confNav: document.getElementById("nav-confirmations"),
+    conf: document.getElementById("confirmations"),
+    confForm: document.getElementById("confirm-filter"),
+    confGuideline: document.getElementById("confirm-guideline"),
+    confState: document.getElementById("confirm-state"),
+    confShow: document.getElementById("confirm-show"),
+    confStatus: document.getElementById("confirmations-status"),
+    confPeople: document.getElementById("confirmation-people"),
     admins: document.getElementById("admins"),
+    auditFilterBox: document.getElementById("audit-filter-box"),
+    auditFilter: document.getElementById("audit-filter"),
+    auditShown: document.getElementById("audit-shown"),
     audit: document.getElementById("audit")
   };
 
@@ -103,75 +172,138 @@ SCRIPT: str = r"""
     return node;
   }
 
+  // Leaving the page while a new token is shown loses it for good: the browser asks first (where it supports it).
+  function keepNewToken(event) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
   function clearNewToken() {
     acc.created.textContent = "";
     acc.created.hidden = true;
+    window.removeEventListener("beforeunload", keepNewToken);
   }
 
   function clearAccounts() {
     accountsSerial++;
-    acc.views.forEach(function (view) { view.hidden = true; });
+    acc.views.concat([acc.confView]).forEach(function (view) { view.hidden = true; });
+    acc.navItems.concat([acc.confNav]).forEach(function (item) { item.hidden = true; });
     clearNewToken();
-    [acc.tokens, acc.people, acc.admins, acc.audit].forEach(function (node) { node.textContent = ""; });
-    note(acc.tokensStatus, "", "");
-    note(acc.peopleStatus, "", "");
+    [acc.tokens, acc.people, acc.conf, acc.confPeople, acc.admins, acc.audit].forEach(function (node) {
+      node.textContent = "";
+    });
+    [acc.tokensStatus, acc.peopleStatus, acc.confStatus].forEach(function (node) { note(node, "", ""); });
+    acc.peopleShown.textContent = "";
+    acc.auditShown.textContent = "";
+    acc.peopleFilter.value = "";
+    acc.auditFilter.value = "";
+    acc.peopleFilterBox.hidden = true;
+    acc.auditFilterBox.hidden = true;
+    acc.confForm.hidden = true;
+    setCount("tokens", null);
+    setCount("people", null);
   }
 
   function loadAccounts() {
     if (!config.accounts) { clearAccounts(); return; }
     accountsSerial++;
     acc.views.forEach(function (view) { view.hidden = false; });
+    acc.navItems.forEach(function (item) { item.hidden = false; });
+    acc.confView.hidden = !config.portal;
+    acc.confNav.hidden = !config.portal;
     loadTokens();
     loadPeople();
+    if (config.portal) { loadConfirmations(); }
     loadAdmins();
     loadAudit();
   }
 
+  // A table that becomes stacked cards on a narrow screen: `headers` are the column names, and each cell gets its
+  // column name as data-label. The scroll region is named by the caption. The explicit roles keep the table a table
+  // for assistive technology when the narrow layout changes its CSS display.
   function table(caption, headers) {
+    var captionId = "table-caption-" + String(++tableSerial);
     var wrap = make("div", "table-wrap");
     wrap.setAttribute("role", "region");
-    wrap.setAttribute("aria-label", caption);
+    wrap.setAttribute("aria-labelledby", captionId);
     wrap.tabIndex = 0;
-    var node = make("table", "");
-    node.appendChild(make("caption", "", caption));
+    var node = make("table", "cards");
+    node.setAttribute("role", "table");
+    var cap = make("caption", "", caption);
+    cap.id = captionId;
+    node.appendChild(cap);
     var head = make("thead", "");
+    head.setAttribute("role", "rowgroup");
     var row = make("tr", "");
+    row.setAttribute("role", "row");
     headers.forEach(function (text) {
       var th = make("th", "", text);
       th.scope = "col";
+      th.setAttribute("role", "columnheader");
       row.appendChild(th);
     });
     head.appendChild(row);
     node.appendChild(head);
     var body = make("tbody", "");
+    body.setAttribute("role", "rowgroup");
     node.appendChild(body);
     wrap.appendChild(node);
-    return { wrap: wrap, body: body };
+    return { wrap: wrap, body: body, headers: headers };
+  }
+
+  function newRow() {
+    var row = make("tr", "");
+    row.setAttribute("role", "row");
+    return row;
+  }
+
+  function label(row, node) {
+    var name = row.parentTable ? row.parentTable.headers[row.children.length] : "";
+    if (name) { node.setAttribute("data-label", name); }
   }
 
   function rowHead(row, text) {
-    var th = make("th", "", text);
+    var th = make("th", /\S{18}/.test(text) ? "brk" : "", text);
     th.scope = "row";
+    th.setAttribute("role", "rowheader");
+    label(row, th);
     row.appendChild(th);
+    return th;
   }
 
   function cell(row, text) {
-    var td = make("td", "", text);
+    var td = make("td", /\S{18}/.test(text) ? "brk" : "", text);  // a long address or name may break anywhere
+    td.setAttribute("role", "cell");
+    label(row, td);
     row.appendChild(td);
     return td;
+  }
+
+  function timeCell(row, value, otherwise) {
+    var td = cell(row, "");
+    td.appendChild(timeNode(value, otherwise));
+    return td;
+  }
+
+  function rowOf(t) {
+    var row = newRow();
+    row.parentTable = t;
+    return row;
   }
 
   function dateOr(value, otherwise) {
     return typeof value === "string" && value ? formatDate(value) : otherwise;
   }
 
-  // GET one account route into `target`; `render(body, target)` fills it.
+  // GET one account route into `target`; `render(body, target)` fills it. The target is marked busy meanwhile.
   function fetchInto(path, target, render) {
     var serial = accountsSerial;
     target.textContent = "";
+    target.setAttribute("aria-busy", "true");
     target.appendChild(make("p", "hint", "Loading..."));
     request("GET", path).then(function (result) {
       if (serial !== accountsSerial) { return; }
+      target.removeAttribute("aria-busy");
       if (handleAuth(result.status, result.body)) { return; }
       target.textContent = "";
       if (result.status !== 200 || !result.body || typeof result.body !== "object") {
@@ -181,6 +313,7 @@ SCRIPT: str = r"""
       render(result.body, target);
     }, function (err) {
       if (serial !== accountsSerial) { return; }
+      target.removeAttribute("aria-busy");
       target.textContent = "";
       target.appendChild(make("p", "error", err.message));
     });
@@ -204,70 +337,65 @@ SCRIPT: str = r"""
     }
     var tokens = Array.isArray(body.tokens) ? body.tokens : [];
     var t = table("Agent tokens", ["Name", "Defined in", "Created", "Last used", "State", "Action"]);
+    var active = 0;
     tokens.forEach(function (token) {
       if (!token || typeof token.name !== "string") { return; }
       var env = token.source === "environment";
-      var row = make("tr", "");
+      if (!token.revoked_at && token.ignored !== true) { active++; }
+      var row = rowOf(t);
       rowHead(row, token.name);
       cell(row, env ? "Environment: " + String(token.defined_in) : "Commonbook");
-      cell(row, env ? "-" : dateOr(token.created_at, "-") + (token.created_by ? " by " + String(token.created_by) : ""));
-      cell(row, dateOr(token.last_used_at, "Never"));
+      var created = timeCell(row, env ? null : token.created_at, "-");
+      if (!env && token.created_by) { created.appendChild(document.createTextNode(" by " + String(token.created_by))); }
+      timeCell(row, token.last_used_at, "Never");
       cell(row, tokenState(token));
       var action = cell(row, "");
       if (env) {
-        action.textContent = "Read-only: change it in " + String(token.defined_in);
+        action.appendChild(make("span", "ro", "Read-only: change it in " + String(token.defined_in)));
       } else if (!token.revoked_at) {
         offerRevoke(action, token);
       }
       t.body.appendChild(row);
     });
-    if (!t.body.children.length) { target.appendChild(make("p", "none", "No tokens.")); return; }
+    setCount("tokens", active);
+    if (!t.body.children.length) {
+      target.appendChild(make("p", "none", "No tokens yet. Create one above for each agent."));
+      return;
+    }
     target.appendChild(t.wrap);
   }
 
   function offerRevoke(action, token) {
     action.textContent = "";
-    var revoke = button("Revoke", "danger", "Revoke token " + token.name);
-    revoke.addEventListener("click", function () { confirmRevoke(action, token); });
+    var revoke = button("Revoke", "btn sm danger", "Revoke token " + token.name);
+    revoke.addEventListener("click", function () {
+      askConfirm(revoke, "Revoke the token " + token.name + "?",
+        "An agent that uses it is refused from its next request. This cannot be undone; make a new token instead.",
+        "Yes, revoke", true, function () { revokeToken(revoke, token); });
+    });
     action.appendChild(revoke);
   }
 
-  function confirmRevoke(action, token) {
-    action.textContent = "";
-    var box = make("div", "actions");
-    box.appendChild(make("span", "confirm", "Revoke " + token.name + "? An agent that uses it is refused from its next request."));
-    var yes = button("Yes, revoke", "danger", "Yes, revoke token " + token.name);
-    var cancel = button("Cancel", "", "Cancel revoking token " + token.name);
-    cancel.addEventListener("click", function () {
-      offerRevoke(action, token);
-      action.querySelector("button").focus();
+  function revokeToken(revoke, token) {
+    setBusy(revoke, true);
+    note(acc.tokensStatus, "Revoking " + token.name + "...", "");
+    request("POST", TOKENS + "/" + encodeURIComponent(String(token.id)) + "/revoke", {}).then(function (result) {
+      if (handleAuth(result.status, result.body)) { return; }
+      setBusy(revoke, false);
+      if (result.status === 200 && result.body && result.body.ok === true) {
+        note(acc.tokensStatus, "Revoked " + token.name + ".", "ok");
+        loadTokens();
+        loadAudit();
+        acc.tokensStatus.focus();
+        return;
+      }
+      note(acc.tokensStatus, errorText(result.status, result.body), "bad");
+      if (focusable(revoke)) { revoke.focus(); }
+    }, function (err) {
+      setBusy(revoke, false);
+      note(acc.tokensStatus, err.message, "bad");
+      if (focusable(revoke)) { revoke.focus(); }
     });
-    yes.addEventListener("click", function () {
-      yes.disabled = true;
-      cancel.disabled = true;
-      note(acc.tokensStatus, "Revoking " + token.name + "...", "");
-      request("POST", TOKENS + "/" + encodeURIComponent(String(token.id)) + "/revoke", {}).then(function (result) {
-        if (handleAuth(result.status, result.body)) { return; }
-        if (result.status === 200 && result.body && result.body.ok === true) {
-          note(acc.tokensStatus, "Revoked " + token.name + ".", "ok");
-          loadTokens();
-          loadAudit();
-          acc.tokensStatus.focus();
-          return;
-        }
-        note(acc.tokensStatus, errorText(result.status, result.body), "bad");
-        offerRevoke(action, token);
-        action.querySelector("button").focus();
-      }, function (err) {
-        note(acc.tokensStatus, err.message, "bad");
-        offerRevoke(action, token);
-        action.querySelector("button").focus();
-      });
-    });
-    box.appendChild(yes);
-    box.appendChild(cancel);
-    action.appendChild(box);
-    cancel.focus();
   }
 
   function showNewToken(name, token, notice) {
@@ -278,12 +406,13 @@ SCRIPT: str = r"""
     acc.created.setAttribute("role", "region");
     acc.created.setAttribute("aria-labelledby", "new-token-title");
     var warning = make("p", "warning", typeof notice === "string" && notice ? notice :
-      "Copy this token now. It will not be shown again.");
+      "Copy this token now and give it to its owner through a private channel. It will not be shown again.");
     warning.id = "new-token-warning";
     acc.created.appendChild(warning);
-    var label = make("label", "", "Token for " + name + " (shown once)");
+    var label = make("label", "lab", "Token for " + name + " (shown once)");
     label.htmlFor = "new-token-value";
     acc.created.appendChild(label);
+    var line = make("div", "addr");
     var field = make("input", "secret");
     field.type = "text";
     field.id = "new-token-value";
@@ -293,12 +422,11 @@ SCRIPT: str = r"""
     field.value = token;
     field.setAttribute("aria-describedby", "new-token-warning");
     field.addEventListener("focus", function () { field.select(); });
-    acc.created.appendChild(field);
+    line.appendChild(field);
     var copied = make("p", "status", "");
     copied.setAttribute("role", "status");
-    var box = make("div", "actions");
-    var copy = button("Copy token", "primary", "Copy the token for " + name);
-    var done = button("Done, hide it", "", "Done: hide the token for " + name);
+    var copy = button("Copy token", "btn", "Copy the token for " + name);
+    var done = button("Done, hide it", "btn soft", "Done: hide the token for " + name);
     copy.addEventListener("click", function () {
       field.focus();
       field.select();
@@ -314,29 +442,32 @@ SCRIPT: str = r"""
     });
     done.addEventListener("click", function () {
       clearNewToken();
+      note(acc.tokensStatus, "The token for " + name + " is hidden. It cannot be shown again.", "");
       acc.name.focus();
     });
-    box.appendChild(copy);
-    box.appendChild(done);
-    acc.created.appendChild(box);
+    line.appendChild(copy);
+    line.appendChild(done);
+    acc.created.appendChild(line);
     acc.created.appendChild(copied);
     acc.created.hidden = false;
+    window.addEventListener("beforeunload", keepNewToken);
     field.focus();
   }
 
   acc.form.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (isBusy(acc.create)) { return; }
     var name = acc.name.value.trim();
     if (!NAME_RULE.test(name)) {
       note(acc.tokensStatus, "Use 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit.", "bad");
       acc.name.focus();
       return;
     }
-    acc.create.disabled = true;
+    setBusy(acc.create, true);
     clearNewToken();
     note(acc.tokensStatus, "Creating a token for " + name + "...", "");
     request("POST", TOKENS, { name: name }).then(function (result) {
-      acc.create.disabled = false;
+      setBusy(acc.create, false);
       if (handleAuth(result.status, result.body)) { return; }
       if (result.status === 201 && result.body && typeof result.body.token === "string") {
         acc.name.value = "";
@@ -349,8 +480,9 @@ SCRIPT: str = r"""
       note(acc.tokensStatus, errorText(result.status, result.body), "bad");
       acc.name.focus();
     }, function (err) {
-      acc.create.disabled = false;
+      setBusy(acc.create, false);
       note(acc.tokensStatus, err.message, "bad");
+      acc.name.focus();
     });
   });
 
@@ -398,11 +530,12 @@ SCRIPT: str = r"""
       .concat(acc.portal ? ["Portal member role"] : [], ["Action"]));
     people.forEach(function (person) {
       if (!person || typeof person.id !== "number") { return; }
-      var row = make("tr", "");
+      var row = rowOf(t);
+      var email = typeof person.email === "string" ? person.email : "";
+      row.filterText = (personName(person) + " " + email).toLowerCase();
       rowHead(row, personName(person));
-      cell(row, typeof person.email === "string" && person.email ?
-        person.email + (person.email_verified === true ? "" : " (not verified)") : "-");
-      cell(row, dateOr(person.last_sign_in, "-"));
+      cell(row, email ? email + (person.email_verified === true ? "" : " (not verified)") : "-");
+      timeCell(row, person.last_sign_in, "-");
       var reasons = cell(row, adminReasons(person));
       if (hasAdminRole(person)) { reasons.className = "granted"; }
       if (acc.portal) {
@@ -411,41 +544,74 @@ SCRIPT: str = r"""
       offerPerson(cell(row, ""), person);
       t.body.appendChild(row);
     });
-    if (!t.body.children.length) {
+    var n = t.body.children.length;
+    setCount("people", n);
+    if (!n) {
+      acc.peopleFilterBox.hidden = true;
+      acc.peopleShown.textContent = "";
       target.appendChild(make("p", "none", "Nobody has signed in yet. A person must sign in once before they can get a role."));
       return;
     }
+    acc.peopleFilterBox.hidden = false;
     target.appendChild(t.wrap);
+    filterPeople(true);
   }
+
+  // The filter hides rows that do not contain the typed text in the name or e-mail address; the count follows a
+  // moment after typing stops, so a screen reader hears it once.
+  var filterTimer = 0;
+  function filterPeople(now) {
+    var words = acc.peopleFilter.value.trim().toLowerCase();
+    var rows = acc.people.querySelectorAll("tbody tr");
+    var shown = 0;
+    Array.prototype.forEach.call(rows, function (row) {
+      row.hidden = !!words && String(row.filterText || "").indexOf(words) < 0;
+      if (!row.hidden) { shown++; }
+    });
+    window.clearTimeout(filterTimer);
+    function say() {
+      acc.peopleShown.textContent = words ? "Showing " + shown + " of " + rows.length + " people." :
+        rows.length + (rows.length === 1 ? " person." : " people.");
+    }
+    if (now) { say(); } else { filterTimer = window.setTimeout(say, 600); }
+  }
+  acc.peopleFilter.addEventListener("input", function () { filterPeople(false); });
 
   var PERSON_CHANGES = {
     grant: {
-      path: "/grant", body: { role: "admin" }, label: "Make administrator", className: "primary",
+      path: "/grant", body: { role: "admin" }, label: "Make administrator", className: "soft",
       question: function (name) { return "Make " + name + " an administrator of Commonbook?"; },
+      consequence: "The role counts from their next sign-in and stays when they leave an administrator group at " +
+        "the identity provider, until someone takes it away here.",
       yes: "Yes, make administrator",
       done: function (name) { return name + " is an administrator from their next sign-in."; }
     },
     revoke: {
       path: "/revoke", body: { role: "admin" }, label: "Take away administrator role", className: "danger",
-      question: function (name) { return "Take the administrator role away from " + name + "? A session that rests on it ends at once."; },
+      question: function (name) { return "Take the administrator role away from " + name + "?"; },
+      consequence: "A session that rests on it ends at once. Administrators by group or e-mail address stay.",
       yes: "Yes, take it away",
       done: function (name) { return name + " no longer has the administrator role."; }
     },
     grantMember: {
-      path: "/grant", body: { role: "member" }, label: "Give portal access", className: "",
-      question: function (name) { return "Let " + name + " into the portal, also outside its member groups?"; },
+      path: "/grant", body: { role: "member" }, label: "Give portal access", className: "soft",
+      question: function (name) { return "Let " + name + " into the portal?"; },
+      consequence: "They can use the portal from their next sign-in, also when they are in none of its member groups.",
       yes: "Yes, give access",
       done: function (name) { return name + " can use the portal from their next sign-in."; }
     },
     revokeMember: {
       path: "/revoke", body: { role: "member" }, label: "Take away portal access", className: "danger",
-      question: function (name) { return "Take the portal member role away from " + name + "? It counts from their next sign-in."; },
+      question: function (name) { return "Take the portal member role away from " + name + "?"; },
+      consequence: "It counts from their next sign-in.",
       yes: "Yes, take it away",
       done: function (name) { return name + " no longer has the portal member role."; }
     },
     forget: {
       path: "/forget", body: {}, label: "Remove person", className: "danger",
-      question: function (name) { return "Remove " + name + " from Commonbook? Name, e-mail address, roles and guideline confirmations are deleted. They are added again when they sign in."; },
+      question: function (name) { return "Remove " + name + " from Commonbook?"; },
+      consequence: "Name, e-mail address, roles and guideline confirmations are deleted. This cannot be undone. " +
+        "They are added again when they sign in.",
       yes: "Yes, remove",
       done: function (name) { return name + " was removed."; }
     }
@@ -461,54 +627,52 @@ SCRIPT: str = r"""
     var box = make("div", "actions");
     var kinds = [hasAdminRole(person) ? "revoke" : "grant"];
     if (acc.portal) { kinds.push(hasRole(person, "member") ? "revokeMember" : "grantMember"); }
-    kinds.concat(["forget"]).forEach(function (kind) {
+    var buttons = [];
+    function choice(kind, parent) {
       var spec = PERSON_CHANGES[kind];
-      var choice = button(spec.label, spec.className, spec.label + ": " + name);
-      choice.addEventListener("click", function () { confirmPerson(action, person, kind); });
-      box.appendChild(choice);
-    });
+      var node = button(spec.label, "btn sm " + spec.className, spec.label + ": " + name);
+      node.addEventListener("click", function () {
+        askConfirm(node, spec.question(name), spec.consequence, spec.yes, spec.className === "danger", function () {
+          changePerson(node, buttons, person, kind);
+        });
+      });
+      buttons.push(node);
+      parent.appendChild(node);
+    }
+    kinds.forEach(function (kind) { choice(kind, box); });
+    // Removing a person deletes data: one step further away than the routine role changes.
+    var more = make("details", "more");
+    more.appendChild(make("summary", "", "More"));
+    choice("forget", more);
+    box.appendChild(more);
     action.appendChild(box);
   }
 
-  function confirmPerson(action, person, kind) {
+  function changePerson(trigger, buttons, person, kind) {
     var spec = PERSON_CHANGES[kind];
     var name = personName(person);
-    action.textContent = "";
-    var box = make("div", "actions");
-    box.appendChild(make("span", "confirm", spec.question(name)));
-    var yes = button(spec.yes, spec.className, spec.yes + ": " + name);
-    var cancel = button("Cancel", "", "Cancel: " + spec.label + " " + name);
-    cancel.addEventListener("click", function () {
-      offerPerson(action, person);
-      action.querySelector("button").focus();
+    function busy(on) { buttons.forEach(function (node) { setBusy(node, on); }); }
+    busy(true);
+    note(acc.peopleStatus, "Working on " + name + "...", "");
+    request("POST", PEOPLE + "/" + encodeURIComponent(String(person.id)) + spec.path, spec.body).then(function (result) {
+      if (handleAuth(result.status, result.body)) { return; }
+      busy(false);
+      if (result.status === 200 && result.body && result.body.ok === true) {
+        note(acc.peopleStatus, spec.done(name), "ok");
+        loadPeople();
+        if (config.portal) { loadConfirmations(); }
+        loadAdmins();
+        loadAudit();
+        acc.peopleStatus.focus();
+        return;
+      }
+      note(acc.peopleStatus, errorText(result.status, result.body), "bad");
+      if (focusable(trigger)) { trigger.focus(); }
+    }, function (err) {
+      busy(false);
+      note(acc.peopleStatus, err.message, "bad");
+      if (focusable(trigger)) { trigger.focus(); }
     });
-    yes.addEventListener("click", function () {
-      yes.disabled = true;
-      cancel.disabled = true;
-      note(acc.peopleStatus, "Working on " + name + "...", "");
-      request("POST", PEOPLE + "/" + encodeURIComponent(String(person.id)) + spec.path, spec.body).then(function (result) {
-        if (handleAuth(result.status, result.body)) { return; }
-        if (result.status === 200 && result.body && result.body.ok === true) {
-          note(acc.peopleStatus, spec.done(name), "ok");
-          loadPeople();
-          loadAdmins();
-          loadAudit();
-          acc.peopleStatus.focus();
-          return;
-        }
-        note(acc.peopleStatus, errorText(result.status, result.body), "bad");
-        offerPerson(action, person);
-        action.querySelector("button").focus();
-      }, function (err) {
-        note(acc.peopleStatus, err.message, "bad");
-        offerPerson(action, person);
-        action.querySelector("button").focus();
-      });
-    });
-    box.appendChild(yes);
-    box.appendChild(cancel);
-    action.appendChild(box);
-    cancel.focus();
   }
 
   // ----- administrators -----
@@ -565,19 +729,169 @@ SCRIPT: str = r"""
   };
 
   function renderAudit(body, target) {
-    var entries = Array.isArray(body.entries) ? body.entries : [];
-    if (!entries.length) { target.appendChild(make("p", "none", "Nothing changed yet.")); return; }
+    var entries = (Array.isArray(body.entries) ? body.entries : []).filter(function (entry) {
+      return entry && typeof entry === "object";
+    });
+    if (!entries.length) {
+      acc.auditFilterBox.hidden = true;
+      acc.auditShown.textContent = "";
+      target.appendChild(make("p", "none", "Nothing changed yet."));
+      return;
+    }
     var t = table("Changes, newest first", ["When", "Who", "What", "Target"]);
     entries.forEach(function (entry) {
-      if (!entry || typeof entry !== "object") { return; }
-      var row = make("tr", "");
-      rowHead(row, dateOr(entry.at, "-"));
+      var row = rowOf(t);
+      row.action = String(entry.action);
+      rowHead(row, "").appendChild(timeNode(entry.at, "-"));
       cell(row, entry.actor ? String(entry.actor) : "unknown");
       var what = Object.prototype.hasOwnProperty.call(AUDIT_TEXT, entry.action) ? AUDIT_TEXT[entry.action] : String(entry.action);
       cell(row, what + (entry.role ? " " + String(entry.role) : ""));
       cell(row, entry.target ? String(entry.target) : "-");
       t.body.appendChild(row);
     });
+    acc.auditFilterBox.hidden = false;
     target.appendChild(t.wrap);
+    filterAudit();
+  }
+
+  function filterAudit() {
+    var action = acc.auditFilter.value;
+    var rows = acc.audit.querySelectorAll("tbody tr");
+    var shown = 0;
+    Array.prototype.forEach.call(rows, function (row) {
+      row.hidden = !!action && row.action !== action;
+      if (!row.hidden) { shown++; }
+    });
+    var latest = rows.length >= AUDIT_LIMIT ? "the latest " + rows.length + " changes" : rows.length + " changes";
+    acc.auditShown.textContent = action ? "Showing " + shown + " of " + latest + "." : "Showing " + latest + ".";
+  }
+  acc.auditFilter.addEventListener("change", filterAudit);
+
+  // ----- guideline confirmations (only with the portal on) -----
+  function loadConfirmations() { fetchInto(CONFIRMATIONS, acc.conf, renderConfirmations); }
+
+  function count(value) { return typeof value === "number" && isFinite(value) ? value : 0; }
+  function people(n) { return n === 1 ? "1 person" : n + " people"; }
+
+  function renderConfirmations(body, target) {
+    var guidelines = (Array.isArray(body.guidelines) ? body.guidelines : []).filter(function (g) {
+      return g && typeof g === "object" && typeof g.id === "string";
+    });
+    target.appendChild(make("p", "counts", "Commonbook knows " + people(count(body.people_known)) + " who signed in."));
+    if (body.limited === true) {
+      target.appendChild(make("p", "hint", "Counted from the latest " + count(body.rows_max) +
+        " confirmations; older ones are left out."));
+    }
+    if (!guidelines.length) {
+      acc.confForm.hidden = true;
+      target.appendChild(make("p", "none", "The portal has no guidelines yet."));
+      return;
+    }
+    var t = table("Confirmations per guideline", ["Guideline", "Confirmed the current version",
+      "Confirmed an older version only", "Not the current version", "Versions confirmed"]);
+    guidelines.forEach(function (g) {
+      var row = rowOf(t);
+      rowHead(row, typeof g.title === "string" && g.title ? g.title : g.id);
+      cell(row, String(count(g.current)));
+      cell(row, String(count(g.older)));
+      cell(row, String(count(g.missing)));  // the same three numbers as the portal's page
+      var versions = (Array.isArray(g.versions) ? g.versions : []).filter(function (v) { return v && typeof v === "object"; });
+      cell(row, versions.length ? versions.map(function (v) {
+        return String(v.version).slice(0, 12) + (v.current === true ? " (current)" : "") + ": " + people(count(v.people));
+      }).join("; ") : "None yet");
+      t.body.appendChild(row);
+    });
+    target.appendChild(t.wrap);
+    var keep = acc.confGuideline.value;
+    acc.confGuideline.textContent = "";
+    guidelines.forEach(function (g) {
+      var option = make("option", "", typeof g.title === "string" && g.title ? g.title : g.id);
+      option.value = g.id;
+      acc.confGuideline.appendChild(option);
+    });
+    if (guidelines.some(function (g) { return g.id === keep; })) { acc.confGuideline.value = keep; }
+    acc.confForm.hidden = false;
+  }
+
+  var STATE_TEXT = { current: "Confirmed the current version", older: "Confirmed an older version only",
+    open: "Confirmed no version", missing: "Not the current version" };
+
+  function namesSentence(n, state, title) {
+    var many = n !== 1;
+    if (state === "missing") { return people(n) + (many ? " have" : " has") + " not confirmed the current version of " + title + "."; }
+    if (state === "open") { return people(n) + " confirmed no version of " + title + "."; }
+    if (state === "older") { return people(n) + " confirmed only an older version of " + title + "."; }
+    if (state === "current") { return people(n) + " confirmed the current version of " + title + "."; }
+    return people(n) + " who signed in, with their state for " + title + ".";
+  }
+
+  function renderNames(body, target, gid, state) {
+    var all = (Array.isArray(body.people) ? body.people : []).filter(function (p) { return p && typeof p === "object"; });
+    var shown = state === "all" ? all : all.filter(function (p) {
+      return state === "missing" ? p.state !== "current" : p.state === state;
+    });
+    var guideline = body.guideline && typeof body.guideline === "object" ? body.guideline : {};
+    var title = typeof guideline.title === "string" && guideline.title ? guideline.title : gid;
+    note(acc.confStatus, namesSentence(shown.length, state, title), "");
+    if (!shown.length) { target.appendChild(make("p", "none", "Nobody in this list.")); return; }
+    var t = table(title + ": " + (state === "all" ? "everyone who signed in" : STATE_TEXT[state].toLowerCase()),
+      ["Name", "E-mail", "State", "Confirmed on"]);
+    shown.forEach(function (p) {
+      var row = rowOf(t);
+      rowHead(row, typeof p.name === "string" && p.name ? p.name : "(no name)");
+      cell(row, typeof p.email === "string" && p.email ? p.email : "-");
+      var what = Object.prototype.hasOwnProperty.call(STATE_TEXT, p.state) ? STATE_TEXT[p.state] : String(p.state);
+      cell(row, p.state === "older" && typeof p.version === "string" ? what + " (" + p.version.slice(0, 12) + ")" : what);
+      timeCell(row, p.at, "-");
+      t.body.appendChild(row);
+    });
+    target.appendChild(t.wrap);
+    var file = "guideline-confirmations-" + gid.replace(/[^A-Za-z0-9._-]/g, "-") + "-" + state + ".csv";
+    var actions = make("div", "actions");
+    var csv = button("Download as CSV", "btn soft", "Download this list as CSV");
+    csv.addEventListener("click", function () {
+      download(CONFIRMATIONS + ".csv?guideline=" + encodeURIComponent(gid) + "&state=" + encodeURIComponent(state),
+               file, acc.confStatus, csv);
+    });
+    actions.appendChild(csv);
+    target.appendChild(actions);
+  }
+
+  acc.confForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var gid = acc.confGuideline.value;
+    var state = acc.confState.value;
+    if (!gid) { return; }
+    fetchInto(CONFIRMATIONS + "?guideline=" + encodeURIComponent(gid), acc.confPeople, function (body, target) {
+      renderNames(body, target, gid, state);
+    });
+  });
+
+  // Fetches a file with this tab's sign-in and hands it to the browser as a download; nothing is kept afterwards.
+  function download(path, filename, statusNode, trigger) {
+    if (isBusy(trigger)) { return; }
+    setBusy(trigger, true);
+    note(statusNode, "Preparing " + filename + "...", "");
+    request("GET", path).then(function (result) {
+      setBusy(trigger, false);
+      if (handleAuth(result.status, result.body)) { return; }
+      if (result.status !== 200 || typeof result.text !== "string") {
+        note(statusNode, errorText(result.status, result.body), "bad");
+        return;
+      }
+      var url = URL.createObjectURL(new Blob([result.text], { type: "text/csv;charset=utf-8" }));
+      var link = make("a", "", filename);
+      link.href = url;
+      link.download = filename;
+      link.hidden = true;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+      note(statusNode, "Downloaded " + filename + ".", "ok");
+    }, function (err) {
+      setBusy(trigger, false);
+      note(statusNode, err.message, "bad");
+    });
   }
 """

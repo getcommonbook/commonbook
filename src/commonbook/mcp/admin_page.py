@@ -10,169 +10,218 @@ It signs in one of two ways, as GET /admin/api/config says is possible: a pasted
 after which the browser holds an HttpOnly session cookie the page never reads (requests then send same-origin
 cookies and no Authorization header).
 
-The sections for tokens, people, administrators and the audit come from accounts_page.py and are put in where the
-markers /*ACCOUNTS_STYLE*/, <!--ACCOUNTS_SECTIONS--> and /*ACCOUNTS_SCRIPT*/ stand.
+The look is the "Front door" design of the portal, from the shared design system commonbook.ui: its stylesheet, then
+ADMIN_STYLE with the rules of this page only, in the one style element; its icons and brand mark. Colours follow the
+system's light or dark setting. Without JavaScript the page shows a <noscript> text: every view needs the script to sign
+in and to load data, and the page holds no data itself.
+
+Every change asks first in one native <dialog> opened with showModal(): its heading is the question, its text the
+consequence (aria-labelledby, aria-describedby), focus starts on Cancel, the least destructive choice, Escape closes it,
+and focus goes back to the button that opened it (WAI-ARIA APG, modal dialog pattern).
+
+The sections for tokens, people, guideline confirmations, administrators and the audit come from accounts_page.py and
+are put in where the markers /*ACCOUNTS_STYLE*/, <!--ACCOUNTS_SECTIONS--> and /*ACCOUNTS_SCRIPT*/ stand.
 """
 
+import re
+
+from ..ui import STYLE as SHARED_STYLE
+from ..ui import SYMBOLS, icon, mark, wordmark
 from . import accounts_page
 
+# Rules of this page only, after the shared stylesheet (commonbook.ui.STYLE), which holds the tokens, the base rules and
+# every component, the admin ones included. A rule here either styles something only this page has or deliberately
+# differs from the shared one; each says why when that is not obvious.
+ADMIN_STYLE: str = r"""
+html{scroll-padding-block-start:1rem}
+.brand{margin:0;position:relative}
+.btn.danger:hover{background:var(--surface);color:var(--danger);text-decoration:underline}
+/* busy: aria-disabled keeps focus on the button; dimmed so it reads as waiting */
+.btn[aria-disabled=true],.btn:disabled{opacity:.6;cursor:progress}
+input[type=password],select{font:inherit;color:var(--ink);background:var(--surface);border:2px solid var(--field);
+  border-radius:var(--r-btn);min-block-size:52px;padding:.6rem 1rem;inline-size:100%}
+select{inline-size:auto;max-inline-size:100%}
+.hint{margin-block:0 var(--s2)}
+.pagehead p{margin:0}
+.addr{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
+.addr input{flex:1 1 16rem;inline-size:auto}
+pre.raw{background:var(--code-bg);color:var(--code-ink);border:1px solid var(--line);border-radius:14px;padding:var(--s4) var(--s5);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+/* the shared table.cards, plus: row names as card titles, long values that break, cells aligned at the top */
+table.cards{margin-block-start:var(--s2)}
+table.cards th,table.cards td{vertical-align:top;overflow-wrap:break-word}
+table.cards .brk{overflow-wrap:anywhere}
+table.cards tbody th{min-inline-size:8rem}
+table.cards .btn{overflow-wrap:normal}
+@container (max-width:44rem){
+  table.cards th{display:block}
+  table.cards caption{display:block}
+  table.cards tbody th,table.cards td{border:0;padding:.2rem 0;display:grid;grid-template-columns:minmax(0,6.5rem) minmax(0,1fr);gap:var(--s3)}
+  /* the row's name is the card's title; its column header stays in the table semantics */
+  table.cards tbody th{display:block;min-inline-size:0;font-size:var(--t-m);padding-block-end:var(--s1)}
+  table.cards td::before{font-weight:400}
+}
+@media (forced-colors:active){.section{border:2px solid CanvasText}}
+@media (prefers-reduced-motion:no-preference){.btn{transition:background-color .15s,border-color .15s}}
+"""
+
 PAGE: str = r"""<!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
 <title>Commonbook administration</title>
 <style>
-:root {
-  color-scheme: light dark;
-  --bg: #ffffff;
-  --fg: #1a1a1a;
-  --muted: #5c5c5c;
-  --line: #c9c9c9;
-  --panel: #f6f6f6;
-  --accent: #0b57d0;
-  --accent-fg: #ffffff;
-  --danger: #b3261e;
-  --ok: #1b6e2d;
-  --warn: #8a5a00;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #121212;
-    --fg: #ececec;
-    --muted: #a8a8a8;
-    --line: #3d3d3d;
-    --panel: #1c1c1c;
-    --accent: #8ab4f8;
-    --accent-fg: #101010;
-    --danger: #f2b8b5;
-    --ok: #8fd19e;
-    --warn: #f0c36d;
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-}
-header, main { max-width: 60rem; margin: 0 auto; padding: 0.75rem 1rem; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; justify-content: space-between;
-  border-bottom: 1px solid var(--line); }
-h1 { font-size: 1.25rem; margin: 0; }
-h2 { font-size: 1.1rem; margin: 0; overflow-wrap: anywhere; }
-h3 { font-size: 0.95rem; margin: 1rem 0 0.25rem; }
-.bar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.5rem 0 1rem; }
-button {
-  font: inherit;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.9rem;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--panel);
-  color: var(--fg);
-  cursor: pointer;
-}
-a.button {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.9rem;
-  border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: var(--accent);
-  color: var(--accent-fg);
-  text-decoration: none;
-}
-.who { margin: 0; color: var(--muted); overflow-wrap: anywhere; align-self: center; }
-button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-button.danger { color: var(--danger); border-color: var(--danger); }
-button:disabled { opacity: 0.55; cursor: not-allowed; }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-label { display: block; font-weight: 600; margin-bottom: 0.25rem; }
-input[type="password"] {
-  font: inherit;
-  width: 100%;
-  max-width: 28rem;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--fg);
-}
-.hint { color: var(--muted); margin: 0.25rem 0 0.75rem; }
-.error { color: var(--danger); font-weight: 600; overflow-wrap: anywhere; }
-.status { min-height: 1.5rem; margin: 0 0 0.75rem; overflow-wrap: anywhere; }
-.status.ok { color: var(--ok); }
-.status.bad { color: var(--danger); font-weight: 600; }
-.card { border: 1px solid var(--line); border-radius: 6px; padding: 0.75rem 1rem; margin: 0 0 1rem;
-  background: var(--panel); }
-.meta { color: var(--muted); margin: 0.1rem 0 0; font-size: 0.9rem; }
-ul { margin: 0.25rem 0; padding-left: 1.25rem; }
-li { overflow-wrap: anywhere; }
-.none { color: var(--muted); margin: 0.25rem 0; }
-.verdict { font-weight: 700; }
-.verdict.ok { color: var(--ok); }
-.verdict.doubt { color: var(--warn); }
-.verdict.reject { color: var(--danger); }
-pre {
-  margin: 0.25rem 0 0;
-  padding: 0.5rem;
-  max-height: 22rem;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--bg);
-  font: 0.85rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
-.confirm { font-weight: 600; overflow-wrap: anywhere; }
+/*SHARED_STYLE*/
+/*ADMIN_STYLE*/
+/* ----- the admin page ----- */
+main{padding-block:var(--s2) var(--s8)}
+.who-name{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+.pagehead .who-line{display:none;margin:0 0 var(--s3);color:var(--ink-2);font-size:var(--t-s);font-weight:600;overflow-wrap:anywhere}
+#refresh{gap:.4rem;position:relative}
+#portal-slot .btn{gap:.3em}  /* one word space before " administration" (a flex item drops its own leading space) */
+.brand{position:relative}
+#refresh .i{inline-size:1.1rem;block-size:1.1rem}
+/* A phone: the header stays one row. The wordmark and the Refresh label become visually hidden (still read out),
+   and the name moves to the line under the heading. */
+@media (max-width:30rem){
+  .top{flex-wrap:nowrap;gap:var(--s2)}
+  .who{flex-wrap:nowrap;gap:var(--s2)}
+  .wordmark,#refresh .lbl,#portal-slot .lbl{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .who-name{display:none}
+  .pagehead .who-line{display:block}
+  #refresh{min-inline-size:44px;justify-content:center;padding-inline:.6rem}}
+.noscript{background:var(--sun);border-radius:var(--r-card);padding:var(--s5);margin-block-end:var(--s6)}
+.noscript h2{font-size:var(--t-xl);margin-block-end:var(--s2)}
+.noscript p:last-child{margin:0}
+.adminnav{display:block;margin:0}  /* the list inside carries the layout */
+.adminnav ul{list-style:none;display:flex;flex-wrap:wrap;gap:var(--s2);margin:0 0 var(--s6);padding:0}
+.adminnav a{display:inline-flex;gap:.4rem;align-items:center;padding:.5rem 1rem;border-radius:var(--r-pill);border:1px solid var(--line);
+  background:var(--surface);color:var(--ink);text-decoration:none;font-weight:600;font-size:var(--t-s);min-block-size:44px}
+.adminnav a:hover{border-color:var(--accent)}
+/* On a phone the navigation stays one row that scrolls sideways, instead of wrapping into many rows. The padding
+   keeps the focus ring inside the scrolling box. */
+@media (max-width:40rem){
+  .adminnav ul{flex-wrap:nowrap;overflow-x:auto;gap:var(--s1);padding:6px 2.5rem 6px 6px;margin-inline:-6px;margin-block-end:var(--s4);
+    mask-image:linear-gradient(to right,black calc(100% - 2.5rem),transparent);
+    scroll-snap-type:x proximity;scroll-padding-inline:6px 2.5rem;scrollbar-width:thin}
+  .adminnav li{flex:none;scroll-snap-align:start}
+  .adminnav a{position:relative}  /* keeps the hidden ", 3" of a count inside the scrolling row */
+  .adminnav a{padding:.4rem .75rem;white-space:nowrap}}
+.dotn{display:inline-grid;place-items:center;min-inline-size:1.5rem;block-size:1.5rem;border-radius:var(--r-pill);background:var(--teal-tint);color:var(--ink);font-size:.8rem;font-weight:700;padding-inline:.35rem}
+.dotn.sun{background:var(--sun);color:var(--sun-ink)}
+.dotn.sun.zero{background:var(--teal-tint);color:var(--ink)}
+.section{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-band);padding:clamp(var(--s4),3.5vw,var(--s6));margin-block-end:var(--s6);container-type:inline-size;scroll-margin-block-start:1rem}
+.section>h2{display:flex;gap:var(--s3);align-items:center;font-size:var(--t-2xl);margin-block-end:var(--s2)}
+.section>h2 .i{inline-size:1.75rem;block-size:1.75rem;color:var(--accent)}
+.section h3{font-size:var(--t-l);font-family:var(--sans);margin-block:var(--s5) var(--s2)}
+.signin-box{max-inline-size:36rem}
+#oidc-signin:not([hidden])+#token-signin{margin-block-start:var(--s5);padding-block-start:var(--s4);border-block-start:1px solid var(--line)}
+#signin-error{margin-block:var(--s3) 0}
+#signin-error:empty{margin:0}
+/* main takes focus only as the skip link's target; a ring around the whole page says nothing */
+main:focus{outline:none}
+.status{min-block-size:1.6rem;margin:var(--s2) 0 var(--s3);overflow-wrap:anywhere}
+.status:empty{min-block-size:0;margin:0}
+.status.ok{color:var(--ok);font-weight:600}
+.status.bad,.error{color:var(--danger);font-weight:600;overflow-wrap:anywhere}
+.note{background:var(--sun);color:var(--ink);border-radius:var(--r-btn);padding:var(--s3) var(--s4);margin-block-end:var(--s5)}
+.note:empty{display:none}
+.none{color:var(--ink-2);margin:var(--s2) 0}
+.proposal{border:1px solid var(--line);border-radius:var(--r-card);padding:var(--s5);margin-block-start:var(--s4)}
+.proposal h3{font-size:var(--t-xl);margin:0;overflow-wrap:anywhere}
+.proposal h4{font-size:var(--t-m);font-family:var(--sans);margin-block:var(--s4) var(--s2)}
+.proposal .summary{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block:var(--s2) var(--s3)}
+.proposal .summary .hint{margin:0;line-height:1.4}
+.proposal pre.raw{max-block-size:22rem;margin:0}
+.proposal ul{padding-inline-start:1.25rem}
+.actions{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-block:var(--s4) 0}
+td .actions{margin:0}
+dialog{border:0;border-radius:var(--r-card);padding:clamp(var(--s5),4vw,var(--s6));background:var(--surface);color:var(--ink);
+  inline-size:min(34rem,calc(100% - 2rem));box-shadow:0 20px 50px -20px color-mix(in srgb,var(--ink) 55%,transparent)}
+dialog::backdrop{background:color-mix(in srgb,#000 45%,transparent)}
+dialog h2{font-size:var(--t-xl);margin-block-end:var(--s3);overflow-wrap:anywhere}
+dialog p{margin:0;overflow-wrap:anywhere}
+dialog .actions{margin-block-start:var(--s5)}
+@media print{.skip,.who,.adminnav,dialog,.actions,form{display:none}.section{border:1px solid;break-inside:avoid}}
 /*ACCOUNTS_STYLE*/
-[hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<header>
-  <h1>Commonbook administration</h1>
-  <div class="bar" id="session-bar" hidden>
-    <p class="who" id="who"></p>
-    <button type="button" id="refresh">Refresh</button>
-    <button type="button" id="signout">Sign out</button>
+<!--SYMBOLS-->
+<a class="skip" href="#main">Skip to the content</a>
+<header class="wrap top">
+  <p class="brand"><!--icon:mark--><!--icon:wordmark--></p>
+  <div class="who" id="session-bar" hidden>
+    <span id="portal-slot"></span>
+    <p class="who-name" id="who"></p>
+    <button type="button" class="btn sm soft" id="refresh"><!--icon:refresh--><span class="lbl">Refresh</span></button>
+    <button type="button" class="btn sm soft" id="signout">Sign out</button>
   </div>
 </header>
-<main>
-  <section id="signin-view" aria-labelledby="signin-title" hidden>
-    <h2 id="signin-title">Sign in</h2>
+<main class="wrap" id="main" tabindex="-1">
+  <div class="pagehead">
+    <h1>Commonbook administration</h1>
+    <p class="who-line" id="who-line"></p>
+    <p>Proposals to review, agent tokens, people and their roles, guideline confirmations and what changed.</p>
+  </div>
+  <noscript><div class="noscript">
+    <h2>This page needs JavaScript</h2>
+    <p>The administration page signs you in and loads proposals, tokens and people from the server with a small script
+      that is part of this page; the page itself holds no data. Turn on JavaScript for this site and reload the page.</p>
+    <p>Without it, agents keep working, and the portal's pages for people work without JavaScript at /portal, if your
+      organisation has turned the portal on.</p>
+  </div></noscript>
+  <p class="note" id="session-note" role="status"></p>
+  <section id="signin-view" class="section signin-box" aria-labelledby="signin-title" hidden>
+    <h2 id="signin-title" tabindex="-1"><!--icon:lock-->Sign in</h2>
     <div id="oidc-signin" hidden>
       <p class="hint">Sign in with your organisation's account. Only administrators get in.</p>
-      <div class="bar"><a class="button" id="oidc-link" href="/admin/login">Sign in with your identity provider</a></div>
+      <div class="actions"><a class="btn" id="oidc-link" href="/admin/login">Sign in with your identity provider</a></div>
     </div>
     <div id="token-signin" hidden>
       <p class="hint">Paste your Commonbook token. It is kept in this browser tab only
         and is gone when you close it or sign out.</p>
+      <!-- autocomplete stays off on purpose: a password manager would keep an administrator token beyond this tab. -->
       <form id="signin-form" autocomplete="off">
-        <label for="token">Commonbook token</label>
-        <input type="password" id="token" name="token" autocomplete="off" spellcheck="false" required>
-        <div class="bar"><button type="submit" class="primary" id="signin-button">Sign in</button></div>
+        <label class="lab" for="token">Commonbook token</label>
+        <input type="password" id="token" name="token" autocomplete="off" spellcheck="false" required
+          aria-describedby="signin-error">
+        <div class="actions"><button type="submit" class="btn" id="signin-button">Sign in</button></div>
       </form>
     </div>
-    <p class="error" id="signin-error" role="alert"></p>
+    <p class="error" id="signin-error" role="alert" tabindex="-1"></p>
   </section>
-  <section id="list-view" aria-labelledby="list-title" hidden>
-    <h2 id="list-title">Proposals waiting for review</h2>
-    <p class="status" id="status" role="status" aria-live="polite"></p>
+  <nav class="adminnav" id="section-nav" aria-label="Sections of this page" hidden>
+    <ul>
+      <li><a href="#list-view">Proposals <span class="dotn sun" id="count-proposals" hidden></span></a></li>
+      <li id="nav-tokens" hidden><a href="#tokens-view">Tokens <span class="dotn" id="count-tokens" hidden></span></a></li>
+      <li id="nav-people" hidden><a href="#people-view">People <span class="dotn" id="count-people" hidden></span></a></li>
+      <li id="nav-confirmations" hidden><a href="#confirmations-view">Confirmations</a></li>
+      <li id="nav-admins" hidden><a href="#admins-view">Administrators</a></li>
+      <li id="nav-audit" hidden><a href="#audit-view">Audit</a></li>
+    </ul>
+  </nav>
+  <section id="list-view" class="section" aria-labelledby="list-title" tabindex="-1" hidden>
+    <h2 id="list-title"><!--icon:inbox-->Proposals waiting for review</h2>
+    <p class="hint">Skills and MCP servers that agents shared. Read the text, then approve or reject it.</p>
+    <p class="status" id="status" role="status" aria-live="polite" tabindex="-1"></p>
     <p id="loading" class="hint" hidden>Loading proposals...</p>
-    <p id="empty" class="hint" hidden>No proposals waiting.</p>
+    <p id="empty" class="none" hidden>No proposals waiting. New ones appear here when an agent shares a skill or an MCP server.</p>
     <p id="list-error" class="error" role="alert" hidden></p>
     <div id="proposals"></div>
   </section>
 <!--ACCOUNTS_SECTIONS-->
 </main>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <div class="actions">
+    <button type="button" class="btn" id="confirm-yes">Yes</button>
+    <button type="button" class="btn soft" id="confirm-cancel">Cancel</button>
+  </div>
+</dialog>
 <script>
 (function () {
   "use strict";
@@ -181,33 +230,46 @@ pre {
   var CONFIG = "/admin/api/config";
   var ME = "/admin/api/me";
   var LOGOUT = "/admin/logout";
+  var LOGIN = "/admin/login";
+  var PORTAL_ADMIN = "/portal/admin", PORTAL_CONFIRMATIONS = "/portal/admin/confirmations";
   var NOT_ADMIN = "this token is not an administrator";  // the server's 403 text for a token that is no administrator
   var KEY = "commonbook-admin-token";
   var TIMEOUT_MS = 30000;
+  var WARN_MS = 5 * 60 * 1000;  // a session that ends within this time is announced, with a way to sign in again
 
   // How this tab is signed in: "token" (a bearer token from sessionStorage), "oidc" (the session cookie the
   // identity provider sign-in left; HttpOnly, so this page never sees it) or "" (not signed in).
   var mode = "";
-  var config = { oidc: false, tokens: false, accounts: false };
+  var config = { oidc: false, tokens: false, accounts: false, portal: false };
 
   var el = {
     bar: document.getElementById("session-bar"),
+    portalSlot: document.getElementById("portal-slot"),
     who: document.getElementById("who"),
+    whoLine: document.getElementById("who-line"),
     refresh: document.getElementById("refresh"),
     signout: document.getElementById("signout"),
+    sessionNote: document.getElementById("session-note"),
     signinView: document.getElementById("signin-view"),
+    signinTitle: document.getElementById("signin-title"),
     oidcSignin: document.getElementById("oidc-signin"),
     tokenSignin: document.getElementById("token-signin"),
     signinForm: document.getElementById("signin-form"),
     signinButton: document.getElementById("signin-button"),
     token: document.getElementById("token"),
     signinError: document.getElementById("signin-error"),
+    nav: document.getElementById("section-nav"),
     listView: document.getElementById("list-view"),
     status: document.getElementById("status"),
     loading: document.getElementById("loading"),
     empty: document.getElementById("empty"),
     listError: document.getElementById("list-error"),
-    proposals: document.getElementById("proposals")
+    proposals: document.getElementById("proposals"),
+    dialog: document.getElementById("confirm-dialog"),
+    dialogTitle: document.getElementById("confirm-title"),
+    dialogText: document.getElementById("confirm-text"),
+    dialogYes: document.getElementById("confirm-yes"),
+    dialogCancel: document.getElementById("confirm-cancel")
   };
 
   function getToken() {
@@ -231,25 +293,181 @@ pre {
     el.status.className = "status" + (kind ? " " + kind : "");
   }
 
+  // Whether `node` is in the page and not inside something hidden, so it can take focus.
+  function focusable(node) {
+    return !!node && document.body.contains(node) && !node.closest("[hidden]");
+  }
+
+  // A button that is working on a request: announced as unavailable and ignoring clicks, but still focusable, so
+  // focus does not drop to the page when it was on that button.
+  function setBusy(button, busy) {
+    if (busy) { button.setAttribute("aria-disabled", "true"); } else { button.removeAttribute("aria-disabled"); }
+  }
+  function isBusy(button) { return button.getAttribute("aria-disabled") === "true"; }
+
+  // ----- the confirmation dialog -----
+  var pending = null;
+  var returnTo = null;
+
+  // Ask before a change: `title` is the question, `text` what follows from it, `yes` the label of the button that
+  // does it, `danger` its style, `run` what it does. Focus starts on Cancel and comes back to `trigger` on close.
+  function askConfirm(trigger, title, text, yes, danger, run) {
+    if (isBusy(trigger) || el.dialog.open) { return; }
+    pending = run;
+    returnTo = trigger;
+    el.dialogTitle.textContent = title;
+    el.dialogText.textContent = text;
+    el.dialogYes.textContent = yes;
+    el.dialogYes.className = "btn" + (danger ? " danger" : "");
+    if (typeof el.dialog.showModal === "function") { el.dialog.showModal(); } else { el.dialog.setAttribute("open", ""); }
+    el.dialogCancel.focus();
+  }
+
+  function afterClose() {
+    var back = returnTo;
+    returnTo = null;
+    pending = null;
+    if (focusable(back)) { back.focus(); }
+  }
+
+  function closeDialog() {
+    if (typeof el.dialog.close === "function") {
+      el.dialog.close();  // fires "close", which runs afterClose
+    } else {
+      el.dialog.removeAttribute("open");
+      afterClose();
+    }
+  }
+
+  el.dialog.addEventListener("close", afterClose);
+  el.dialogCancel.addEventListener("click", closeDialog);
+  el.dialogYes.addEventListener("click", function () {
+    var run = pending;
+    closeDialog();
+    if (run) { run(); }
+  });
+
+  // ----- dates: one format everywhere, "18 Dec 2026, 10:00 UTC" -----
+  var DATE = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit",
+    minute: "2-digit", hour12: false, timeZone: "UTC" });
+  var CLOCK = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" });
+
+  function formatDate(value) {
+    var date = new Date(value);
+    if (typeof value !== "string" || isNaN(date.getTime())) { return String(value); }
+    return DATE.format(date) + " UTC";
+  }
+
+  // A <time> element for a moment from the server, or a text node with `otherwise` when it is not a date.
+  function timeNode(value, otherwise) {
+    var date = new Date(value);
+    if (typeof value !== "string" || !value || isNaN(date.getTime())) { return document.createTextNode(otherwise); }
+    var node = make("time", "", DATE.format(date) + " UTC");
+    node.dateTime = date.toISOString();
+    return node;
+  }
+
+  // ----- the section navigation and its counts -----
+  function setCount(name, value) {
+    var node = document.getElementById("count-" + name);
+    if (!node) { return; }
+    node.textContent = "";
+    if (typeof value !== "number") { node.hidden = true; return; }
+    node.appendChild(make("span", "sr-only", ", "));
+    node.appendChild(document.createTextNode(String(value)));
+    node.classList.toggle("zero", value === 0);  // nothing waiting: no warm colour
+    node.hidden = false;
+  }
+
+  function showPortalLink() {
+    el.portalSlot.textContent = "";
+    if (!config.portal) { return; }
+    // the portal's administrators' hub, which links back here; on a phone only "Portal" shows (still read in full)
+    var link = make("a", "btn sm soft", "Portal");
+    link.appendChild(make("span", "lbl", " administration"));
+    link.href = PORTAL_ADMIN;
+    el.portalSlot.appendChild(link);
+    var where = document.getElementById("confirm-portal");
+    where.textContent = "Every confirmation, and all of them as a CSV file, are on ";
+    var page = make("a", "", "the portal's confirmations page");
+    page.href = PORTAL_CONFIRMATIONS;
+    where.appendChild(page);
+    where.appendChild(document.createTextNode(", with the same counts."));
+  }
+
+  // ----- the end of a session from the identity provider: a warning first, then the sign-in -----
+  var sessionTimers = [];
+
+  function clearSession() {
+    sessionTimers.forEach(function (timer) { window.clearTimeout(timer); });
+    sessionTimers = [];
+    el.sessionNote.textContent = "";
+  }
+
+  function warnSession(ends) {
+    el.sessionNote.textContent = "";
+    el.sessionNote.appendChild(document.createTextNode("Your session ends at " + CLOCK.format(ends) + " UTC. " +
+      "To keep working, sign in again before then. A new token shown on this page cannot be shown again after you " +
+      "leave it. "));
+    var again = make("a", "", "Sign in again");
+    again.href = LOGIN;
+    el.sessionNote.appendChild(again);
+  }
+
+  function scheduleSession(expires) {
+    clearSession();
+    if (typeof expires !== "number" || !isFinite(expires)) { return; }
+    var ends = new Date(expires * 1000);
+    var left = ends.getTime() - Date.now();
+    if (left > WARN_MS) {
+      sessionTimers.push(window.setTimeout(function () { warnSession(ends); }, left - WARN_MS));
+    } else if (left > 0) {
+      warnSession(ends);
+    }
+    // When the time is up, ask the server: its 401 brings the sign-in back, with focus on it.
+    sessionTimers.push(window.setTimeout(function () {
+      request("GET", ME).then(function (result) { handleAuth(result.status, result.body); }, function () {});
+    }, Math.max(left, 0) + 1000));
+  }
+
+  // ----- views -----
   function showSignIn(message) {
     mode = "";
+    clearSession();
+    if (el.dialog.open) { returnTo = null; closeDialog(); }
     el.listView.hidden = true;
+    el.nav.hidden = true;
     clearAccounts();
+    el.proposals.textContent = "";
     el.bar.hidden = true;
     el.who.textContent = "";
+    el.whoLine.textContent = "";
+    el.portalSlot.textContent = "";
     el.signinView.hidden = false;
     el.oidcSignin.hidden = !config.oidc;
     el.tokenSignin.hidden = !config.tokens;
     el.signinError.textContent = message || "";
     el.token.value = "";
-    if (config.tokens) { el.token.focus(); }
+    // Focus never stays on a button that just disappeared: the token field, else the message, else the heading.
+    if (config.tokens) { el.token.focus(); } else if (message) { el.signinError.focus(); } else { el.signinTitle.focus(); }
   }
 
   function showList(who) {
     el.signinView.hidden = true;
     el.listView.hidden = false;
+    el.nav.hidden = false;
     el.bar.hidden = false;
-    el.who.textContent = who;
+    // The header shows the name on a wide screen, the line under the heading on a narrow one; only one is displayed.
+    [el.who, el.whoLine].forEach(function (node) {
+      node.textContent = "";
+      if (who.name) {
+        node.appendChild(make("span", "who-pre", "Signed in as "));
+        node.appendChild(document.createTextNode(who.name));
+      } else {
+        node.textContent = who.text;
+      }
+    });
+    showPortalLink();
   }
 
   function errorText(status, body) {
@@ -260,8 +478,8 @@ pre {
     return "The server answered with status " + status + ".";
   }
 
-  // Resolves to {status, body}; rejects with Error(message) when the request itself failed. With a token the request
-  // carries it and no cookie; otherwise it carries the same-origin session cookie, if the browser has one.
+  // Resolves to {status, body, text}; rejects with Error(message) when the request itself failed. With a token the
+  // request carries it and no cookie; otherwise it carries the same-origin session cookie, if the browser has one.
   function request(method, path, payload) {
     var controller = new AbortController();
     var timer = window.setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
@@ -278,7 +496,7 @@ pre {
       return response.text().then(function (text) {
         var body = null;
         try { body = text ? JSON.parse(text) : null; } catch (e) { body = null; }
-        return { status: response.status, body: body };
+        return { status: response.status, body: body, text: text };
       });
     }, function (err) {
       if (err && err.name === "AbortError") { throw new Error("The server did not answer in time."); }
@@ -310,14 +528,8 @@ pre {
     return false;
   }
 
-  function formatDate(value) {
-    var date = new Date(value);
-    if (typeof value !== "string" || isNaN(date.getTime())) { return String(value); }
-    return date.toLocaleString();
-  }
-
-  function addList(card, title, items, emptyText) {
-    card.appendChild(make("h3", "", title));
+  function addList(card, title, items, emptyText, level) {
+    card.appendChild(make(level || "h3", "", title));
     if (!items.length) { card.appendChild(make("p", "none", emptyText)); return; }
     var list = make("ul", "");
     items.forEach(function (item) { list.appendChild(make("li", "", item)); });
@@ -329,17 +541,16 @@ pre {
     return value.map(function (item) { return String(item); });
   }
 
+  // ----- proposals -----
   function renderReview(card, review) {
-    card.appendChild(make("h3", "", "AI review"));
+    card.appendChild(make("h4", "", "AI review"));
     if (!review || typeof review !== "object") {
       card.appendChild(make("p", "none", "No AI review"));
       return;
     }
-    var verdict = String(review.verdict);
     var line = make("p", "");
     line.appendChild(document.createTextNode("Verdict: "));
-    var word = make("span", "verdict" + (/^(ok|doubt|reject)$/.test(verdict) ? " " + verdict : ""), verdict);
-    line.appendChild(word);
+    line.appendChild(make("strong", "", String(review.verdict)));
     card.appendChild(line);
     if (review.summary) { card.appendChild(make("p", "", review.summary)); }
     var points = stringList(review.points);
@@ -350,32 +561,62 @@ pre {
     }
   }
 
+  // "Skill · proposed 18 Dec 2026, 10:00 UTC (id 7) · AI review: doubt · 2 findings", so the queue scans.
+  function summaryLine(proposal, isMcp) {
+    var line = make("p", "summary");
+    line.appendChild(make("span", "chip", isMcp ? "MCP server" : "Skill"));
+    var when = make("span", "hint");
+    when.appendChild(document.createTextNode("proposed "));
+    when.appendChild(timeNode(proposal.created, String(proposal.created)));
+    when.appendChild(document.createTextNode(" (id " + String(proposal.id) + ")"));
+    line.appendChild(when);
+    var verdict = proposal.review && typeof proposal.review === "object" ? String(proposal.review.verdict) : "";
+    line.appendChild(make("span", verdict === "ok" ? "chip ok" : verdict ? "chip sun" : "chip line",
+      verdict ? "AI review: " + verdict : "No AI review"));
+    var findings = stringList(proposal.checks).length;
+    line.appendChild(make("span", findings ? "chip sun" : "chip line",
+      findings === 1 ? "1 finding" : findings ? findings + " findings" : "No findings"));
+    return line;
+  }
+
   function renderProposal(proposal) {
     var name = String(proposal.name);
-    var card = make("article", "card");
+    var card = make("article", "proposal");
     var headingId = "proposal-" + String(proposal.id) + "-name";
     card.setAttribute("aria-labelledby", headingId);
-    var heading = make("h2", "", name);
+    var heading = make("h3", "", name);
     heading.id = headingId;
     card.appendChild(heading);
     var isMcp = proposal.kind === "mcp";
-    var when = (isMcp ? "MCP server" : "Skill") + ", proposed " + formatDate(proposal.created) +
-      " (id " + String(proposal.id) + ")";
-    card.appendChild(make("p", "meta", when));
-    addList(card, "Automatic checks", stringList(proposal.checks), "No findings");
+    card.appendChild(summaryLine(proposal, isMcp));
+    addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
     renderReview(card, proposal.review);
 
-    var preId = "proposal-" + String(proposal.id) + "-text";
-    card.appendChild(make("h3", "", isMcp ? "MCP.md" : "SKILL.md"));
-    var pre = make("pre", "", proposal.skill_md);
-    pre.id = preId;
+    var file = isMcp ? "MCP.md" : "SKILL.md";
+    card.appendChild(make("h4", "", file));
+    var pre = make("pre", "raw", proposal.skill_md);
+    pre.id = "proposal-" + String(proposal.id) + "-text";
     pre.tabIndex = 0;
-    pre.setAttribute("aria-label", "SKILL.md text of " + name);
+    pre.setAttribute("aria-label", file + " text of " + name);
     card.appendChild(pre);
 
     var actions = make("div", "actions");
+    var approve = actionButton("Approve", "btn", name);
+    var reject = actionButton("Reject", "btn danger", name);
+    var buttons = [approve, reject];
+    var sha = String(proposal.sha || "");
+    approve.addEventListener("click", function () {
+      askConfirm(approve, "Approve " + name + "?", "You approve the text shown on this page (commit " +
+        sha.slice(0, 12) + "). If it changed since, the server refuses. Agents can find it after the next index run.",
+        "Yes, approve", false, function () { perform(approve, buttons, proposal, name, card, "approve"); });
+    });
+    reject.addEventListener("click", function () {
+      askConfirm(reject, "Reject " + name + "?", "The proposal is closed and agents will not find it.",
+        "Yes, reject", true, function () { perform(reject, buttons, proposal, name, card, "reject"); });
+    });
+    actions.appendChild(approve);
+    actions.appendChild(reject);
     card.appendChild(actions);
-    showChoices(actions, proposal, name, card);
     return card;
   }
 
@@ -386,77 +627,47 @@ pre {
     return button;
   }
 
-  function showChoices(actions, proposal, name, card) {
-    actions.textContent = "";
-    var approve = actionButton("Approve", "primary", name);
-    var reject = actionButton("Reject", "danger", name);
-    approve.addEventListener("click", function () { askConfirm(actions, proposal, name, card, "approve"); });
-    reject.addEventListener("click", function () { askConfirm(actions, proposal, name, card, "reject"); });
-    actions.appendChild(approve);
-    actions.appendChild(reject);
-  }
-
   var ACTIONS = {
     approve: {
       path: "/approve",
-      question: "Approve ",
-      yes: "Yes, approve",
       done: function (name) { return "Approved " + name + ": agents can find it after the next index run."; }
     },
     reject: {
       path: "/reject",
-      question: "Reject ",
-      yes: "Yes, reject",
       done: function (name) { return "Rejected " + name + "."; }
     }
   };
 
-  function askConfirm(actions, proposal, name, card, kind) {
+  function perform(trigger, buttons, proposal, name, card, kind) {
     var spec = ACTIONS[kind];
-    actions.textContent = "";
-    actions.appendChild(make("span", "confirm", spec.question + name + "?"));
-    var yes = actionButton(spec.yes, kind === "approve" ? "primary" : "danger", name);
-    var cancel = actionButton("Cancel", "", name);
-    cancel.setAttribute("aria-label", "Cancel " + kind + " of " + name);
-    yes.setAttribute("aria-label", spec.yes + " " + name);
-    cancel.addEventListener("click", function () {
-      showChoices(actions, proposal, name, card);
-      actions.querySelector("button").focus();
-    });
-    yes.addEventListener("click", function () { perform(actions, yes, cancel, proposal, name, card, kind); });
-    actions.appendChild(yes);
-    actions.appendChild(cancel);
-    cancel.focus();
-  }
-
-  function perform(actions, yes, cancel, proposal, name, card, kind) {
-    var spec = ACTIONS[kind];
-    yes.disabled = true;
-    cancel.disabled = true;
+    function busy(on) { buttons.forEach(function (button) { setBusy(button, on); }); }
+    busy(true);
     setStatus("Working on " + name + "...", "");
     // The commit this page showed goes along: the server refuses when the proposal changed since.
     request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + spec.path,
             { sha: String(proposal.sha || "") }).then(function (result) {
       if (handleAuth(result.status, result.body)) { return; }
+      busy(false);
       if (result.status === 200 && result.body && result.body.ok === true) {
         card.remove();
         setStatus(spec.done(name), "ok");
         updateEmpty();
-        el.refresh.focus();
+        el.status.focus();
         return;
       }
       setStatus(errorText(result.status, result.body), "bad");
-      showChoices(actions, proposal, name, card);
-      actions.querySelector("button").focus();
+      if (focusable(trigger)) { trigger.focus(); }
     }, function (err) {
+      busy(false);
       setStatus(err.message, "bad");
-      showChoices(actions, proposal, name, card);
-      actions.querySelector("button").focus();
+      if (focusable(trigger)) { trigger.focus(); }
     });
   }
 
   function updateEmpty() {
-    el.empty.hidden = el.proposals.children.length > 0;
+    var n = el.proposals.children.length;
+    el.empty.hidden = n > 0;
+    setCount("proposals", n);
   }
 
   function validProposal(item) {
@@ -465,7 +676,13 @@ pre {
   }
 
   var loadSerial = 0;
-  var whoText = "";
+  var whoText = { text: "", name: "" };
+
+  function loaded() {
+    el.loading.hidden = true;
+    el.proposals.removeAttribute("aria-busy");
+    setBusy(el.refresh, false);
+  }
 
   function load(keepStatus) {
     var serial = ++loadSerial;
@@ -475,12 +692,13 @@ pre {
     el.empty.hidden = true;
     el.loading.hidden = false;
     el.proposals.textContent = "";
-    el.refresh.disabled = true;
+    el.proposals.setAttribute("aria-busy", "true");
+    setCount("proposals", null);
+    setBusy(el.refresh, true);
     loadAccounts();
     request("GET", API).then(function (result) {
       if (serial !== loadSerial) { return; }
-      el.loading.hidden = true;
-      el.refresh.disabled = false;
+      loaded();
       if (handleAuth(result.status, result.body)) { return; }
       if (result.status !== 200 || !result.body || !Array.isArray(result.body.proposals)) {
         el.listError.textContent = result.status === 200 ?
@@ -494,8 +712,7 @@ pre {
       updateEmpty();
     }, function (err) {
       if (serial !== loadSerial) { return; }
-      el.loading.hidden = true;
-      el.refresh.disabled = false;
+      loaded();
       el.listError.textContent = err.message;
       el.listError.hidden = false;
     });
@@ -504,16 +721,24 @@ pre {
   el.signinForm.addEventListener("submit", function (event) {
     event.preventDefault();
     var value = el.token.value.trim();
-    if (!value) { el.signinError.textContent = "Paste your token first."; return; }
+    if (!value) {
+      el.signinError.textContent = "Paste your token first.";
+      el.token.focus();
+      return;
+    }
     setToken(value);
     el.token.value = "";
     el.signinError.textContent = "";
     mode = "token";
-    whoText = "Signed in with a Commonbook token";
+    whoText = { text: "Signed in with a Commonbook token", name: "" };
     load(false);
+    el.listView.focus();  // the form just disappeared; the proposals section takes focus
   });
-  el.refresh.addEventListener("click", function () { load(false); });
+  el.refresh.addEventListener("click", function () {
+    if (!isBusy(el.refresh)) { load(false); }
+  });
   el.signout.addEventListener("click", function () {
+    if (isBusy(el.signout)) { return; }
     loadSerial++;
     el.proposals.textContent = "";
     clearAccounts();
@@ -523,15 +748,17 @@ pre {
       showSignIn("");
       return;
     }
-    el.signout.disabled = true;
+    setBusy(el.signout, true);
     // The session cookie is HttpOnly: only the server can clear it.
     request("POST", LOGOUT, {}).then(function (result) {
-      el.signout.disabled = false;
+      setBusy(el.signout, false);
       if (result.status === 204) { showSignIn("You are signed out of Commonbook."); return; }
       setStatus("Sign-out failed: " + errorText(result.status, result.body), "bad");
+      el.signout.focus();
     }, function (err) {
-      el.signout.disabled = false;
+      setBusy(el.signout, false);
       setStatus("Sign-out failed: " + err.message, "bad");
+      el.signout.focus();
     });
   });
 
@@ -542,9 +769,10 @@ pre {
       config.oidc = result.body.oidc === true;
       config.tokens = result.body.tokens === true;
       config.accounts = result.body.accounts === true;
+      config.portal = result.body.portal === true;
       if (config.tokens && getToken()) {
         mode = "token";
-        whoText = "Signed in with a Commonbook token";
+        whoText = { text: "Signed in with a Commonbook token", name: "" };
         load(false);
         return;
       }
@@ -552,8 +780,9 @@ pre {
       return request("GET", ME).then(function (me) {
         if (me.status === 200 && me.body && me.body.via === "oidc") {
           mode = "oidc";
-          whoText = "Signed in as " + String(me.body.name);
+          whoText = { text: "", name: String(me.body.name) };
           load(false);
+          scheduleSession(me.body.expires);
           return;
         }
         showSignIn("");
@@ -571,6 +800,14 @@ pre {
 </body>
 </html>
 """
-PAGE = (PAGE.replace("/*ACCOUNTS_STYLE*/", accounts_page.STYLE.strip())
+PAGE = (PAGE.replace("/*SHARED_STYLE*/", SHARED_STYLE.strip())
+        .replace("/*ADMIN_STYLE*/", ADMIN_STYLE.strip())
+        .replace("/*ACCOUNTS_STYLE*/", accounts_page.STYLE.strip())
         .replace("<!--ACCOUNTS_SECTIONS-->", accounts_page.SECTIONS.strip("\n"))
-        .replace("/*ACCOUNTS_SCRIPT*/", accounts_page.SCRIPT.strip("\n")))
+        .replace("/*ACCOUNTS_SCRIPT*/", accounts_page.SCRIPT.strip("\n"))
+        .replace("<!--SYMBOLS-->", SYMBOLS))
+_BRAND = {"mark": mark(), "wordmark": wordmark("Commonbook")}
+PAGE = re.sub(r"<!--icon:([a-z]+)-->", lambda m: _BRAND.get(m.group(1)) or icon(m.group(1)), PAGE)
+
+if __name__ == "__main__":  # the page as served, for the behaviour tests in tests/js
+    print(PAGE, end="")

@@ -40,6 +40,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .. import confirmations as shared_confirmations
+from ..confirmations import summarize_confirmations
+from ..confirmations import csv_cell as _csv_cell
 from ..db.store import KINDS
 from ..indexer.detect import _frontmatter
 from ..mcp import accounts as accounts_mod
@@ -138,7 +141,7 @@ NEWS_DAYS = 30
 NEWS_MAX = 50
 HOME_NEWS = 3
 BODY_MAX = 1024  # bytes of a confirm or sign-out request
-CONFIRMATIONS_MAX = 10000
+CONFIRMATIONS_MAX = shared_confirmations.ROWS_MAX  # the same limit as the admin page's (confirmations.py)
 FAQ_TOC = 8  # more questions than this: a list of them at the top, grouped by topic
 JSON_TYPE, FORM_TYPE = "application/json", "application/x-www-form-urlencoded"
 # Searches the portal runs at once, and how long a request waits for its turn before a 429. A search embeds the query
@@ -378,48 +381,6 @@ def _initials(owner: str) -> str:
     """Two letters for an owner's badge: "@team-search" gives "TS"; a decoration, hidden from screen readers."""
     words = [w for w in "".join(c if c.isalnum() else " " for c in owner).split() if w]
     return "".join(w[0] for w in words[:2]).upper() or "?"
-
-
-# The characters that make a spreadsheet read a cell as a formula, from the OWASP CSV Injection page
-# (https://owasp.org/www-community/attacks/CSV_Injection): = + - @, tab, carriage return, line feed, and the
-# full-width forms of = + - @ that some locales (Japanese) also read as formulas.
-_FORMULA_START = frozenset("=+-@\t\r\n\uff1d\uff0b\uff0d\uff20")
-
-
-def _csv_cell(value: object) -> str:
-    """A CSV cell that a spreadsheet does not run as a formula: a ' goes in front when the cell starts with one of
-    _FORMULA_START, also after leading whitespace (a spreadsheet may trim it). The csv module quotes separators and
-    doubles quotes, which the same page asks for."""
-    text = "" if value is None else str(value)
-    for char in text:  # tab, CR and LF are whitespace and formula starts at once
-        if char in _FORMULA_START:
-            return "'" + text
-        if not char.isspace():
-            break
-    return text
-
-
-@dataclass(frozen=True)
-class ConfirmationSummary:
-    """One guideline's confirmations: who confirmed the current version and who only an older one (person ids), and
-    the people who have not confirmed the current version (None when the list of people could not be read)."""
-    current: frozenset[int]
-    older: frozenset[int]
-    missing: tuple[dict, ...] | None
-
-
-def summarize_confirmations(doc: Doc, rows: list[dict], people: list[dict] | None) -> ConfirmationSummary:
-    """The confirmations of `doc`, counted over the people known at this server's identity provider only (`people`),
-    so that confirmed + not confirmed is the number of people, and a confirmation from another issuer counts
-    nowhere. Without the list of people every row counts and `missing` is None."""
-    if people is not None:
-        known = {p.get("id") for p in people}
-        rows = [r for r in rows if r["person"] in known]
-    mine = [r for r in rows if r["guideline"] == doc.id]
-    current = frozenset(r["person"] for r in mine if r["version"] == doc.version)
-    older = frozenset(r["person"] for r in mine) - current
-    missing = None if people is None else tuple(p for p in people if p.get("id") not in current)
-    return ConfirmationSummary(current, older, missing)
 
 
 _SHA = re.compile(r"[0-9a-f]{40,64}")
@@ -1477,13 +1438,13 @@ class Portal:
             found = await self.store("list_people")
         except StoreDown:
             return None
-        return [p for p in found if isinstance(p, dict) and p.get("issuer") == self.issuer]  # type: ignore[attr-defined]
+        return shared_confirmations.at_issuer(found, self.issuer)  # type: ignore[arg-type]
 
     async def read_confirmations(self) -> tuple[list[dict], bool]:
         """The newest CONFIRMATIONS_MAX confirmations, and whether there were more (then an early confirmer can be
         missing from them, and a count of who has not confirmed would be wrong)."""
-        rows = list(await self.store("confirmations", CONFIRMATIONS_MAX + 1))  # type: ignore[call-overload]
-        return rows[:CONFIRMATIONS_MAX], len(rows) > CONFIRMATIONS_MAX
+        rows = await self.store("confirmations", CONFIRMATIONS_MAX + 1)
+        return shared_confirmations.capped(rows, CONFIRMATIONS_MAX)  # type: ignore[arg-type]
 
     async def confirmations(self, request: Request, viewer: Viewer) -> Response:
         title = t("confirmations_title")
@@ -1527,6 +1488,9 @@ class Portal:
             body += f'<p><a href="{esc(CONFIRMATIONS_PATH)}">{esc(t("confirmations_all"))}</a></p>\n'
             return await self.render(request, 200, viewer, CONFIRMATIONS_PATH, heading, body)
         body = crumbs + pages.pagehead(title, pages.paragraphs(t("confirmations_intro"), cls="lede"), downloads) + warning
+        if self.share_target is not None:  # the admin page exists only with sharing; it links back to this page
+            body += (f'<p class="meta"><a href="{esc(ADMIN_PAGE_PATH)}#confirmations-view">'
+                     f'{esc(t("confirmations_admin_page"))}</a></p>\n')
         if guidelines:
             summary = []
             for doc in guidelines:

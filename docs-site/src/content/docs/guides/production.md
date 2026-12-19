@@ -126,7 +126,7 @@ logs go (for example Docker's logging driver and its rotation, or your log colle
 
 ### Remove a person
 
-On the admin page, under **People and roles**, choose **Remove person** next to them and confirm. This deletes their
+On the admin page, under **People and roles**, open **More** in their row, choose **Remove person** and confirm. This deletes their
 record, roles and guideline confirmations; the audit keeps its entries, without their name or e-mail address. The same through the API:
 `POST /admin/api/people/<id>/forget` (see [Tokens, people and the audit](../../reference/mcp/#tokens-people-and-the-audit)).
 Someone who signs in again is recorded again: to keep a person out, take them out of the client at your identity

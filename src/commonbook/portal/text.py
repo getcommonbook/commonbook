@@ -266,6 +266,7 @@ TEXT: dict[str, str] = {
     "admin_confirmations": "Guideline confirmations",
     "admin_confirmations_text": "Who confirmed which version of which guideline, and who has not yet.",
     "admin_page": "Proposals, tokens and people",
+    "confirmations_admin_page": "The same counts on the admin page, with the names per guideline on request",
     "admin_page_text": "Review shared skills, hand out agent tokens and give people their roles.",
     "content_revision": "Portal content: {revision}, read {when}.",
     "content_revision_commit": "commit {commit}",

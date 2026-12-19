@@ -30,6 +30,10 @@ TOKENS: dict[str, tuple[str, str]] = {
     "mark-left": ("#0B6E69", "#5CC4B9"),
     "mark-right": ("#A65B12", "#E8A456"),
     "mark-shared": ("#1B2130", "#111714"),
+    # A block of exact text (the admin page's SKILL.md). Light: the dark slab of the design. Dark: recessed, the page
+    # ground under a card with light text, not an inverted bright block.
+    "code-bg": ("#1C2420", "#111714"),
+    "code-ink": ("#F2F5EF", "#E8EEE9"),
 }
 
 # With prefers-contrast: more: decorative borders become input-strength borders and meta text becomes text.
@@ -60,6 +64,7 @@ PAIRS: tuple[Pair, ...] = (
     Pair("on-accent", "accent", 4.5, "primary button text"),
     Pair("on-accent", "accent-2", 4.5, "primary button text, hover"),
     Pair("bg", "ink", 4.5, "current navigation item, code blocks"),
+    Pair("code-ink", "code-bg", 4.5, "exact text on the admin page (SKILL.md)"),
     Pair("sun-ink", "sun", 4.5, "progress text on the sun tint"),
     Pair("sun-ink", "surface", 4.5, "progress text on a card"),
     Pair("ok", "surface", 4.5, "confirmed text"),

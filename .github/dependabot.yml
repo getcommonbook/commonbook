@@ -10,6 +10,9 @@ updates:
   - package-ecosystem: bun           # docs-site uses bun (bun.lock); the npm ecosystem would not update the lockfile
     directory: /docs-site
     schedule: { interval: weekly }
+  - package-ecosystem: bun           # jsdom for the admin page behaviour tests (tests/js/bun.lock)
+    directory: /tests/js
+    schedule: { interval: weekly }
   - package-ecosystem: docker        # the digest-pinned base image and uv image in the Dockerfile
     directory: /
     schedule: { interval: weekly }

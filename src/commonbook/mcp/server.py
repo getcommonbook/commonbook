@@ -68,7 +68,7 @@ GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me 
 or the session themselves, and the admin API takes the session cookie in place of a token; a request with the cookie
 that changes something needs an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON Content-Type. The same page lists and
 makes agent tokens, gives people the administrator role and shows the audit, under /admin/api with the same rules
-(accounts.py).
+(accounts.py), and, with the portal on, who confirmed which guideline (confirmations.py).
 
 With COMMONBOOK_PORTAL_* set, the server also serves the portal for people under /portal (commonbook.portal), which
 checks every request itself; its paths pass BearerAuth without a token.
@@ -114,6 +114,7 @@ from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END
 from ..sources import share
 from . import accounts as accounts_mod
+from . import confirmations as confirmations_mod
 from . import oidc as oidc_mod
 from .admin_page import PAGE as ADMIN_PAGE
 
@@ -131,7 +132,8 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 # Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
-ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?|" + accounts_mod.SESSION_PATHS)
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?|" + accounts_mod.SESSION_PATHS
+                                 + "|" + confirmations_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
 NOT_ADMIN_TOKEN = "this token is not an administrator"
@@ -606,8 +608,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     site = portal_mod.load(login) if portal is _FROM_ENV else portal
     if site is not None and not isinstance(site, portal_mod.PortalConfig):
         raise TypeError(f"portal must be a portal.PortalConfig or None, not {type(site).__name__}")
+    portal_site = None
     if site is not None:
-        portal_mod.Portal(site, get_store, login, share_target, admins, AGENT_SCOPE_KEY, accounts).add_to(server)
+        portal_site = portal_mod.Portal(site, get_store, login, share_target, admins, AGENT_SCOPE_KEY, accounts)
+        portal_site.add_to(server)
 
     def review_proposal(number: int, skill_md: str, sha: str) -> None:
         """Ask the AI reviewer and keep its answer with the proposal. Runs beside the call that proposed it; a
@@ -800,6 +804,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             offered = {"oidc": login is not None, "tokens": bool(admins)}
             if accounts is not None:
                 offered["accounts"] = True
+                if portal_site is not None:  # the page shows the portal link and the guideline confirmations
+                    offered["portal"] = True
             return JSONResponse(offered, headers=NO_STORE)
 
         @server.custom_route(ADMIN_API + "/{number:int}/approve", methods=["POST"], include_in_schema=False)
@@ -818,6 +824,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         if accounts is not None:
             accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)
+            if portal_site is not None:
+                _confirmation_routes(server, admin_caller, portal_site, accounts)
     if login is not None and (share_target is not None or site is not None):
         _oidc_routes(server, login, admins, accounts, site)
 
@@ -1237,6 +1245,35 @@ def _sign_in_page(status: int, text: str) -> PlainTextResponse:
     """A plain text answer of the sign-in routes: no markup, so nothing in it can run."""
     return PlainTextResponse(f"{text}\n\nCommonbook administration: {ADMIN_PATH}\n", status_code=status,
                              headers=OIDC_HEADERS)
+
+
+def _confirmation_routes(server: MCPServer, caller: Callable[[Request], tuple[str, str] | JSONResponse],
+                         site: portal_mod.Portal, accounts: accounts_mod.Accounts) -> None:
+    """/admin/api/confirmations (confirmations.py), reading the guidelines and the confirmations through the portal
+    and the people through accounts."""
+    async def guidelines() -> Sequence[confirmations_mod.Guideline]:
+        try:
+            return (await site.content()).guidelines
+        except Exception as e:  # ContentUnavailable, or a source that fails some other way
+            log.warning("confirmations: the portal content could not be read: %s", type(e).__name__)
+            raise confirmations_mod.Unavailable(confirmations_mod.CONTENT_UNAVAILABLE) from None
+
+    async def rows() -> Sequence[dict]:
+        try:
+            # one more than counted, so the routes can tell whether there were more (confirmations.capped)
+            return await site.store("confirmations", confirmations_mod.ROWS_MAX + 1)  # type: ignore[return-value]
+        except Exception as e:  # the portal's StoreDown
+            log.warning("confirmations: the confirmations could not be read: %s", type(e).__name__)
+            raise confirmations_mod.Unavailable(confirmations_mod.UNAVAILABLE) from None
+
+    async def people() -> Sequence[dict]:
+        try:
+            return await run_in_threadpool(lambda: accounts.store().list_people())
+        except Exception as e:  # only the kind: a database error may quote what it was given
+            log.warning("confirmations: people could not be read: %s", type(e).__name__)
+            raise confirmations_mod.Unavailable(confirmations_mod.UNAVAILABLE) from None
+
+    confirmations_mod.add_routes(server, caller, guidelines, rows, people, accounts.issuer)
 
 
 NOT_AN_ADMINISTRATOR = ("You are signed in at your identity provider, but your account is not a Commonbook "
