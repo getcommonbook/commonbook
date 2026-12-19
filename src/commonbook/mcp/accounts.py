@@ -66,8 +66,9 @@ UNAVAILABLE = "the database is unavailable right now; try again later"
 NO_STORE = {"Cache-Control": "no-store"}
 NEW_TOKEN_NOTICE = ("Copy this token now and give it to the agent. Commonbook keeps only its hash and cannot show it "
                     "again.")
-LOCK_OUT = ("you are an administrator through this role only: taking it away would lock you out. Ask another "
-            "administrator to do it.")
+# Nobody changes their own roles or removes themselves: a role given to yourself would outlast your group or e-mail
+# address at the identity provider, and taking one away could lock you out.
+SELF_CHANGE = "you cannot change your own roles or remove yourself. Ask another administrator to do it."
 
 API = "/admin/api"
 TOKENS_PATH = API + "/tokens"
@@ -468,7 +469,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
     # ---------- people ----------
     def person_row(person: dict, actor: Actor) -> dict:
         return {k: person[k] for k in ("id", "name", "email", "email_verified", "idp_admin", "first_seen",
-                                       "last_sign_in", "roles")} | {"me": is_self(actor, person),
+                                       "last_sign_in", "roles", "granted")} | {"me": is_self(actor, person),
                                                                     "current_issuer": person["issuer"] == issuer}
 
     @server.custom_route(PEOPLE_PATH, methods=["GET"], include_in_schema=False)
@@ -504,8 +505,8 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
             return _refuse(UNAVAILABLE, 503)
         if person is None:
             return _refuse("there is no such person", 404)
-        if change != "grant" and actor.via == "role" and is_self(actor, person):  # type: ignore[arg-type]
-            return _refuse(LOCK_OUT, 409)
+        if is_self(actor, person):  # type: ignore[arg-type]  # any session; a token administrator has no person
+            return _refuse(SELF_CHANGE, 409)
         try:
             if change == "forget":
                 done = await in_store(lambda: accounts.store().forget_person(person_id, actor.for_store(issuer)))
@@ -560,8 +561,12 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
             reasons = ([p["idp_admin"]] if p["idp_admin"] and current else []) + \
                       (["role"] if "admin" in p["roles"] and current else [])
             if reasons:
-                rows.append({"id": p["id"], "name": p["name"], "email": p["email"], "via": reasons,
-                             "last_sign_in": p["last_sign_in"], "me": is_self(actor, p)})
+                row = {"id": p["id"], "name": p["name"], "email": p["email"], "via": reasons,
+                       "last_sign_in": p["last_sign_in"], "me": is_self(actor, p)}
+                if "role" in reasons:  # the exception: it outlasts removal from the provider's group
+                    grant = p.get("granted", {}).get("admin") or {}
+                    row["role_granted"] = {"by": grant.get("by"), "at": grant.get("at")}
+                rows.append(row)
         answer["people"] = rows
         return JSONResponse(answer, headers=NO_STORE)
 

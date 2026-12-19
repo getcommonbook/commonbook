@@ -29,6 +29,7 @@ caption { text-align: left; font-weight: 600; padding: 0 0 0.25rem; }
 th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere; }
 td .actions { margin-top: 0; }
+.granted { color: var(--warn); font-weight: 700; }
 """
 
 SECTIONS: str = r"""
@@ -360,11 +361,21 @@ SCRIPT: str = r"""
     return Array.isArray(person.roles) && person.roles.indexOf("admin") >= 0;
   }
 
+  // "role granted in Commonbook by <who> on <date>", from {by, at}; such a role outlasts removal from a group.
+  function grantText(grant) {
+    var by = grant && typeof grant.by === "string" && grant.by ? grant.by : "someone who was removed since";
+    return "role granted in Commonbook by " + by + " on " + dateOr(grant && grant.at, "an unknown date");
+  }
+
+  function adminGrant(person) {
+    return person.granted && typeof person.granted === "object" ? person.granted.admin : null;
+  }
+
   function adminReasons(person) {
     var why = [];
     if (person.idp_admin === "group") { why.push("yes, by group (at last sign-in)"); }
     if (person.idp_admin === "email") { why.push("yes, by e-mail address (at last sign-in)"); }
-    if (hasAdminRole(person)) { why.push("yes, by role in Commonbook"); }
+    if (hasAdminRole(person)) { why.push("yes, " + grantText(adminGrant(person))); }
     return why.length ? why.join("; ") : "no";
   }
 
@@ -386,7 +397,8 @@ SCRIPT: str = r"""
       cell(row, typeof person.email === "string" && person.email ?
         person.email + (person.email_verified === true ? "" : " (not verified)") : "-");
       cell(row, dateOr(person.last_sign_in, "-"));
-      cell(row, adminReasons(person));
+      var reasons = cell(row, adminReasons(person));
+      if (hasAdminRole(person)) { reasons.className = "granted"; }
       offerPerson(cell(row, ""), person);
       t.body.appendChild(row);
     });
@@ -420,6 +432,10 @@ SCRIPT: str = r"""
 
   function offerPerson(action, person) {
     action.textContent = "";
+    if (person.me === true) {
+      action.appendChild(make("span", "hint", "Another administrator can change this."));
+      return;
+    }
     var name = personName(person);
     var box = make("div", "actions");
     [hasAdminRole(person) ? "revoke" : "grant", "forget"].forEach(function (kind) {
@@ -478,7 +494,6 @@ SCRIPT: str = r"""
   function viaText(via) {
     if (via === "group") { return "group at the identity provider (at last sign-in)"; }
     if (via === "email") { return "e-mail address in the settings (at last sign-in)"; }
-    if (via === "role") { return "role given in Commonbook"; }
     return String(via);
   }
 
@@ -495,13 +510,24 @@ SCRIPT: str = r"""
         stringList(body.groups), "None");
       addList(target, "E-mail addresses in COMMONBOOK_OIDC_ADMIN_EMAILS", stringList(body.emails), "None");
     }
-    var people = Array.isArray(body.people) ? body.people : [];
-    addList(target, "People who are administrators", people.filter(function (p) { return p && typeof p === "object"; })
-      .map(function (p) {
-        var name = typeof p.name === "string" && p.name ? p.name : "(no name)";
-        var via = Array.isArray(p.via) ? p.via.map(viaText).join("; ") : "";
-        return name + (p.me === true ? " (you)" : "") + (p.email ? " <" + String(p.email) + ">" : "") + ": " + via;
-      }), "None yet");
+    var people = (Array.isArray(body.people) ? body.people : []).filter(function (p) { return p && typeof p === "object"; });
+    function line(p) {
+      var name = typeof p.name === "string" && p.name ? p.name : "(no name)";
+      var via = Array.isArray(p.via) ? p.via.map(function (v) {
+        return v === "role" ? grantText(p.role_granted) : viaText(v);
+      }).join("; ") : "";
+      return name + (p.me === true ? " (you)" : "") + (p.email ? " <" + String(p.email) + ">" : "") + ": " + via;
+    }
+    var granted = people.filter(function (p) { return p.role_granted && typeof p.role_granted === "object"; });
+    addList(target, "People who are administrators by group or e-mail address",
+      people.filter(function (p) { return granted.indexOf(p) < 0; }).map(line), "None yet");
+    target.appendChild(make("h3", "granted", "People with an administrator role granted in Commonbook"));
+    target.appendChild(make("p", "hint", "The exception: such a role stays when the person leaves the group at the " +
+      "identity provider. Take it away here when it is no longer needed."));
+    if (!granted.length) { target.appendChild(make("p", "none", "None")); return; }
+    var list = make("ul", "");
+    granted.forEach(function (p) { list.appendChild(make("li", "granted", line(p))); });
+    target.appendChild(list);
   }
 
   // ----- audit -----

@@ -231,11 +231,11 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin` and `last_used_at`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false` and `ignored` (the environment has the same name). Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
 | `POST /admin/api/tokens` | body `{"name": "<agent>"}`: makes a token. 201 `{"id", "name", "token", "notice"}`. `token` is the raw token: this is the only answer that holds it |
 | `POST /admin/api/tokens/<id>/revoke` | revokes a database token; `{"ok": true}`. 404 for an id that is not an active database token: environment tokens are revoked in the environment |
-| `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `me` and `current_issuer` |
+| `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `granted` (per role `{"by", "at"}`: who gave it and when; `by` is `null` when that person was removed since), `me` and `current_issuer` |
 | `POST /admin/api/people/<id>/grant` | body `{"role": "admin"}`: gives the role. `{"ok": true, "changed": bool}` (`false` when they had it) |
 | `POST /admin/api/people/<id>/revoke` | body `{"role": "admin"}`: takes the role away; a session that rests on it ends |
 | `POST /admin/api/people/<id>/forget` | deletes the person and their roles; the audit keeps its entries without the name |
-| `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in` and `me`. With the database down: the settings only, `"database": false` |
+| `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in`, `me` and, with `role`, `role_granted` (`{"by", "at"}`). With the database down: the settings only, `"database": false` |
 | `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
 
 | Status | Meaning |
@@ -244,7 +244,7 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | 400 | a body or `limit` that does not follow the rules above, a name that breaks the name rule, an unknown role |
 | 401, 403, 415 | as for the proposal routes |
 | 404 | no such token or person |
-| 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or the change would take away the caller's own last way in |
+| 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or a signed-in caller changes their own roles or record (grant, revoke or remove; a token administrator has no record) |
 | 503 | the database could not be reached |
 
 Database tokens are checked after the environment tokens, against a copy kept in each server process that is read
@@ -261,7 +261,7 @@ session itself. The answers are not cached and send no `Referer`.
 | Route | What |
 |---|---|
 | `GET /admin/login` | starts a sign-in: a redirect to the provider's authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`, redirect URI `<COMMONBOOK_PUBLIC_URL>/admin/callback`) and a signed, `HttpOnly`, `SameSite=Lax` cookie with those values for 10 minutes. 503 when the provider's discovery document cannot be read or used |
-| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 503 when its discovery document cannot be read or 4 sign-ins are already being finished. A failed callback clears only the pre-login cookie, never an existing session |
+| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read or 4 sign-ins are already being finished. A failed callback clears only the pre-login cookie, never an existing session |
 | `POST /admin/logout` | clears the session cookie (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
 | `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 401 otherwise |
 

@@ -493,15 +493,24 @@ class Store:
         return {r for (r,) in rows}
 
     def list_people(self) -> list[dict]:
-        """Everyone who signed in, most recent first, with their roles."""
+        """Everyone who signed in, most recent first, with their roles and, per role, who gave it and when
+        (`granted`: {role: {"by", "at"}}; "by" is None when that person was removed since)."""
         with self.pool.connection() as c:
             rows = c.execute(
                 """SELECT p.id, p.issuer, p.subject, p.name, p.email, p.email_verified, p.idp_admin, p.first_seen,
                           p.last_sign_in, coalesce(array_agg(r.role ORDER BY r.role) FILTER (WHERE r.role IS NOT NULL), '{}')
                    FROM people p LEFT JOIN person_roles r ON r.person = p.id
                    GROUP BY p.id ORDER BY p.last_sign_in DESC, p.id DESC""").fetchall()
+            grants = c.execute(
+                f"""SELECT r.person, r.role, r.granted_at,
+                           {_WHO.format(t='r.granted_by_token', p='r.granted_by_person', alias='gp')}
+                    FROM person_roles r LEFT JOIN people gp ON gp.id = r.granted_by_person""").fetchall()
+        granted: dict[int, dict] = {}
+        for pid, role, at, by in grants:
+            granted.setdefault(int(pid), {})[role] = {"by": by, "at": _iso(at)}
         return [{"id": int(i), "issuer": iss, "subject": sub, "name": n, "email": e, "email_verified": bool(v),
-                 "idp_admin": a, "first_seen": _iso(f), "last_sign_in": _iso(ls), "roles": list(roles)}
+                 "idp_admin": a, "first_seen": _iso(f), "last_sign_in": _iso(ls), "roles": list(roles),
+                 "granted": granted.get(int(i), {})}
                 for i, iss, sub, n, e, v, a, f, ls, roles in rows]
 
     def person(self, person_id: int) -> dict | None:

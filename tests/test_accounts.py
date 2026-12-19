@@ -40,6 +40,7 @@ class FakeAccountStore:
         self.down = False
         self.people: dict[int, dict] = {}
         self.roles: dict[int, set[str]] = {}
+        self.grants: dict[tuple[int, str], tuple] = {}  # (person, role) -> (who, at)
         self.tokens: dict[int, dict] = {}
         self.env_usage: dict[str, str] = {}
         self.entries: list[dict] = []
@@ -141,7 +142,9 @@ class FakeAccountStore:
 
     def list_people(self):
         self._up()
-        return [{"id": i, **p, "roles": sorted(self.roles.get(i, ()))}
+        return [{"id": i, **p, "roles": sorted(self.roles.get(i, ())),
+                 "granted": {r: {"by": self._who(self.grants[(i, r)][0]), "at": self.grants[(i, r)][1]}
+                             for r in sorted(self.roles.get(i, ()))}}
                 for i, p in sorted(self.people.items(), key=lambda kv: kv[1]["last_sign_in"], reverse=True)]
 
     def person(self, person_id):
@@ -161,6 +164,10 @@ class FakeAccountStore:
         if (role in held) == grant:
             return False
         (held.add if grant else held.discard)(role)
+        if grant:
+            self.grants[(person_id, role)] = (who, _now())
+        else:
+            self.grants.pop((person_id, role), None)
         self._audit("role_grant" if grant else "role_revoke", who, target_person=person_id, role=role)
         return True
 
@@ -565,6 +572,10 @@ def test_a_role_given_in_commonbook(gitea, store, idp, caplog):
         assert client.get(srv.ADMIN_API).status_code == 200
         admins = client.get(acc.ADMINISTRATORS_PATH).json()
         assert [(p["name"], p["via"], p["me"]) for p in admins["people"]] == [("Uma User", ["role"], True)]
+        assert admins["people"][0]["role_granted"]["by"] == "token alice"
+        assert admins["people"][0]["role_granted"]["at"].startswith("20")
+        listed = next(p for p in client.get(acc.PEOPLE_PATH).json()["people"] if p["me"])
+        assert listed["granted"]["admin"]["by"] == "token alice"
         assert admins["tokens"] == [{"name": "alice", "defined_in": srv.ADMINS_ENV}]
         assert admins["groups"] == ["cb-admins"] and admins["emails"] == ["boss@example.org"]
 
@@ -578,28 +589,57 @@ def test_a_role_given_in_commonbook(gitea, store, idp, caplog):
     assert "signed in: admin=u-2 via=oidc (role)" in log
 
 
-def test_nobody_takes_away_their_own_last_way_in(gitea, store, idp):
+BOSS = {"sub": "u-3", "name": "Bo Boss", "email": "boss@example.org", "email_verified": True, "groups": ["staff"]}
+CHANGES = (("grant", {"role": "admin"}), ("revoke", {"role": "admin"}), ("forget", {}))
+
+
+def _refused_on_self(client, person_id):
+    for change, body in CHANGES:
+        r = client.post(f"{acc.PEOPLE_PATH}/{person_id}/{change}", headers=PAGE, json=body)
+        assert r.status_code == 409 and r.json()["error"] == acc.SELF_CHANGE, (change, r.text)
+
+
+@pytest.mark.parametrize("claims,via", [(ADMIN, "group"), (BOSS, "email")])
+def test_nobody_gives_themselves_a_role_that_outlasts_their_group(gitea, store, idp, claims, via):
+    client, _ = _setup(gitea, store, idp)
+    with client:
+        assert _sign_in(client, idp, claims).status_code == 303
+        me = next(p for p in client.get(acc.PEOPLE_PATH).json()["people"] if p["me"])
+        assert me["idp_admin"] == via
+        _refused_on_self(client, me["id"])
+        assert store.roles.get(me["id"], set()) == set() and me["id"] in store.people  # nothing changed
+        assert [e["action"] for e in store.entries] == []
+        # The same session may still change someone else.
+        client.cookies.clear()
+        assert _sign_in(client, idp, USER).status_code == 403
+        assert _sign_in(client, idp, claims).status_code == 303
+        uma = next(p for p in client.get(acc.PEOPLE_PATH).json()["people"] if p["name"] == "Uma User")
+        assert client.post(f"{acc.PEOPLE_PATH}/{uma['id']}/grant", headers=PAGE, json={"role": "admin"}).status_code == 200
+
+
+def test_nobody_changes_the_role_their_session_rests_on(gitea, store, idp):
     client, _ = _setup(gitea, store, idp)
     with client:
         assert _sign_in(client, idp, USER).status_code == 403
         uma = next(p for p in client.get(acc.PEOPLE_PATH, headers=_as(ALICE)).json()["people"])
         client.post(f"{acc.PEOPLE_PATH}/{uma['id']}/grant", headers=_as(ALICE), json={"role": "admin"})
         assert _sign_in(client, idp, USER).status_code == 303
-        for change, body in (("revoke", {"role": "admin"}), ("forget", {})):
-            r = client.post(f"{acc.PEOPLE_PATH}/{uma['id']}/{change}", headers=PAGE, json=body)
-            assert r.status_code == 409 and r.json()["error"] == acc.LOCK_OUT
-        assert client.get(srv.ADMIN_API).status_code == 200  # still in
+        assert client.get(oidc.ME_PATH).json()["sub"] == "u-2"
+        _refused_on_self(client, uma["id"])
+        assert client.get(srv.ADMIN_API).status_code == 200  # still in, role still there
+        assert store.roles[uma["id"]] == {"admin"}
 
-        # A group administrator with a role too may drop the role: the group still lets them in.
-        client.cookies.clear()
-        assert _sign_in(client, idp, ADMIN).status_code == 303
-        ada = next(p for p in client.get(acc.PEOPLE_PATH).json()["people"] if p["me"])
-        assert ada["idp_admin"] == "group"
-        assert client.post(f"{acc.PEOPLE_PATH}/{ada['id']}/grant", headers=PAGE, json={"role": "admin"}).status_code == 200
-        assert client.post(f"{acc.PEOPLE_PATH}/{ada['id']}/revoke", headers=PAGE, json={"role": "admin"}).status_code == 200
-        assert client.get(srv.ADMIN_API).status_code == 200
-        # and may take the role away from someone else
-        assert client.post(f"{acc.PEOPLE_PATH}/{uma['id']}/revoke", headers=PAGE, json={"role": "admin"}).status_code == 200
+
+def test_a_token_administrator_has_no_person_so_the_self_rule_does_not_apply(gitea, store, idp):
+    client, _ = _setup(gitea, store, idp)
+    with client:
+        # Even a person whose name equals the token's name is someone else to the token.
+        assert _sign_in(client, idp, {**USER, "name": "alice"}).status_code == 403
+        person = next(p for p in client.get(acc.PEOPLE_PATH, headers=_as(ALICE)).json()["people"])
+        assert person["me"] is False
+        for change, body in CHANGES:
+            r = client.post(f"{acc.PEOPLE_PATH}/{person['id']}/{change}", headers=_as(ALICE), json=body)
+            assert r.status_code == 200, (change, r.text)
 
 
 def test_environment_administrators_stay(gitea, store, idp):
@@ -613,6 +653,7 @@ def test_environment_administrators_stay(gitea, store, idp):
         assert _sign_in(client, idp, ADMIN).status_code == 303  # and she comes back at the next sign-in
         admins = client.get(acc.ADMINISTRATORS_PATH).json()
         assert [(p["name"], p["via"]) for p in admins["people"]] == [("Ada Admin", ["group"])]
+        assert "role_granted" not in admins["people"][0]  # only a role given in Commonbook is marked
         # no route changes a token administrator: environment tokens have no database id
         assert client.post(f"{acc.TOKENS_PATH}/0/revoke", headers=PAGE, json={}).status_code == 404
 

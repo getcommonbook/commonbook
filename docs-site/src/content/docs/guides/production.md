@@ -115,6 +115,11 @@ Everything lives in your own Postgres. Nothing is sent anywhere else.
 
 The forge tokens are not stored in the database. `/metrics` exposes counts and scores per agent, never a search text.
 
+The server log is not in the database, but it holds personal data too: with sign-in set up, it names people by the
+provider's subject, as `sub=<subject>` for a refused sign-in and `admin=<subject>` for a sign-in and each admin
+action. **Remove a person** does not touch the log. How long logs are kept is your choice: it is set where the
+logs go (for example Docker's logging driver and its rotation, or your log collector).
+
 ### Remove a person
 
 On the admin page, under **People and roles**, choose **Remove person** next to them and confirm. This deletes their
@@ -123,4 +128,4 @@ record and roles; the audit keeps its entries, without their name or e-mail addr
 Someone who signs in again is recorded again: to keep a person out, take them out of the client at your identity
 provider. Searches and outcomes are recorded per agent token, not per person, so they are not part of this; tokens the
 person made stay until an administrator revokes them. A backup of the database still holds what was removed until
-the backup itself is deleted.
+the backup itself is deleted, and the server log keeps its lines until it is rotated (see above).

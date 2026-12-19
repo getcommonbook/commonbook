@@ -383,21 +383,28 @@ are not an administrator: Commonbook can only give a role to someone it knows. A
 provider's issuer and subject (`sub`); the page shows the name and e-mail address the provider gave.
 
 An administrator can give a person the role **administrator**, and take it away. The person gets in at their next
-sign-in; taking the role away ends their session at once (within 5 seconds in other server processes). These rules
-keep the installation safe:
+sign-in; taking the role away ends their session at once (within 5 seconds in other server processes).
+
+Groups at your identity provider are the main way to make someone an administrator; a role given in Commonbook is the
+exception, for someone you cannot put in a group. **Such a role stays when the person leaves the provider's group**:
+it ends only when an administrator takes it away here, or the person can no longer sign in at the provider. The page
+marks these people and says who gave the role and when ("role granted in Commonbook by ... on ..."); check that list
+when someone leaves. These rules keep the installation safe:
 
 - **The environment always wins.** Administrators by token name (`COMMONBOOK_ADMINS`), by group
   (`COMMONBOOK_OIDC_ADMIN_GROUPS`) or by e-mail address (`COMMONBOOK_OIDC_ADMIN_EMAILS`) are shown, but nothing on
   the page removes them. Removing someone's role or their record does not lock out someone who is also an
   administrator by group or e-mail address.
-- **Nobody removes their own last way in.** Someone signed in through a role given in Commonbook cannot take that
-  role away from themselves or remove their own record. Another administrator can.
+- **Nobody changes their own roles.** A signed-in administrator cannot give themselves a role, take one away from
+  themselves or remove their own record, whatever made them an administrator (group, e-mail address or role). So
+  nobody can give themselves a role that outlasts their group, and nobody locks themselves out. Another administrator
+  can make the change. A token administrator has no person record, so this rule does not touch them.
 - **Everything is audited.** Each token made or revoked, role given or taken away and person removed is written to
   the audit trail with who did it, what and to whom, in the same database transaction as the change.
 
 The section **Administrators and why** lists the administrator tokens, groups and e-mail addresses from the
 settings, and the people who are an administrator, with the reason: a group or e-mail address (as at their last
-sign-in) or a role given in Commonbook.
+sign-in) or a role granted in Commonbook, with who granted it and when. People with a granted role are listed apart.
 
 **Remove a person** deletes their record and their roles. The audit trail keeps its entries without their name: they
 show "a removed person". Tokens they made stay until someone revokes them. A person who signs in again is recorded

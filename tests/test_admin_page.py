@@ -195,3 +195,14 @@ def test_changes_ask_for_confirmation() -> None:
     for text in ("Yes, revoke", "Yes, make administrator", "Yes, take it away", "Yes, remove", "Cancel",
                  "Read-only: change it in ", "cannot be removed on this page", "Nothing changed yet."):
         assert text in PAGE, text
+
+
+def test_a_role_granted_in_commonbook_stands_out_and_nobody_is_offered_a_change_to_themselves() -> None:
+    from commonbook.mcp import accounts_page
+
+    script = accounts_page.SCRIPT
+    for text in ('"role granted in Commonbook by "', "People with an administrator role granted in Commonbook",
+                 "stays when the person leaves the group", 'reasons.className = "granted"',
+                 "if (person.me === true) {", "Another administrator can change this."):
+        assert text in script, text
+    assert ".granted { color: var(--warn); font-weight: 700; }" in accounts_page.STYLE

@@ -11,8 +11,10 @@
   30 seconds; "last used" is written about once a minute. Everyone who signs in with the identity provider is now
   recorded (`people`: issuer, subject, name, e-mail address, last sign-in), so an administrator can give them the
   administrator role (`person_roles`) or take it away, which ends a session that rests on it at once. Administrators
-  from the environment (token names, groups, e-mail addresses) cannot be removed on the page, and nobody can take away
-  their own last way in. Every change is written to the audit trail (`admin_audit`), which the page shows. New routes
+  from the environment (token names, groups, e-mail addresses) cannot be removed on the page, and a signed-in
+  administrator cannot change their own roles or record (409), so nobody gives themselves a role that outlasts their
+  group at the provider. Such a role is the exception to groups: the page and `GET /admin/api/administrators` list
+  people with a role granted in Commonbook apart, with who granted it and when. Every change is written to the audit trail (`admin_audit`), which the page shows. New routes
   under `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators` and `/admin/api/audit`; see the guide
   section "Users and tokens". The tables are created by the server and by the sync job. `--hash-token` works as before.
 - Admin page: administrators can sign in with the organisation's OpenID Connect identity provider (any provider that

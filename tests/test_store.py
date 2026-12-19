@@ -365,6 +365,8 @@ def test_people_roles_and_removal(store):
     assert store.account_snapshot("https://other.example")[1] == []
     people = store.list_people()
     assert [(p["name"], p["email"], p["roles"]) for p in people] == [("Uma U.", None, ["admin"])]
+    assert list(people[0]["granted"]) == ["admin"] and people[0]["granted"]["admin"]["by"] == "token alice"
+    assert people[0]["granted"]["admin"]["at"].startswith("20")
     assert store.person(uma)["subject"] == "u-2"
     # someone with a session but no row yet makes a change: they get a row
     ada_actor = {"issuer": ISSUER, "subject": "u-1", "name": "Ada"}
