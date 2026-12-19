@@ -49,6 +49,12 @@ SCRIPT = """
     };
     for (const el of document.querySelectorAll("[data-js]")) el.hidden = false;
     pressTheme();
+    const navRow = document.querySelector(".nav ul");
+    const navHere = document.querySelector(".nav a[aria-current]");
+    if (navRow && navHere && navRow.scrollWidth > navRow.clientWidth) {
+      const row = navRow.getBoundingClientRect(), here = navHere.getBoundingClientRect();
+      navRow.scrollLeft += here.left - row.left - (row.width - here.width) / 2;
+    }
 
     const copyBar = (after, label, value, linkText) => {
       const bar = document.createElement("div");
@@ -329,7 +335,7 @@ def page(chrome: Chrome, current: str, title: str, body: str, search: bool = Tru
             f'</head>\n<body{data}>\n{SYMBOLS}\n<a class="skip" href="#main">{esc(t("skip"))}</a>\n'
             f'<header class="wrap">\n<div class="top"><a class="brand" href="{esc(chrome.home)}"{home_current}>{mark()}'
             f'{wordmark(esc(t("site")))}</a>{head_search}<div class="who">{who}{theme}</div></div>\n{nav}</header>\n'
-            f'<main id="main">\n{body}\n</main>\n'
+            f'<main id="main"><div class="wrap">\n{body}\n</div></main>\n'
             f'<footer class="wrap"><p class="help"><a href="{esc(chrome.help)}">{esc(t("footer_help"))}</a></p>'
             f'<p>{esc(t("footer"))}</p></footer>\n</body>\n</html>\n')
 

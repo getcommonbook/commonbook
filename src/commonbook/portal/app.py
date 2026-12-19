@@ -770,8 +770,8 @@ class Portal:
             attrs = f' data-step="{esc(doc.id)}" data-title="{esc(doc.title)}"'
             attrs += f' data-computed="{state}"' if state else ""
             cls = ' class="done"' if state == "done" else ""
-            items.append(f'<li{cls}{attrs}><span class="dot" aria-hidden="true"></span>'
-                         f'<a href="{link(START_PATH, fragment="step-" + doc.id)}">{esc(doc.title)}</a></li>')
+            items.append(f'<li{cls}{attrs}><a href="{link(START_PATH, fragment="step-" + doc.id)}">'
+                         f'<span class="dot" aria-hidden="true"></span>{esc(doc.title)}</a></li>')
         progress = esc(t("home_week_progress", done="{done}", total="{total}"))
         return (f'<aside class="week" aria-labelledby="week-h"><h2 id="week-h">{esc(t("home_week"))}</h2>'
                 f'<p class="meta" data-progress="{progress}" data-js hidden></p><ol class="trail">{"".join(items)}</ol>'
@@ -836,7 +836,7 @@ class Portal:
             lede += f'<p><a href="{link(FAQ_PATH, {"open": token_help.id}, "q-" + token_help.id)}">{esc(t("connect_token_link"))}</a></p>'
         body = [pages.pagehead(title, lede),
                 f'<div class="copyrow"><label for="mcp-url">{esc(t("connect_server"))}</label>'
-                f'<input id="mcp-url" class="mono" readonly value="{esc(self.cfg.mcp_url)}" '
+                f'<input id="mcp-url" type="text" class="mono" readonly value="{esc(self.cfg.mcp_url)}" '
                 f'data-copy="{esc(t("copy_address"))}"></div>\n']
         if content.connect:
             body.append(f'<nav class="choose" aria-labelledby="choose-h"><h2 id="choose-h">{esc(t("connect_choose"))}'

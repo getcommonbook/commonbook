@@ -216,7 +216,7 @@ TEXT: dict[str, str] = {
     "catalog_next": "Next page",
     "catalog_pages": "Pages",
     "catalog_unavailable_title": "The index is unavailable right now",
-    "catalog_unavailable": "The index is unavailable right now. Try again later.",
+    "catalog_unavailable": "Commonbook cannot reach its index. Try again in a few minutes.",
     "catalog_still_work": "These work as usual",
     "catalog_still_work_text": ("The guidelines, the steps under Start here and the questions come from the portal's "
                                 "own content."),

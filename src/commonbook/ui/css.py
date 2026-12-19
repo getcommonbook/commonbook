@@ -65,13 +65,20 @@ FRAME = """
 .headsearch{flex:1 1 16rem;max-inline-size:26rem}
 .headsearch form{display:flex;align-items:center;gap:var(--s2);background:var(--surface);border:2px solid var(--field);border-radius:var(--r-pill);padding-block:.15rem;padding-inline:.9rem .15rem}
 .headsearch form:focus-within{outline:3px solid var(--accent);outline-offset:3px}
-.headsearch input{border:0;background:transparent;min-block-size:40px;padding:0;inline-size:100%;font:inherit;color:var(--ink)}
+.headsearch input[type=search]{border:0;border-radius:0;background:transparent;min-block-size:40px;padding:0;inline-size:100%;font:inherit;color:var(--ink)}
 .headsearch input:focus-visible{outline:none}
 .headsearch .ico{color:var(--ink-2)}
 .theme{display:inline-flex;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-pill);padding:3px}
 .theme button{display:grid;place-items:center;inline-size:2.25rem;block-size:2.25rem;border-radius:50%;border:0;background:transparent;color:var(--ink-2);cursor:pointer;padding:0}
 .theme button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
-.nav ul{list-style:none;display:flex;flex-wrap:wrap;gap:var(--s2);margin:0;padding-block:0 var(--s4);padding-inline:0}
+.nav ul{list-style:none;display:flex;flex-wrap:nowrap;gap:var(--s2);margin:0;padding-block:4px var(--s4);padding-inline:4px;
+  overflow-x:auto;overscroll-behavior-inline:contain;scroll-snap-type:inline proximity;scroll-padding-inline:var(--s4);scrollbar-width:thin}
+.nav li{flex:none;scroll-snap-align:start}
+.nav a{white-space:nowrap}
+@media (max-width:64rem){
+  .nav ul{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 2.5rem),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 2.5rem),transparent);padding-inline-end:2.5rem}
+  .nav ul:dir(rtl){-webkit-mask-image:linear-gradient(to left,#000 calc(100% - 2.5rem),transparent);mask-image:linear-gradient(to left,#000 calc(100% - 2.5rem),transparent)}
+}
 .nav a{display:inline-flex;align-items:center;gap:.4rem;padding:.5rem 1rem;border-radius:var(--r-pill);color:var(--ink);text-decoration:none;
   background:var(--surface);border:1px solid var(--line);min-block-size:44px;font-weight:600;font-size:var(--t-s)}
 .nav a:hover{border-color:var(--accent);color:var(--ink)}
@@ -323,7 +330,7 @@ FLOWS = """
 .summary .card h2{font-size:var(--t-l);font-family:var(--sans)}
 .summary p{margin:0}
 .big-n{font:700 var(--t-2xl)/1 var(--round)}
-.state h3{font-size:var(--t-xl)}
+.state h3{font-size:var(--t-l);margin-block:var(--s5) var(--s2)}
 .find{display:block;margin-block:var(--s4) var(--s5);max-inline-size:44rem}
 .find label{display:block;font-weight:700;margin-block-end:var(--s2)}
 .tags{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-block:0 var(--s3)}
@@ -332,6 +339,23 @@ FLOWS = """
 .mine{margin-block-start:var(--s7)}
 .stuck{max-inline-size:52rem}
 .qa .answer>.meta{margin-block-start:var(--s3)}
+p>.ico.i:first-child{vertical-align:-.25em;margin-inline-end:.4rem}
+.headsearch input[type=search],.bigsearch input[type=search]{flex:1 1 0;inline-size:0;min-inline-size:0}
+.headsearch{min-inline-size:0}
+.headsearch .btn,.bigsearch .btn{flex:none;border-radius:var(--r-pill)}
+.headsearch form{padding:.2rem;padding-inline-start:.9rem}
+p.ask{display:flex;gap:var(--s2);align-items:center;margin:0;font-weight:600}
+.itemhero~section>h2{font-size:var(--t-xl);margin-block:var(--s6) var(--s3)}
+.copyrow label{flex-basis:100%;font-weight:700}
+.copyrow+h2{margin-block-start:var(--s6)}
+.itemhero~section{max-inline-size:46rem}
+.prevnext a{display:grid;gap:.15rem;max-inline-size:22rem;padding:var(--s3) var(--s4);border:1px solid var(--line);border-radius:var(--r-btn);background:var(--surface);text-decoration:none;color:var(--ink)}
+.prevnext a:hover{border-color:var(--accent);color:var(--ink)}
+.prevnext a[rel=next]{margin-inline-start:auto;text-align:end}
+.prevnext .meta{color:var(--ink-2);font-size:var(--t-s)}
+.pagehead p.meta{font-size:var(--t-s)}
+.changed{display:flex;gap:var(--s3);align-items:flex-start}
+.changed>.i{color:var(--sun-ink);margin-block-start:.2rem}
 """
 
 ADMIN = """
