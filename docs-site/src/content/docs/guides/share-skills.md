@@ -123,12 +123,20 @@ administrator is named (see [Setup](#setup-for-the-administrator)).
    [Sign in with your identity provider](#sign-in-with-your-identity-provider)), or paste your Commonbook token. The
    page itself is open and holds no data, so anyone can load it; its API needs an administrator. A token is kept in
    the browser tab's `sessionStorage`: it is gone when you close the tab or choose Sign out.
-2. The page lists the open proposals, oldest first (at most 50). Each shows the skill's name, when it was proposed,
-   the automatic pattern checks, the AI review if there is one, and the full `SKILL.md`. The pattern checks are run
-   again when the page loads, on the text as it is stored.
+2. The page lists the open proposals, oldest first (at most 50). Each shows the skill's name, a summary line (skill
+   or MCP server, when it was proposed, the AI review's verdict and the number of findings), the automatic pattern
+   checks, the AI review if there is one, and the full `SKILL.md`. The pattern checks are run again when the page
+   loads, on the text as it is stored.
 3. Read the text. After approval agents read it as instructions, so check that it does what its description says
    and nothing else.
-4. Choose Approve or Reject. The page asks for confirmation first.
+4. Choose Approve or Reject. A dialog asks for confirmation first and says what happens; for Approve it names the
+   commit you read. **Cancel** (or Escape) closes it without a change.
+
+A navigation bar under the heading leads to each section of the page, with counts for the proposals, active tokens
+and people. Times are shown in one format in UTC, for example "18 Dec 2026, 10:00 UTC". The page follows the light or
+dark setting of your system, and on a narrow screen each table row becomes a card. A session from the identity
+provider shows a note five minutes before it ends, with a link to sign in again. The page needs JavaScript; without
+it, it says so and nothing else happens. Agents and the portal keep working.
 
 Approving is bound to what the page showed you. If the proposal changed after you opened it, the approval is refused
 ("this proposal changed after you opened it; refresh and read it again"), and the server tells the forge to merge only
@@ -343,8 +351,9 @@ each sign-in, refusal and sign-out with the subject. It never holds a code, a to
 ## Users and tokens
 
 The admin page also shows who can use Commonbook and lets an administrator change that without touching the
-deployment. It has four more sections: agent tokens, people and roles, the administrators and why, and an audit
-trail. They need the same sign-in as the proposals: an administrator's token or an administrator's session.
+deployment. It has more sections: agent tokens, people and roles, guideline confirmations (with the
+[portal](../portal/) on), the administrators and why, and an audit trail. They need the same sign-in as the
+proposals: an administrator's token or an administrator's session.
 
 ### Agent tokens
 
@@ -359,8 +368,11 @@ There are two kinds, and a name can be in only one of the two places:
 - **Tokens made on the page.** Type the agent's name and choose **Create token**. The server makes a random token
   (32 bytes from Python's `secrets`, 64 hex characters), shows it once with a **Copy token** button, and keeps only
   its sha256 in the database. Give it to the agent over a private channel, then choose **Done, hide it**. The page
-  cannot show it again: when it is lost, revoke it and make a new one. **Revoke** asks for a confirmation and then
-  refuses the token from the agent's next request. A revoked name can be used again for a new token.
+  cannot show it again: when it is lost, revoke it and make a new one. Until you choose **Done, hide it**, the
+  browser asks before you leave or reload the page. **Revoke** asks for a confirmation and then refuses the token
+  from the agent's next request. A revoked name can be used again for a new token.
+
+Members do not make their own tokens: an administrator makes one for each agent and gives it to its owner.
 
 Names follow the same rule as in `COMMONBOOK_MCP_TOKENS`: 1 to 64 letters, digits, `.`, `_` or `-`, starting with a
 letter or digit. The page refuses a name that the environment already has, and `default`. When the environment later
@@ -384,7 +396,9 @@ are not an administrator: Commonbook can only give a role to someone it knows. A
 provider's issuer and subject (`sub`); the page shows the name and e-mail address the provider gave.
 
 An administrator can give a person the role **administrator**, and take it away. The person gets in at their next
-sign-in; taking the role away ends their session at once (within 5 seconds in other server processes).
+sign-in; taking the role away ends their session at once (within 5 seconds in other server processes). Each change
+asks for a confirmation in a dialog. **Remove person** sits under **More** in the person's row. A filter above the
+list finds people by name or e-mail address.
 
 Groups at your identity provider are the main way to make someone an administrator; a role given in Commonbook is the
 exception, for someone you cannot put in a group. **Such a role stays when the person leaves the provider's group**:
@@ -419,6 +433,27 @@ counts from the person's next sign-in; taking it away, or removing the person, e
 Roles given in Commonbook are a second source next to your identity provider. If your provider manages groups, an
 administrator group there is easier to review and to take away when someone leaves; use the role here when that is
 not possible.
+
+### Guideline confirmations
+
+With the [portal](../portal/) on, the section **Guideline confirmations** shows, per guideline, how many people
+confirmed its current version, only an older version, and not the current version (older or none: the portal's
+"not confirmed yet"), and how many people confirmed each version. It shows
+no names until you ask: choose a guideline and a group (for example the people who have not confirmed the current
+version) and **Show names**. **Download as CSV** saves that list as a file. Each list of names and each download is
+written to the server log with who asked. The numbers are the same as on the portal's
+[confirmations page](../portal/#guidelines-and-confirmations) (the same code counts both), which the section links to;
+**Portal administration** at the top goes to the portal's administrators' page.
+
+Commonbook only knows people who signed in at least once. Someone who never signed in is unknown here and is not
+counted; the section says how many people Commonbook knows. To check against everyone in your organisation, compare
+the export with the list from your identity provider.
+
+### Audit trail
+
+The audit trail shows the newest 100 changes, newest first; a filter narrows it to one kind of change. The full list
+is in the database (`admin_audit`); [`GET /admin/api/audit?limit=500`](../../reference/mcp/#tokens-people-and-the-audit)
+returns up to 500.
 
 ## Limits
 

@@ -64,8 +64,8 @@ AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the rule of serve
 ADMINS_ENV = "COMMONBOOK_ADMINS"  # server.ADMINS_ENV; a test keeps them equal
 UNAVAILABLE = "the database is unavailable right now; try again later"
 NO_STORE = {"Cache-Control": "no-store"}
-NEW_TOKEN_NOTICE = ("Copy this token now and give it to the agent. Commonbook keeps only its hash and cannot show it "
-                    "again.")
+NEW_TOKEN_NOTICE = ("Copy this token now and give it to its owner through a private channel. Commonbook keeps only its "
+                    "hash, so it will not be shown again.")
 # Nobody changes their own roles or removes themselves: a role given to yourself would outlast your group or e-mail
 # address at the identity provider, and taking one away could lock you out.
 SELF_CHANGE = "you cannot change your own roles or remove yourself. Ask another administrator to do it."

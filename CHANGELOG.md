@@ -35,6 +35,31 @@
 - PostgreSQL image: pgvector 0.8.7 to 1.0.0, now built on Debian 13. An existing database needs one manual step after
   the upgrade (update the extension, reindex, refresh the collation version); see "To pgvector 1.0" in Upgrading. CI
   tests and scans the same version.
+- Admin page: new design ("Front door", the portal's look, from the shared `src/commonbook/ui/` stylesheet, icons and
+  brand mark, plus the page's own rules) and the fixes from the UX and accessibility reviews. A
+  section navigation with counts (proposals, active tokens, people); light and dark follow the system; tables become
+  stacked cards on narrow screens; one date format in UTC inside `<time>`. Every confirmation (approve, reject,
+  revoke, each role change, remove person) is one native `<dialog>` that names the action and its consequence, starts
+  on Cancel and gives focus back; Remove person sits under **More**. Focus moves to a visible place when content
+  appears or disappears (sign-in, sign-out, a finished action), status messages are live regions, busy buttons keep
+  focus (`aria-disabled`), input borders reach 3:1, headings follow on (h3 names, h4 inside a proposal), every table
+  is named once. A `<noscript>` message replaces the blank page without JavaScript. A session from the identity
+  provider warns five minutes before it ends. The new token is labelled "(shown once)", and the browser asks before
+  leaving the page until it is hidden. With the portal on, the page links to the portal's administration
+  (`/portal/admin`, which links back) and gets a **Guideline confirmations** section: counts per guideline and version, names only on request (a filter), and a CSV export; it
+  says that people who never signed in are unknown to Commonbook. New routes `GET /admin/api/confirmations` and
+  `GET /admin/api/confirmations.csv` (administrators only, logged per list; CSV cells that look like a formula get a
+  leading `'`); `GET /admin/api/config` adds `"portal": true` when the portal is on. People get a filter; the audit
+  trail a filter by kind and "Showing the latest 100 changes". The page keeps its hash-based CSP with one style and
+  one script, text through `textContent`, no storage but the tab's token, and the same sign-out rule.
+- Guideline confirmations are counted once, in `src/commonbook/confirmations.py`, for both `/portal/admin` and the
+  admin page: the same people (signed in at the configured identity provider), the same rule for the 10,000 newest
+  rows (limited only when there are more; the admin page used to say so at exactly 10,000) and the same CSV cell
+  defusing, so the two pages always show the same numbers. The portal's confirmations page links to the admin page's
+  section and back. The admin page's columns are the portal's (current, older only, not the current version), and its
+  first list, "have not confirmed the current version", now includes people who confirmed only an older version
+  (before, it listed only people who confirmed none; that group is now "confirmed no version", `state=open`; new
+  `state=missing` and `"missing"` count). The `ui` tokens add `code-bg` and `code-ink` (exact text, recessed in dark) and a refresh icon.
 - Portal: a browser that opens a portal page without a session (`signed-in` access) is now sent to the sign-in and
   back to that page afterwards, instead of a 401 page; the return page is limited to the portal's own pages. A page
   address with a slash after it (`/portal/`) no longer gets the JSON 401 of the agents' API: BearerAuth lets every
