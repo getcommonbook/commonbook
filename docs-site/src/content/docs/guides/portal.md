@@ -112,7 +112,7 @@ COMMONBOOK_PUBLIC_URL: ${COMMONBOOK_PUBLIC_URL}
 
 | | Reading pages and search | Confirming a guideline | Confirmations page | Confirmations export (`.json`) |
 |---|---|---|---|---|
-| Not signed in, `signed-in` access | no: a page with a sign-in link | no | no | no |
+| Not signed in, `signed-in` access | no: to the sign-in, and back to that page after it | no | no | no |
 | Not signed in, `network` access | yes | no | no | no |
 | Signed in (member) | yes | yes | no | no |
 | Signed in administrator | yes | yes | yes | yes |
@@ -128,7 +128,14 @@ may see all of that, and keep the server off the internet. Signed-in access is t
 
 The server checks this on every request; the pages hide nothing that the server would allow.
 
-**Signing in.** `/portal/login` sends the browser to your identity provider, through the same client and redirect URI
+**Signing in.** A browser that opens a portal page without a session, with `signed-in` access, is sent to
+`/portal/login` (303) and, after signing in, back to that page. The page travels in the signed pre-login cookie and
+only a portal page can be named (the pages in the table above, with their query); anything else returns to the front
+page, so the sign-in cannot send anyone to another site. A request that sends a token, asks for JSON
+(`Accept: application/json`) or is not a `GET` keeps the 401. A page address with a slash after it (`/portal/`) goes
+to the page without it (308).
+
+`/portal/login` sends the browser to your identity provider, through the same client and redirect URI
 as the admin page (`<COMMONBOOK_PUBLIC_URL>/admin/callback`): you register nothing new. Coming back, a person in an
 administrator (by group, e-mail address or the administrator role on the admin page) gets the administrator's
 session; anyone else the provider signs in becomes a **member**. With `COMMONBOOK_PORTAL_MEMBER_GROUPS` set, only a

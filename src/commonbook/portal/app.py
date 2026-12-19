@@ -79,6 +79,32 @@ EXPORT_PATH = PREFIX + "/admin/confirmations.json"
 # Every path the portal may serve: BearerAuth lets them through without a token, and the portal checks them itself.
 ROUTE_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, GUIDELINE_PATH, CONFIRM_PATH, FAQ_PATH,
                          NEWS_PATH, CATALOG_PATH, ITEM_PATH, LOGIN_PATH, LOGOUT_PATH, CONFIRMATIONS_PATH, EXPORT_PATH})
+# The pages a sign-in may return to (return_target): the ones a person reads, never sign-in, sign-out, a change or the
+# export. NEXT is the parameter of /portal/login that names it.
+RETURN_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, GUIDELINE_PATH, FAQ_PATH, NEWS_PATH,
+                          CATALOG_PATH, ITEM_PATH, CONFIRMATIONS_PATH})
+NEXT = "next"
+RETURN_FIELDS_MAX = 10
+
+
+def return_target(value: object) -> str:
+    """Where a sign-in may send the browser back to: one of RETURN_PATHS with its query, rebuilt from its parts and
+    at most oidc.BACK_MAX characters; HOME_PATH for anything else. Never another host or scheme: the path comes from
+    the allow-list, not from the request."""
+    if not isinstance(value, str) or not value or len(value) > oidc_mod.BACK_MAX:
+        return HOME_PATH
+    try:
+        parts = urllib.parse.urlsplit(value)
+        fields = urllib.parse.parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query),
+                                        max_num_fields=RETURN_FIELDS_MAX)
+    except ValueError:
+        return HOME_PATH
+    path = next((p for p in RETURN_PATHS if p == parts.path), None)
+    if path is None or parts.scheme or parts.netloc or parts.fragment:
+        return HOME_PATH
+    query = urllib.parse.urlencode(fields)
+    target = path + ("?" + query if query else "")
+    return target if oidc_mod.back_path(target) == target else HOME_PATH
 
 # What a route needs. READ: signed in, or anyone with COMMONBOOK_PORTAL_ACCESS=network. SIGNED: a member's or an
 # administrator's session. ADMIN: an administrator's session. EXPORT: that, or an administrator's bearer token.
@@ -230,13 +256,14 @@ def after_sign_in(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.F
     """The callback's answer for a sign-in started at /portal/login; None for any other (the admin flow, unchanged).
     Runs in a worker thread, after accounts.after_sign_in recorded the person and gave a role administrator a
     session. An administrator gets the administrator's session, someone else a member session when member_via() lets
-    them in. Either way the browser goes to the portal's front page: never to an address from the request."""
+    them in. Either way the browser goes back to the page that asked for the sign-in (return_target), or to the
+    front page: never to an address outside the portal."""
     if done.to != "portal":
         return None
     secure = login.config.secure
     if done.session is not None and done.cookie is not None:
         log.info("oidc: signed in: admin=%s via=oidc (%s) to=portal", done.sub, done.via)
-        response: Response = RedirectResponse(HOME_PATH, status_code=303, headers=SIGN_IN_HEADERS)
+        response: Response = RedirectResponse(return_target(done.back), status_code=303, headers=SIGN_IN_HEADERS)
         response.set_cookie(login.session_cookie, done.cookie, max_age=login.config.session_seconds, path="/",
                             secure=secure, httponly=True, samesite="strict")
         # And a member cookie: a browser leaves the Strict one off when a link from mail or chat opens the portal,
@@ -256,7 +283,7 @@ def after_sign_in(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.F
         return response
     _, cookie = login.member_session(done.sub, done.name, via)
     log.info("oidc: signed in: member=%s via=%s to=portal", done.sub, via)
-    response = RedirectResponse(HOME_PATH, status_code=303, headers=SIGN_IN_HEADERS)
+    response = RedirectResponse(return_target(done.back), status_code=303, headers=SIGN_IN_HEADERS)
     # Lax: a link to the portal from mail or chat opens it signed in. A member cookie changes nothing without an
     # Origin equal to the public URL and a JSON body, which a cross-site form cannot send.
     response.set_cookie(login.member_cookie, cookie, max_age=login.config.session_seconds, path="/", secure=secure,
@@ -271,7 +298,10 @@ _LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 class HostGuard:
     """ASGI wrapper for a server bound to 127.0.0.1, localhost or ::1: a portal request must name a loopback host or
     the public URL's host in its Host header (421 otherwise), so a page on another site cannot read the portal by
-    pointing its own host name at 127.0.0.1. Bound to any other address, the reverse proxy in front decides."""
+    pointing its own host name at 127.0.0.1. Bound to any other address, the reverse proxy in front decides.
+
+    Also, on any address: a GET of a portal page with a slash after it ("/portal/", "/portal/faq/") goes to the page
+    with a relative 308, so the Location never depends on the Host header or a proxy's scheme."""
 
     def __init__(self, app: ASGIApp, bound: str, public_url: str):
         self.app = app
@@ -286,6 +316,14 @@ class HostGuard:
             if not (host == self.public_host or name in _LOOPBACK):
                 await PlainTextResponse("Invalid Host header", status_code=421)(scope, receive, send)
                 return
+        path = scope.get("path") or ""
+        if (scope["type"] == "http" and scope.get("method") in ("GET", "HEAD") and path.endswith("/")
+                and path.rstrip("/") in ROUTE_PATHS):
+            query = (scope.get("query_string") or b"").decode("latin-1")
+            location = path.rstrip("/") + ("?" + query if query else "")
+            await Response(status_code=308, headers={"Location": location, "Cache-Control": "no-store"})(
+                scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 
@@ -311,6 +349,16 @@ def _when(value: object) -> str:
 
 def _kind(kind: object) -> str:
     return t(f"kind_{kind}") if kind in KINDS else str(kind)
+
+
+def _wants_page(request: Request) -> bool:
+    """A browser opening a page: GET or HEAD, with no Authorization header and with no Accept header or one that
+    takes HTML. A script that asks for JSON, or sends a token (an agent's, which the page does not take, or one
+    BearerAuth did not know), keeps the 401."""
+    if request.method not in ("GET", "HEAD") or "authorization" in request.headers:
+        return False
+    accept = ",".join(request.headers.getlist("accept")).lower()
+    return not accept or "text/html" in accept or "*/*" in accept
 
 
 def _single(request: Request, name: str) -> str | None:
@@ -472,6 +520,12 @@ class Portal:
             return JSONResponse({"error": t("confirm_needs_session")}, 401, headers=JSON_HEADERS)
         if needs == ADMIN and viewer.signed_in:
             return self.html(403, viewer, "", t("forbidden"), pages.paragraphs(t("forbidden")))
+        if self.login is not None and not token and _wants_page(request):
+            # A person who opened a link: to the sign-in, and back to this page after it.
+            wanted = request.url.path + ("?" + request.url.query if request.url.query else "")
+            location = LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: return_target(wanted)})
+            return RedirectResponse(location, status_code=303,
+                                    headers=SIGN_IN_HEADERS)
         message = t("sign_in_needed") if self.login is not None else t("sign_in_unavailable")
         return self.html(401, viewer, "", t("sign_in_title"), pages.paragraphs(message))
 
@@ -867,8 +921,9 @@ class Portal:
     async def sign_in(self, request: Request, viewer: Viewer) -> Response:
         login = self.login
         assert login is not None  # the route exists only with sign-in
+        back = return_target(request.query_params.get(NEXT))
         try:
-            started = await run_in_threadpool(login.start, "portal")
+            started = await run_in_threadpool(login.start, "portal", back)
         except oidc_mod.OidcError as e:
             log.warning("oidc: sign-in could not start: %s", e)
             return PlainTextResponse(f"{t('sign_in_failed')}\n", status_code=503, headers=SIGN_IN_HEADERS)
