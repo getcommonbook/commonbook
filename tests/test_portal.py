@@ -337,6 +337,13 @@ def _call(client: TestClient, path: str, method: str, headers: dict | None = Non
     return client.get(path, headers=headers or {}, follow_redirects=False)
 
 
+def _signed_out(client: TestClient, path: str = portal_app.HOME_PATH) -> bool:
+    """Whether a browser opening `path` is sent to the sign-in (and back to `path` after it)."""
+    r = client.get(path, follow_redirects=False)
+    wanted = portal_app.LOGIN_PATH + "?" + urllib.parse.urlencode({portal_app.NEXT: path})
+    return r.status_code == 303 and r.headers["location"] == wanted
+
+
 def _routes(folder, idp):
     with _client(folder, idp) as client:  # the route list of a portal with sign-in
         portal = portal_app.Portal(_site(folder, srv.load_login(_env(idp))), lambda: None, srv.load_login(_env(idp)),
@@ -346,7 +353,7 @@ def _routes(folder, idp):
 
 
 EXPECTED = {  # what each kind of caller gets, per kind of route, with COMMONBOOK_PORTAL_ACCESS=signed-in
-    "anonymous": {"read": 401, "signed": 401, "admin": 401, "export": 401},
+    "anonymous": {"read": 303, "signed": 401, "admin": 303, "export": 401},  # 303: to the sign-in, see test_portal_signin
     "member": {"read": 200, "signed": 409, "admin": 403, "export": 401},
     "admin": {"read": 200, "signed": 409, "admin": 200, "export": 200},
     "token admin": {"read": 401, "signed": 401, "admin": 401, "export": 200},
@@ -391,11 +398,12 @@ def test_network_access_opens_reading_but_not_confirming_or_the_admin_pages(fold
         assert "Confirming needs sign-in" in page and CONFIRM_BUTTON not in page
 
 
-def test_an_anonymous_visitor_gets_a_sign_in_page_not_a_redirect(folder, idp):
+def test_a_script_that_asks_for_json_gets_the_sign_in_page_not_a_redirect(folder, idp):
     with _client(folder, idp) as client:
-        r = client.get(portal_app.HOME_PATH, follow_redirects=False)
+        r = client.get(portal_app.HOME_PATH, follow_redirects=False, headers={"Accept": "application/json"})
         assert r.status_code == 401 and f'href="{portal_app.LOGIN_PATH}"' in r.text
         _checked(r)
+        assert _signed_out(client)  # a browser is sent to the sign-in instead
 
 
 def test_a_member_never_reaches_the_admin_api(folder, idp):
@@ -418,7 +426,7 @@ def test_a_member_cookie_cannot_be_forged_or_turned_into_an_admin(folder, idp):
         forged = base64.urlsafe_b64encode(json.dumps({**payload, "p": "session"}).encode()).decode().rstrip("=")
         for bad in (f"{forged}.{mac}", f"{body}.{mac[:-2]}AA", body, ""):
             client.cookies.set("__Host-commonbook-member", bad, domain="commonbook.example")
-            assert client.get(portal_app.HOME_PATH).status_code == 401
+            assert _signed_out(client)
 
 
 def test_an_administrator_signing_in_through_the_portal_gets_the_admin_session(folder, idp, caplog):
@@ -486,7 +494,7 @@ def test_a_removed_person_is_out_on_their_next_request(folder, idp, clock):
         assert client.get(portal_app.HOME_PATH).status_code == 200
         store.forget(idp.issuer, USER["sub"])
         _later(clock)
-        assert client.get(portal_app.HOME_PATH).status_code == 401
+        assert _signed_out(client)
 
 
 def test_taking_the_member_role_away_ends_the_session(folder, idp, clock):
@@ -496,7 +504,7 @@ def test_taking_the_member_role_away_ends_the_session(folder, idp, clock):
         assert client.get(portal_app.HOME_PATH).status_code == 200
         store.people[(idp.issuer, USER["sub"])]["roles"].discard("member")
         _later(clock)
-        assert client.get(portal_app.HOME_PATH).status_code == 401
+        assert _signed_out(client)
 
 
 def test_member_groups_set_later_end_sessions_that_needed_none(tmp_path, idp, clock):
@@ -506,7 +514,7 @@ def test_member_groups_set_later_end_sessions_that_needed_none(tmp_path, idp, cl
         cookie = client.cookies.get("__Host-commonbook-member")
     with _client(folder, idp, store=store, **GROUPS) as client:  # the server restarted with member groups
         client.cookies.set("__Host-commonbook-member", cookie, domain="commonbook.example")
-        assert client.get(portal_app.HOME_PATH).status_code == 401
+        assert _signed_out(client)
 
 
 def test_a_former_role_administrator_keeps_no_access_through_the_member_cookie(folder, idp, clock):
@@ -519,7 +527,7 @@ def test_a_former_role_administrator_keeps_no_access_through_the_member_cookie(f
         assert client.get(portal_app.HOME_PATH).status_code == 200
         store.people[(idp.issuer, USER["sub"])]["roles"].discard("admin")
         _later(clock)
-        assert client.get(portal_app.HOME_PATH).status_code == 401  # not in the member groups, no longer an admin
+        assert _signed_out(client)  # not in the member groups, no longer an admin
 
 
 def test_a_member_session_that_cannot_be_checked_is_refused(folder, idp, clock):
@@ -527,7 +535,7 @@ def test_a_member_session_that_cannot_be_checked_is_refused(folder, idp, clock):
     with _member(folder, idp, store=store) as client:
         store.fail = True
         clock[0] += accounts_mod.STALE_SECONDS + 1
-        assert client.get(portal_app.HOME_PATH).status_code == 401
+        assert _signed_out(client)
 
 
 def test_removing_a_person_on_this_server_takes_them_out_at_once():
@@ -693,7 +701,7 @@ def test_sign_out_clears_both_cookies_and_needs_the_page_origin(folder, idp):
         assert r.status_code == 204
         cleared = " ".join(r.headers.get_list("set-cookie"))
         assert "__Host-commonbook-member=" in cleared and "__Host-commonbook-admin=" in cleared
-        assert client.get(portal_app.HOME_PATH).status_code == 401
+        assert _signed_out(client)
 
 
 def test_dns_rebinding_on_loopback_is_refused(folder):

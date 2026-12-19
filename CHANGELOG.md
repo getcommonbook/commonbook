@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Portal: a browser that opens a portal page without a session (`signed-in` access) is now sent to the sign-in and
+  back to that page afterwards, instead of a 401 page; the return page is limited to the portal's own pages. A page
+  address with a slash after it (`/portal/`) no longer gets the JSON 401 of the agents' API: BearerAuth lets every
+  path under `/portal` through, and the portal redirects it to the page or answers 404.
 - Admin page: users and tokens. An administrator can list every agent token (name, where it is defined, created when
   and by whom, last used, revoked; never the token or its hash), make a token for a named agent (32 random bytes,
   shown once, stored as its sha256 in the new `agent_tokens` table) and revoke it, effective from the next request

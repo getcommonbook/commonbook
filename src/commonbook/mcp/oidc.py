@@ -533,11 +533,22 @@ class Finished:
     email_verified: bool = False
     groups: frozenset[str] = frozenset()  # from the groups claim, for the portal's member check
     to: str = "admin"  # where the sign-in was started: one of DESTINATIONS, never a URL
+    back: str = ""  # a page of that destination to return to (back_path), checked again by the destination
 
 
 # Where a sign-in can return to. A fixed name in the signed pre-login cookie, so the callback never redirects to an
 # address that came from a request.
 DESTINATIONS = ("admin", "portal")
+BACK_MAX = 1000
+
+
+def back_path(value: object) -> str:
+    """A return page as the signed pre-login cookie may carry it: a path on this site ("/x", not "//x"), at most
+    BACK_MAX printable ASCII characters without a backslash, else "". The destination checks it against its own
+    pages before it redirects (portal.return_target)."""
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or len(value) > BACK_MAX:
+        return ""
+    return value if all(33 <= ord(c) < 127 and c != "\\" for c in value) else ""
 
 
 class OidcLogin:
@@ -561,10 +572,10 @@ class OidcLogin:
     def __repr__(self) -> str:
         return f"OidcLogin({self.config!r})"
 
-    def start(self, to: str = "admin") -> Started:
+    def start(self, to: str = "admin", back: str = "") -> Started:
         """A new sign-in: the provider's authorization URL and the pre-login cookie that holds state, nonce, the
-        PKCE verifier and where to return (`to`, one of DESTINATIONS). OidcError(503) when the provider's discovery
-        document cannot be had."""
+        PKCE verifier and where to return (`to`, one of DESTINATIONS, and a page there, `back`: back_path() or
+        dropped). OidcError(503) when the provider's discovery document cannot be had."""
         if to not in DESTINATIONS:
             raise ValueError(f"to must be one of {', '.join(DESTINATIONS)}")
         meta = self.provider.metadata()
@@ -576,7 +587,7 @@ class OidcLogin:
         endpoint = meta.authorization_endpoint
         url = endpoint + ("&" if urllib.parse.urlparse(endpoint).query else "?") + urllib.parse.urlencode(params)
         cookie = seal(self._login_key, {"p": "login", "state": state, "nonce": nonce, "verifier": verifier,
-                                        "to": to, "exp": int(_now()) + LOGIN_SECONDS})
+                                        "to": to, "back": back_path(back), "exp": int(_now()) + LOGIN_SECONDS})
         return Started(url, cookie)
 
     def _spend(self, state: str, expires: float) -> bool:
@@ -673,14 +684,15 @@ class OidcLogin:
         verified = claims.get("email_verified") is True
         groups = self.groups_of(claims)
         to = started.get("to") if started.get("to") in DESTINATIONS else "admin"
+        back = back_path(started.get("back"))
         if not via:
-            return Finished(claims["sub"], None, None, "", name, email, verified, groups, to)
-        return self.issue(claims["sub"], name, via, email, verified, groups, to)
+            return Finished(claims["sub"], None, None, "", name, email, verified, groups, to, back)
+        return self.issue(claims["sub"], name, via, email, verified, groups, to, back)
 
     def issue(self, sub: str, name: str, via: str, email: str | None = None, email_verified: bool = False,
-              groups: frozenset[str] = frozenset(), to: str = "admin") -> Finished:
-        """A session and its cookie for someone who is an administrator `via` one of SESSION_VIAS. `groups` and `to`
-        are carried on from the sign-in, for the portal."""
+              groups: frozenset[str] = frozenset(), to: str = "admin", back: str = "") -> Finished:
+        """A session and its cookie for someone who is an administrator `via` one of SESSION_VIAS. `groups`, `to`
+        and `back` are carried on from the sign-in, for the portal."""
         if via not in SESSION_VIAS:
             raise ValueError(f"via must be one of {', '.join(SESSION_VIAS)}")
         if to not in DESTINATIONS:
@@ -689,7 +701,7 @@ class OidcLogin:
         session = Session(sub, name, now + self.config.session_seconds, via)
         cookie = seal(self._session_key, {"p": "session", "sub": session.sub, "name": session.name, "iat": now,
                                           "exp": session.expires, "via": via})
-        return Finished(session.sub, session, cookie, via, name, email, email_verified, groups, to)
+        return Finished(session.sub, session, cookie, via, name, email, email_verified, groups, to, back_path(back))
 
     def validate_id_token(self, meta: Metadata, token: str, nonce: str) -> dict:
         """The ID token's claims after the checks of OpenID Connect Core 1.0, section 3.1.3.7: signature with the

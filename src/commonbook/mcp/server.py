@@ -1451,7 +1451,8 @@ def may_run_tokenless(host: str) -> bool:
 class BearerAuth:
     """ASGI wrapper: every request except GET /healthz needs `Authorization: Bearer <token>` of a known agent.
 
-    Exceptions: the paths in `open_paths` (exact matches), and the admin API paths (ADMIN_SESSION_PATHS) for a request
+    Exceptions: the paths in `open_paths` (exact matches), `open_prefix` and every path below it (the portal: it
+    checks each request itself, and answers a page it does not have with 404 or a redirect), and the admin API paths (ADMIN_SESSION_PATHS) for a request
     that AdminSessions found a valid session cookie on.
 
     The presented token is hashed and compared in constant time against every configured hash (no early exit), so
@@ -1463,11 +1464,12 @@ class BearerAuth:
     """
 
     def __init__(self, app: ASGIApp, tokens: Sequence[AgentToken], open_paths: frozenset[str] = OPEN_PATHS,
-                 accounts: accounts_mod.Accounts | None = None):
+                 accounts: accounts_mod.Accounts | None = None, open_prefix: str | None = None):
         if not tokens:
             raise ValueError("BearerAuth needs at least one token")
         self.app = app
         self.open_paths = open_paths
+        self.open_prefix = open_prefix  # a path and everything below it, open as well (the portal's)
         self._tokens = tuple(tokens)
         self.accounts = accounts
 
@@ -1504,6 +1506,10 @@ class BearerAuth:
         presented = self._presented(scope)
         return None if presented is None else await self.accounts.token_name(presented)
 
+    def _open(self, path: str) -> bool:
+        prefix = self.open_prefix
+        return path in self.open_paths or (prefix is not None and (path == prefix or path.startswith(prefix + "/")))
+
     @staticmethod
     def _duplicated(scope: Scope) -> bool:
         return sum(1 for name, _ in scope.get("headers") or [] if name.lower() == b"authorization") > 1
@@ -1519,7 +1525,7 @@ class BearerAuth:
         if agent is not None:
             scope[AGENT_SCOPE_KEY] = agent
             await self.app(scope, receive, send)
-        elif kind == "http" and scope["path"] in self.open_paths and not self._duplicated(scope):
+        elif kind == "http" and self._open(scope["path"]) and not self._duplicated(scope):
             await self.app(scope, receive, send)
         elif (kind == "http" and ADMIN_SESSION_KEY in scope and ADMIN_SESSION_PATHS.fullmatch(scope["path"])
               and not self._duplicated(scope)):
@@ -1600,9 +1606,8 @@ def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics
     app: ASGIApp = server.streamable_http_app(streamable_http_path=MCP_PATH, host=host)
     open_paths = OPEN_PATHS - {METRICS_PATH} if metrics_needs_token else OPEN_PATHS
     open_paths = open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths
-    open_paths = open_paths | portal_mod.ROUTE_PATHS if portal is not None else open_paths
     if tokens:
-        app = BearerAuth(app, tokens, open_paths, accounts)
+        app = BearerAuth(app, tokens, open_paths, accounts, portal_mod.PREFIX if portal is not None else None)
     if oidc is not None:
         app = AdminSessions(app, oidc, accounts)
     if portal is not None:
