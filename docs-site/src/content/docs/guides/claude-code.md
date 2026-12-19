@@ -26,6 +26,13 @@ For the reuse signals (`POST /signal`) it sends the hit's repository, kind and p
 the session id, the tool family and the seconds since the hit was shown. Never the prompt, the tool's input or
 output, file contents or the session id itself.
 
+The skills scan (`commonbook_skills.py`, see [Which of my skills are not in Commonbook yet](#which-of-my-skills-are-not-in-commonbook-yet))
+runs only when you start it. It then sends the `name` and `description` from the frontmatter of each local skill to
+`POST /skills/compare`, plus the name of the skill's folder when that differs from the name, and nothing else: not
+the body of a skill, not other files, not full paths. Run it with `--dry-run` first to see exactly what would be
+sent. The server stores no text of that request: it keeps a count per agent and logs the agent name and the number
+of skills.
+
 **What the server keeps:** each `/hint` call is stored as a search: the time, the agent name with `:hook` added, the
 prompt text as sent, the top hits and the time taken. Signals are stored without any text. Both are deleted after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days, 30 by default. Anyone who can read your Postgres or a backup of it can read
@@ -82,6 +89,40 @@ The endpoint accepts at most 16 KiB of `application/json` and refuses requests t
 [HTTP endpoints](../../reference/mcp/#http-endpoints)).
 
 Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../../reference/environment/).
+
+## Which of my skills are not in Commonbook yet
+
+The installer puts `commonbook_skills.py` next to the hook. It is not a hook: you run it yourself.
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --dry-run   # shows what would be sent, sends nothing
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py             # asks the server and prints three groups
+```
+
+It reads the frontmatter of `~/.claude/skills/*/SKILL.md` (more folders with `--skills-dir DIR`) and asks the server
+which of those skills the index already has:
+
+| Group | Meaning |
+|---|---|
+| new | no indexed skill has this name, and none is close |
+| similar | no indexed skill has this name, but the closest one has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75); it is shown with its link |
+| indexed | an indexed skill has the same name, or the name of the skill's folder |
+
+On a machine with only the MCP connection (no installer run), ask the agent which of your skills are not in
+Commonbook yet: it uses the [`compare_skills`](../../reference/mcp/#compare_skills) tool, which does the same
+comparison. There the agent decides what it sends, so there is no `--dry-run`; it is told to show you the names
+and descriptions first and to wait for your OK.
+
+"Indexed" means a skill with that name is in the index. Follow its link before you conclude it is yours: a common
+name such as `deploy` can belong to another team's skill.
+
+To keep a skill out of what is sent, pass `--exclude NAME` (repeatable; the skill's name or its folder name). An
+excluded skill is listed as excluded and is not in the request.
+
+A skill whose frontmatter cannot be read is listed as skipped with the reason. A description longer than 1000
+characters is cut for the comparison, and the output says for which skills. `--json` prints one JSON object instead.
+Nothing is uploaded or shared: the scan only reports. The body and the answer of the request are in
+[HTTP endpoints](../../reference/mcp/#http-endpoints).
 
 ## Was the hit used?
 

@@ -146,3 +146,20 @@ def test_owner_falls_back_to_repo_owner(sample, tmp_path, monkeypatch):
     rows, _ = runmod.index_repo(repo, tmp_path / "cache")
     assert all(r["owners"] == ["acme"] and r["owner_source"] == "repo" for r in rows)
     assert next(r for r in rows if r["kind"] == "skill")["web_url"] == "https://github.com/acme/tools/tree/main/skills/pdf-parse"
+
+
+def test_a_directory_with_mcp_md_is_an_mcp_server_unless_the_code_already_is(tmp_path):
+    listing = "---\nname: Ticket Search\ndescription: Search the ticket system by text.\n---\n# Ticket Search\nConnect with your own token.\n"
+    _w(tmp_path, "mcps/ticket-search/MCP.md", listing)
+    _w(tmp_path, "mcps/ticket-search/README.md", "# Still a doc\n\nNotes next to the description.\n")
+    _w(tmp_path, "notes/MCP.md", "# What MCP is\n\nNotes about the protocol, no frontmatter.\n")
+    _w(tmp_path, "mcp/jira/package.json", json.dumps({"name": "jira-mcp", "dependencies": {"@modelcontextprotocol/sdk": "^1"}}))
+    _w(tmp_path, "mcp/jira/MCP.md", "---\nname: other\ndescription: ignored, the code names this server\n---\n")
+    found = {(a.kind, a.path): a for a in detect(tmp_path)}
+    assert {k for k in found if k[0] == "mcp"} == {("mcp", "mcps/ticket-search"), ("mcp", "mcp/jira")}
+    assert not any(path.startswith("notes") for _, path in found)  # a file that is only called MCP.md is no server
+    assert ("doc", "mcps/ticket-search/README.md") in found
+    assert ("doc", "mcps/ticket-search/MCP.md") not in found
+    listed = found[("mcp", "mcps/ticket-search")]
+    assert (listed.name, listed.summary) == ("Ticket Search", "Search the ticket system by text.")
+    assert "Connect with your own token" in listed.body and found[("mcp", "mcp/jira")].name == "jira-mcp"

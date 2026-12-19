@@ -508,7 +508,14 @@ def _post_json(url: str, token: str, body: Dict[str, Any], timeout: float, limit
     """POST ``body`` as JSON with the bearer token and return at most ``limit`` bytes of a 2xx answer. Any other
     answer, a redirect included (it would send the token to whatever host it names), a timeout or a refused
     connection raises. urllib.request is imported here and not at the top: most hook runs (every Read and Bash)
-    send nothing, and importing it costs about 25 ms."""
+    send nothing, and importing it costs about 25 ms.
+
+    Proxies: urllib's default ProxyHandler reads ``http_proxy``, ``https_proxy`` and friends from the environment,
+    and would send an ``http://`` request, bearer token included, to the proxy in clear text. So an ``http://``
+    URL (loopback, or a remote one the config allowed with ``allow_insecure_http``) is sent directly, with an empty
+    ProxyHandler: ``no_proxy`` can only add exceptions to a proxy, so it cannot bring a proxy back. An ``https://``
+    URL keeps urllib's default proxy handling: the proxy then only sees a CONNECT, and the token travels inside the
+    TLS tunnel, so users behind a corporate proxy keep working. Any other scheme never gets a proxy either."""
     import urllib.request
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -518,7 +525,10 @@ def _post_json(url: str, token: str, body: Dict[str, Any], timeout: float, limit
     request = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"), method="POST",
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
+    handlers: List[Any] = [NoRedirect]
+    if request.type != "https":
+        handlers.append(urllib.request.ProxyHandler({}))
+    with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
         return response.read(limit)
 
 

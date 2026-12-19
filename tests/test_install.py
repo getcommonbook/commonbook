@@ -38,6 +38,7 @@ def env(tmp_path):
     shutil.copytree(SRC / "skills", proj / "skills")
     (proj / "hooks").mkdir()
     (proj / "hooks" / "commonbook_hint.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+    (proj / "hooks" / "commonbook_skills.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
 
     cfg = tmp_path / "cfg"
     cfg.mkdir()
@@ -101,6 +102,9 @@ def test_fresh_install(env):
     hook = cfg / "commonbook" / "hooks" / "commonbook_hint.py"
     assert hook.is_file()
     assert oct(hook.stat().st_mode & 0o777) == "0o644"
+    scan = cfg / "commonbook" / "hooks" / "commonbook_skills.py"
+    assert scan.is_file() and oct(scan.stat().st_mode & 0o777) == "0o644"
+    assert "commonbook_skills" not in (cfg / "settings.json").read_text(), "the scan is run by hand, not a hook"
 
     s = load(cfg)
     cmd = f'python3 "{hook}"'
@@ -675,6 +679,45 @@ def test_uninstall_leaves_a_symlinked_state_folder_alone(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert (elsewhere / "keep.json").is_file()
     assert "is a symlink, left alone" in r.stdout
+
+
+def test_skill_scan_is_installed_updated_and_removed_with_the_hook(env):
+    cfg = env["cfg"]
+    scan = cfg / "commonbook" / "hooks" / "commonbook_skills.py"
+    assert run(env).returncode == 0 and scan.is_file()
+    r = run(env)
+    assert "nothing to change" in r.stdout
+    scan.write_text("tampered")
+    scan.chmod(0o600)
+    r = run(env)
+    assert "skill scan: did install" in r.stdout
+    assert scan.read_text() == (env["script"].parent / "hooks" / "commonbook_skills.py").read_text()
+    assert oct(scan.stat().st_mode & 0o777) == "0o644"
+    r = run(env, "--uninstall", "--dry-run")
+    assert "skill scan: would remove" in r.stdout and scan.is_file()
+    r = run(env, "--uninstall")
+    assert r.returncode == 0 and "skill scan: did remove" in r.stdout
+    assert not scan.exists() and not (cfg / "commonbook").exists()
+
+
+def test_skill_scan_dry_run_installs_nothing(env):
+    r = run(env, "--dry-run")
+    assert r.returncode == 0 and "skill scan: would install" in r.stdout
+    assert not (env["cfg"] / "commonbook").exists()
+
+
+def test_scan_hint_is_printed_only_after_a_real_install_with_a_url(env):
+    scan = env["cfg"] / "commonbook" / "hooks" / "commonbook_skills.py"
+    url = ("--url", "https://cb.example/mcp", "--token-file", str(env["token_file"]))
+    assert "skills: to see" not in run(env, "--dry-run", *url).stdout
+    plain = run(env)
+    assert "skills: to see" not in plain.stdout
+    r = run(env, *url)
+    assert r.returncode == 0, r.stderr
+    line = [ln for ln in r.stdout.splitlines() if ln.startswith("skills: to see")]
+    assert len(line) == 1 and f"python3 {scan} --dry-run" in line[0]
+    assert SECRET not in r.stdout + r.stderr
+    assert "skills: to see" not in run(env, "--uninstall").stdout
 
 
 def test_dry_run_uninstall_keeps_the_state_folder(env):

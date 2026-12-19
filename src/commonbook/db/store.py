@@ -14,6 +14,7 @@ cb_meta pins the models and the dimension; a different model needs a fresh datab
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -206,6 +207,151 @@ def _create_signal_tables(c) -> None:
         PRIMARY KEY (agent, event))""")
 
 
+# Roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add. "member" lets
+# a person into the portal (commonbook.portal) when its member groups would not.
+ROLES = ("admin", "member")
+AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget")
+AUDIT_MAX = 500  # entries one audit() call returns at most
+
+
+class TokenLimit(ValueError):
+    """create_token: the most active tokens there may be are there already."""
+
+
+def _create_account_tables(c) -> None:
+    # People who signed in with the identity provider: who they are there (issuer + subject), the name and e-mail it
+    # gave, and whether its groups or e-mail list made them an administrator at their last sign-in ('group', 'email'
+    # or ''). Remove a person with forget_person; the audit keeps the entry without the name.
+    c.execute("""CREATE TABLE IF NOT EXISTS people (
+        id             bigserial PRIMARY KEY,
+        issuer         text NOT NULL,
+        subject        text NOT NULL,
+        name           text,
+        email          text,
+        email_verified boolean NOT NULL DEFAULT false,
+        idp_admin      text NOT NULL DEFAULT '',
+        first_seen     timestamptz NOT NULL DEFAULT now(),
+        last_sign_in   timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (issuer, subject))""")
+    # Roles given in Commonbook, one row per person and role. Who gave it is a token name or a person.
+    c.execute("""CREATE TABLE IF NOT EXISTS person_roles (
+        person            bigint NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+        role              text NOT NULL,
+        granted_at        timestamptz NOT NULL DEFAULT now(),
+        granted_by_token  text,
+        granted_by_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        PRIMARY KEY (person, role))""")
+    # Agent tokens made on the admin page: only the sha256 of the token. A revoked row stays, for the list and the
+    # audit; its name can then be used again.
+    c.execute("""CREATE TABLE IF NOT EXISTS agent_tokens (
+        id                bigserial PRIMARY KEY,
+        name              text NOT NULL,
+        digest            bytea NOT NULL UNIQUE,
+        created_at        timestamptz NOT NULL DEFAULT now(),
+        created_by_token  text,
+        created_by_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        last_used_at      timestamptz,
+        revoked_at        timestamptz,
+        revoked_by_token  text,
+        revoked_by_person bigint REFERENCES people (id) ON DELETE SET NULL)""")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS agent_tokens_active_name ON agent_tokens (name) WHERE revoked_at IS NULL")
+    # When a token from the environment was last used; the environment itself is never written.
+    c.execute("""CREATE TABLE IF NOT EXISTS env_token_usage (
+        name         text PRIMARY KEY,
+        last_used_at timestamptz NOT NULL)""")
+    # Every change made on the admin page to tokens and roles: who (a token name or a person), what, and to whom.
+    c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
+        id            bigserial PRIMARY KEY,
+        at            timestamptz NOT NULL DEFAULT now(),
+        action        text NOT NULL,
+        actor_token   text,
+        actor_person  bigint REFERENCES people (id) ON DELETE SET NULL,
+        target_token  text,
+        target_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        role          text)""")
+    c.execute("CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit (at)")
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _actor(c, actor: dict) -> tuple[str | None, int | None]:
+    """(token name, person id) of who made a change. A person who has a session but no row (signed in before people
+    were recorded) gets a row with what the session knows."""
+    if actor.get("token"):
+        return _text(actor["token"]), None
+    issuer, subject = actor.get("issuer"), actor.get("subject")
+    if not issuer or not subject:
+        raise ValueError("an actor is a token name or an issuer and a subject")
+    c.execute("INSERT INTO people (issuer, subject, name) VALUES (%s, %s, %s) ON CONFLICT (issuer, subject) DO NOTHING",
+              (issuer, subject, _opt_text(actor.get("name"))))
+    row = c.execute("SELECT id FROM people WHERE issuer = %s AND subject = %s", (issuer, subject)).fetchone()
+    return None, int(row[0])
+
+
+def _audit(c, action: str, actor: tuple[str | None, int | None], target_token: str | None = None,
+           target_person: int | None = None, role: str | None = None) -> None:
+    if action not in AUDIT_ACTIONS:
+        raise ValueError(f"unknown audit action {action!r}")
+    c.execute("""INSERT INTO admin_audit (action, actor_token, actor_person, target_token, target_person, role)
+                 VALUES (%s, %s, %s, %s, %s, %s)""", (action, actor[0], actor[1], target_token, target_person, role))
+
+
+# How a person or token that made a change is shown: the token name, the person's current name (e-mail, subject), or
+# a fixed text once the person is removed.
+_WHO = """CASE WHEN {t} IS NOT NULL THEN 'token ' || {t}
+               WHEN {p} IS NOT NULL THEN coalesce({alias}.name, {alias}.email, {alias}.subject)
+               ELSE NULL END"""
+
+
+def _create_portal_tables(c) -> None:
+    # After _create_account_tables: a confirmation points at a person.
+    # When each artifact was first loaded and when its content last changed, for the portal's news. Kept per
+    # (repo, kind, path) after the artifact is gone, so one that comes back is not new again. `initial` marks the rows
+    # of the first load into an empty table: at installation or upgrade everything is there at once, which is no news.
+    c.execute("""CREATE TABLE IF NOT EXISTS artifact_seen (
+        repo       text NOT NULL,
+        kind       text NOT NULL,
+        path       text NOT NULL,
+        digest     text NOT NULL,
+        first_seen timestamptz NOT NULL DEFAULT now(),
+        changed_at timestamptz NOT NULL DEFAULT now(),
+        initial    boolean NOT NULL DEFAULT false,
+        PRIMARY KEY (repo, kind, path))""")
+    # Guideline confirmations, the evidence: who (a person in `people`), which guideline, which version of its text (a
+    # hash), and when. One row per person, guideline and version. Removing the person (forget_person) removes them.
+    c.execute("""CREATE TABLE IF NOT EXISTS guideline_confirmations (
+        id        bigserial PRIMARY KEY,
+        at        timestamptz NOT NULL DEFAULT now(),
+        person    bigint NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+        guideline text NOT NULL,
+        version   text NOT NULL,
+        UNIQUE (person, guideline, version))""")
+    c.execute("CREATE INDEX IF NOT EXISTS guideline_confirmations_at ON guideline_confirmations (at)")
+
+
+def artifact_digest(row: dict) -> str:
+    """What counts as a change of an artifact for the news: its name, summary, version, owners and text."""
+    keys = ("name", "summary", "version", "owners", "body")
+    return hashlib.sha256(json.dumps([row.get(k) for k in keys], ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+CONFIRM_TEXT_MAX = 255  # subject (OpenID Connect caps it at 255), guideline id and version
+ISSUER_MAX = 2000
+
+
+def check_confirmation(issuer: object, subject: object, guideline: object, version: object) -> tuple[str, str, str, str]:
+    """A guideline confirmation as it is stored, or ValueError (quoting nothing of the input)."""
+    values = []
+    for field, value, most in (("issuer", issuer, ISSUER_MAX), ("subject", subject, CONFIRM_TEXT_MAX),
+                               ("guideline", guideline, CONFIRM_TEXT_MAX), ("version", version, CONFIRM_TEXT_MAX)):
+        if not isinstance(value, str) or not value or len(value) > most or _ANY_CONTROL.search(value):
+            raise ValueError(f"{field} must be 1 to {most} characters without control characters")
+        values.append(value)
+    return values[0], values[1], values[2], values[3]
+
+
 class Store:
     def __init__(self, dsn: str = DSN):
         from psycopg_pool import ConnectionPool
@@ -294,6 +440,15 @@ class Store:
                 artifacts int NOT NULL,
                 report    jsonb NOT NULL)""")
             _create_signal_tables(c)
+            _create_account_tables(c)
+            _create_portal_tables(c)
+
+    def ensure_portal_tables(self):
+        """Only the portal's tables, and the people table they point at. The portal calls this once before it first
+        uses them, so it works right after an upgrade, before the sync job's next cycle runs ensure()."""
+        with self.pool.connection() as c:
+            _create_account_tables(c)
+            _create_portal_tables(c)
 
     def ensure_signal_tables(self):
         """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
@@ -301,14 +456,206 @@ class Store:
         with self.pool.connection() as c:
             _create_signal_tables(c)
 
+    def ensure_account_tables(self):
+        """Only the tables of tokens, people, roles and the audit, for the same reason as ensure_signal_tables."""
+        with self.pool.connection() as c:
+            _create_account_tables(c)
+
+    # ---------- tokens, people and roles (mcp/accounts.py) ----------
+    def account_snapshot(self, issuer: str | None) -> tuple[list[tuple[int, str, bytes]], list[str]]:
+        """What every request needs: (id, name, sha256 digest) of each token that is not revoked, and the subjects at
+        `issuer` that hold the admin role (none without an issuer)."""
+        with self.pool.connection() as c:
+            tokens = c.execute("SELECT id, name, digest FROM agent_tokens WHERE revoked_at IS NULL ORDER BY id").fetchall()
+            admins = c.execute(
+                """SELECT p.subject FROM people p JOIN person_roles r ON r.person = p.id
+                   WHERE p.issuer = %s AND r.role = 'admin'""", (issuer,)).fetchall() if issuer else []
+        return [(int(i), n, bytes(d)) for i, n, d in tokens], [s for (s,) in admins]
+
+    def portal_snapshot(self, issuer: str) -> tuple[list[str], list[str]]:
+        """What the portal checks on each request (accounts.py, with the portal on): the subjects at `issuer` of
+        everyone recorded in people, and of those who hold the member role."""
+        with self.pool.connection() as c:
+            people = c.execute("SELECT subject FROM people WHERE issuer = %s", (issuer,)).fetchall()
+            members = c.execute(
+                """SELECT p.subject FROM people p JOIN person_roles r ON r.person = p.id
+                   WHERE p.issuer = %s AND r.role = 'member'""", (issuer,)).fetchall()
+        return [s for (s,) in people], [s for (s,) in members]
+
+    def touch_tokens(self, database: dict[int, float], environment: dict[str, float]) -> None:
+        """Last-used times (epoch seconds) of database tokens by id and environment tokens by name; never moves a
+        time back."""
+        with self.pool.connection() as c, c.transaction():
+            for token_id, at in database.items():
+                c.execute("UPDATE agent_tokens SET last_used_at = greatest(last_used_at, to_timestamp(%s)) WHERE id = %s",
+                          (float(at), int(token_id)))
+            for name, at in environment.items():
+                c.execute("""INSERT INTO env_token_usage (name, last_used_at) VALUES (%s, to_timestamp(%s))
+                             ON CONFLICT (name) DO UPDATE
+                             SET last_used_at = greatest(env_token_usage.last_used_at, EXCLUDED.last_used_at)""",
+                          (_text(name), float(at)))
+
+    def create_token(self, name: str, digest: bytes, actor: dict, active_max: int) -> int | None:
+        """Store a new token's hash under `name` and audit it. None when a token of that name is active, TokenLimit
+        when `active_max` tokens are active already. The raw token never reaches this method."""
+        with self.pool.connection() as c, c.transaction():
+            c.execute("LOCK TABLE agent_tokens IN SHARE ROW EXCLUSIVE MODE")  # the count and the insert as one step
+            active = c.execute("SELECT count(*) FROM agent_tokens WHERE revoked_at IS NULL").fetchone()[0]
+            if int(active) >= active_max:
+                raise TokenLimit(f"there are {active_max} active tokens already; revoke unused ones first")
+            who = _actor(c, actor)
+            row = c.execute(
+                """INSERT INTO agent_tokens (name, digest, created_by_token, created_by_person) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (name) WHERE revoked_at IS NULL DO NOTHING RETURNING id""",
+                (name, digest, who[0], who[1])).fetchone()
+            if row is None:
+                return None
+            _audit(c, "token_create", who, target_token=name)
+        return int(row[0])
+
+    def revoke_token(self, token_id: int, actor: dict) -> str | None:
+        """Revoke a database token and audit it; its name, or None when there is no such active token."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            row = c.execute(
+                """UPDATE agent_tokens SET revoked_at = now(), revoked_by_token = %s, revoked_by_person = %s
+                   WHERE id = %s AND revoked_at IS NULL RETURNING name""", (who[0], who[1], int(token_id))).fetchone()
+            if row is None:
+                return None
+            _audit(c, "token_revoke", who, target_token=row[0])
+        return row[0]
+
+    def list_tokens(self) -> tuple[list[dict], dict[str, str]]:
+        """Every database token, newest first, without its digest; and when each environment token was last used."""
+        with self.pool.connection() as c:
+            rows = c.execute(
+                f"""SELECT t.id, t.name, t.created_at, {_WHO.format(t='t.created_by_token', p='t.created_by_person', alias='cp')},
+                           t.last_used_at, t.revoked_at,
+                           {_WHO.format(t='t.revoked_by_token', p='t.revoked_by_person', alias='rp')}
+                    FROM agent_tokens t
+                    LEFT JOIN people cp ON cp.id = t.created_by_person
+                    LEFT JOIN people rp ON rp.id = t.revoked_by_person
+                    ORDER BY t.revoked_at IS NOT NULL, t.id DESC""").fetchall()
+            usage = c.execute("SELECT name, last_used_at FROM env_token_usage").fetchall()
+        tokens = [{"id": int(i), "name": n, "created_at": _iso(ca), "created_by": cb, "last_used_at": _iso(lu),
+                   "revoked_at": _iso(ra), "revoked_by": rb} for i, n, ca, cb, lu, ra, rb in rows]
+        return tokens, {n: _iso(at) for n, at in usage}
+
+    def record_sign_in(self, issuer: str, subject: str, name: str | None, email: str | None, email_verified: bool,
+                       idp_admin: str) -> int:
+        """Add or update the person who just signed in; their id."""
+        with self.pool.connection() as c:
+            row = c.execute(
+                """INSERT INTO people (issuer, subject, name, email, email_verified, idp_admin)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (issuer, subject) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email,
+                       email_verified = EXCLUDED.email_verified, idp_admin = EXCLUDED.idp_admin, last_sign_in = now()
+                   RETURNING id""",
+                (issuer, subject, _opt_text(name), _opt_text(email), bool(email_verified), idp_admin)).fetchone()
+        return int(row[0])
+
+    def roles_of(self, issuer: str, subject: str) -> set[str]:
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT r.role FROM person_roles r JOIN people p ON p.id = r.person
+                                WHERE p.issuer = %s AND p.subject = %s""", (issuer, subject)).fetchall()
+        return {r for (r,) in rows}
+
+    def list_people(self) -> list[dict]:
+        """Everyone who signed in, most recent first, with their roles and, per role, who gave it and when
+        (`granted`: {role: {"by", "at"}}; "by" is None when that person was removed since)."""
+        with self.pool.connection() as c:
+            rows = c.execute(
+                """SELECT p.id, p.issuer, p.subject, p.name, p.email, p.email_verified, p.idp_admin, p.first_seen,
+                          p.last_sign_in, coalesce(array_agg(r.role ORDER BY r.role) FILTER (WHERE r.role IS NOT NULL), '{}')
+                   FROM people p LEFT JOIN person_roles r ON r.person = p.id
+                   GROUP BY p.id ORDER BY p.last_sign_in DESC, p.id DESC""").fetchall()
+            grants = c.execute(
+                f"""SELECT r.person, r.role, r.granted_at,
+                           {_WHO.format(t='r.granted_by_token', p='r.granted_by_person', alias='gp')}
+                    FROM person_roles r LEFT JOIN people gp ON gp.id = r.granted_by_person""").fetchall()
+        granted: dict[int, dict] = {}
+        for pid, role, at, by in grants:
+            granted.setdefault(int(pid), {})[role] = {"by": by, "at": _iso(at)}
+        return [{"id": int(i), "issuer": iss, "subject": sub, "name": n, "email": e, "email_verified": bool(v),
+                 "idp_admin": a, "first_seen": _iso(f), "last_sign_in": _iso(ls), "roles": list(roles),
+                 "granted": granted.get(int(i), {})}
+                for i, iss, sub, n, e, v, a, f, ls, roles in rows]
+
+    def person(self, person_id: int) -> dict | None:
+        """One person as list_people shows them, or None."""
+        with self.pool.connection() as c:
+            row = c.execute("SELECT id, issuer, subject FROM people WHERE id = %s", (int(person_id),)).fetchone()
+            if row is None:
+                return None
+            roles = c.execute("SELECT role FROM person_roles WHERE person = %s", (int(person_id),)).fetchall()
+        return {"id": int(row[0]), "issuer": row[1], "subject": row[2], "roles": [r for (r,) in roles]}
+
+    def set_role(self, person_id: int, role: str, grant: bool, actor: dict) -> bool | None:
+        """Give (grant=True) or take away a role and audit it. True when something changed, False when the person
+        already had (or did not have) it, None when there is no such person."""
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        with self.pool.connection() as c, c.transaction():
+            if c.execute("SELECT 1 FROM people WHERE id = %s FOR UPDATE", (int(person_id),)).fetchone() is None:
+                return None
+            who = _actor(c, actor)
+            if grant:
+                row = c.execute("""INSERT INTO person_roles (person, role, granted_by_token, granted_by_person)
+                                   VALUES (%s, %s, %s, %s) ON CONFLICT (person, role) DO NOTHING RETURNING person""",
+                                (int(person_id), role, who[0], who[1])).fetchone()
+            else:
+                row = c.execute("DELETE FROM person_roles WHERE person = %s AND role = %s RETURNING person",
+                                (int(person_id), role)).fetchone()
+            if row is None:
+                return False
+            _audit(c, "role_grant" if grant else "role_revoke", who, target_person=int(person_id), role=role)
+        return True
+
+    def forget_person(self, person_id: int, actor: dict) -> bool:
+        """Delete a person and their roles. The audit keeps its entries, without the name: they show a removed
+        person. False when there is no such person."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            if who[1] == int(person_id):
+                who = (who[0], None)  # the row is about to go; ON DELETE SET NULL would clear it anyway
+            row = c.execute("DELETE FROM people WHERE id = %s RETURNING id", (int(person_id),)).fetchone()
+            if row is None:
+                return False
+            _audit(c, "person_forget", who)
+        return True
+
+    def audit(self, limit: int = 100) -> list[dict]:
+        """The newest `limit` audit entries (at most AUDIT_MAX)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= AUDIT_MAX:
+            raise ValueError(f"limit must be a whole number from 1 to {AUDIT_MAX}")
+        with self.pool.connection() as c:
+            rows = c.execute(
+                f"""SELECT a.id, a.at, a.action, {_WHO.format(t='a.actor_token', p='a.actor_person', alias='ap')},
+                           a.actor_person IS NULL AND a.actor_token IS NULL,
+                           a.target_token, coalesce(tp.name, tp.email, tp.subject), a.role
+                    FROM admin_audit a
+                    LEFT JOIN people ap ON ap.id = a.actor_person
+                    LEFT JOIN people tp ON tp.id = a.target_person
+                    ORDER BY a.id DESC LIMIT %s""", (limit,)).fetchall()
+        out = []
+        for i, at, action, actor, actor_gone, target_token, target_person, role in rows:
+            # A person target is gone once the person is removed: ON DELETE SET NULL leaves neither id nor name.
+            target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
+            out.append({"id": int(i), "at": _iso(at), "action": action,
+                        "actor": "a removed person" if actor_gone else actor, "target": target, "role": role})
+        return out
+
     # ---------- loading ----------
     def loaded_versions(self) -> dict[str, tuple[str, int | None]]:
         """Per loaded repository: (commit sha, indexer version it was loaded from; None before versions were kept)."""
         with self.pool.connection() as c:
             return {k: (s, v) for k, s, v in c.execute("SELECT key, commit_sha, index_version FROM repos").fetchall()}
 
-    def replace_repo(self, key: str, sha: str, rows: list[dict], index_version: int | None = None):
-        """Swap all artifacts of one repository in one transaction: searchers never see half a repo."""
+    def replace_repo(self, key: str, sha: str, rows: list[dict], index_version: int | None = None,
+                     initial: bool = False):
+        """Swap all artifacts of one repository in one transaction: searchers never see half a repo. artifact_seen
+        notes each artifact the first time it is loaded and each change of its content (artifact_digest); `initial`
+        marks the first load into an empty index, which the news leaves out."""
         rows = [clean_row(r) for r in rows]
         dv, sv = embed.embed_passages([embed.artifact_text(r) for r in rows]) if rows else ([], [])
         with self.pool.connection() as c, c.transaction():
@@ -327,6 +674,10 @@ class Store:
                      embed.vec_literal(d))).fetchone()
                 if aid is None:
                     continue
+                c.execute("""INSERT INTO artifact_seen (repo, kind, path, digest, initial) VALUES (%s,%s,%s,%s,%s)
+                             ON CONFLICT (repo, kind, path) DO UPDATE SET digest = EXCLUDED.digest, changed_at = now()
+                             WHERE artifact_seen.digest <> EXCLUDED.digest""",
+                          (key, r["kind"], r["path"], artifact_digest(r), initial))
                 tok, tw = embed.sparse_terms(s)
                 terms.extend((t, aid[0], w) for t, w in zip(tok, tw))
             with c.cursor() as cur, cur.copy("COPY artifact_terms (token, artifact, w) FROM STDIN") as cp:
@@ -354,6 +705,8 @@ class Store:
         version = state.get("_version")
         version = version if isinstance(version, int) and not isinstance(version, bool) else None
         have = self.loaded_versions()
+        with self.pool.connection() as c:
+            initial = not c.execute("SELECT EXISTS (SELECT 1 FROM artifact_seen)").fetchone()[0]
         stats: dict = {"loaded": 0, "unchanged": 0, "dropped": 0, "artifacts": 0, "failed": [], "stale": [],
                        "searches_pruned": 0}
         files: dict[str, list[dict]] = {}
@@ -374,7 +727,7 @@ class Store:
                 continue  # already reported; keep what is loaded
             rows = files.get(key, [])
             try:
-                self.replace_repo(key, sha, rows, version)
+                self.replace_repo(key, sha, rows, version, initial=initial)
             except Exception as e:  # one bad repository must not stop the others (the transaction rolled back)
                 stats["failed"].append(f"{key}: {type(e).__name__}: {str(e)[:300]}")
                 continue
@@ -566,7 +919,117 @@ class Store:
             stats[outcome] = int(n)
         return stats
 
+    # ---------- the portal ----------
+    _ROW_COLS = ("repo", "kind", "path", "name", "summary", "owners", "owner_source", "version", "last_commit",
+                 "commit_sha", "web_url")
+
+    def _rows(self, sql: str, args: dict, extra: tuple[str, ...] = ()) -> list[dict]:
+        cols = self._ROW_COLS + extra
+        with self.pool.connection() as c:
+            rows = c.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            for k in ("last_commit", "at"):
+                if k in d and d[k] is not None:
+                    d[k] = d[k].isoformat()
+            out.append(d)
+        return out
+
+    def browse(self, kinds: list[str] | None = None, offset: int = 0, limit: int = 20) -> list[dict]:
+        """Indexed artifacts in name order (case ignored), for people browsing without a search."""
+        for name, value in (("offset", offset), ("limit", limit)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be 0 or a positive whole number")
+        where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""
+        return self._rows(f"""SELECT {', '.join(self._ROW_COLS)} FROM artifacts {where}
+                              ORDER BY lower(name), repo, kind, path OFFSET %(offset)s LIMIT %(limit)s""",
+                          {"kinds": kinds, "offset": offset, "limit": limit})
+
+    def artifact(self, repo: str, kind: str, path: str) -> dict | None:
+        """One indexed artifact by its key, without its text; None when it is not in the index."""
+        rows = self._rows(f"SELECT {', '.join(self._ROW_COLS)} FROM artifacts WHERE repo = %(repo)s AND kind = %(kind)s"
+                          " AND path = %(path)s", {"repo": repo, "kind": kind, "path": path})
+        return rows[0] if rows else None
+
+    def news(self, days: int = 30, limit: int = 50) -> list[dict]:
+        """Artifacts that are new (first loaded) or updated (their content changed) in the last `days` days, newest
+        first: each row has `event` ("new" or "updated") and `at`. Only artifacts still in the index; the first load
+        of an empty index is left out."""
+        for name, value in (("days", days), ("limit", limit)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive whole number")
+        cols = ", ".join(f"a.{c}" for c in self._ROW_COLS)
+        return self._rows(
+            f"""SELECT {cols}, e.event, e.at FROM artifacts a
+                JOIN LATERAL (
+                    SELECT CASE WHEN s.changed_at > s.first_seen THEN 'updated' ELSE 'new' END AS event,
+                           s.changed_at AS at
+                    FROM artifact_seen s
+                    WHERE s.repo = a.repo AND s.kind = a.kind AND s.path = a.path
+                      AND s.changed_at >= now() - make_interval(days => %(days)s::int)
+                      AND NOT (s.initial AND s.changed_at = s.first_seen)) e ON true
+                ORDER BY e.at DESC, a.id LIMIT %(limit)s""", {"days": days, "limit": limit}, ("event", "at"))
+
+    def confirm_guideline(self, issuer: str, subject: str, name: str | None, guideline: str, version: str) -> str:
+        """Record that the person (issuer, subject) confirmed this version of a guideline; returns when (ISO 8601).
+        Confirming the same version again keeps the first time. A person without a row (the sign-in could not record
+        them) gets one, as the admin page's changes do."""
+        issuer, subject, guideline, version = check_confirmation(issuer, subject, guideline, version)
+        with self.pool.connection() as c, c.transaction():
+            c.execute("""INSERT INTO people (issuer, subject, name) VALUES (%s, %s, %s)
+                         ON CONFLICT (issuer, subject) DO NOTHING""", (issuer, subject, _opt_text(name or None)))
+            person = c.execute("SELECT id FROM people WHERE issuer = %s AND subject = %s",
+                               (issuer, subject)).fetchone()[0]
+            c.execute("""INSERT INTO guideline_confirmations (person, guideline, version) VALUES (%s, %s, %s)
+                         ON CONFLICT (person, guideline, version) DO NOTHING""", (person, guideline, version))
+            row = c.execute("""SELECT at FROM guideline_confirmations WHERE person = %s AND guideline = %s
+                               AND version = %s""", (person, guideline, version)).fetchone()
+        return row[0].isoformat()
+
+    def confirmations_of(self, issuer: str, subject: str) -> list[dict]:
+        """What one person confirmed: guideline, version and when, newest first."""
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT g.guideline, g.version, g.at FROM guideline_confirmations g
+                                JOIN people p ON p.id = g.person WHERE p.issuer = %s AND p.subject = %s
+                                ORDER BY g.at DESC, g.id DESC""", (issuer, subject)).fetchall()
+        return [{"guideline": g, "version": v, "at": at.isoformat()} for g, v, at in rows]
+
+    def confirmations(self, limit: int = 10000) -> list[dict]:
+        """Every confirmation, newest first, for an administrator: the person (id, subject, current name and e-mail),
+        guideline, version and when."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive whole number")
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT p.id, p.subject, p.name, p.email, g.guideline, g.version, g.at
+                                FROM guideline_confirmations g JOIN people p ON p.id = g.person
+                                ORDER BY g.at DESC, g.id DESC LIMIT %s""", (limit,)).fetchall()
+        return [{"person": int(i), "subject": s, "name": n or "", "email": e, "guideline": g, "version": v,
+                 "at": at.isoformat()} for i, s, n, e, g, v, at in rows]
+
     # ---------- search ----------
+    def skills_named(self, names: list[str]) -> list[dict]:
+        """The indexed skills whose name is one of `names`, case and surrounding whitespace ignored; the most
+        recently changed first, so the caller's first row per name is the freshest copy. `sim` is None: this is
+        a lookup by name, not a search."""
+        wanted = sorted({n.strip().lower() for n in names if isinstance(n, str) and n.strip()})
+        if not wanted:
+            return []
+        cols = ["repo", "kind", "path", "name", "summary", "owners", "owner_source", "version", "last_commit",
+                "commit_sha", "web_url"]
+        sql = f"""SELECT {', '.join(cols)} FROM artifacts
+                  WHERE kind = 'skill' AND lower(btrim(name)) = ANY(%(names)s)
+                  ORDER BY last_commit DESC NULLS LAST, id"""
+        with self.pool.connection() as c:
+            rows = c.execute(sql, {"names": wanted}).fetchall()
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["last_commit"] = d["last_commit"].isoformat() if d["last_commit"] else None
+            d["sim"] = None
+            out.append(d)
+        return out
+
     def search(self, q: str, k: int = 5, kinds: list[str] | None = None) -> list[dict]:
         dq, sq = embed.embed_query(q)
         kind_where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""

@@ -5,7 +5,19 @@ description: Reach the server from other machines, safely.
 The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other machines and agents reach it:
 
 1. **Put a reverse proxy with TLS in front of it** (Caddy, Traefik, nginx or your load balancer), and proxy
-   `/mcp`, `/hint`, `/signal`, `/healthz` and `/metrics` to port 8080.
+   `/mcp`, `/hint`, `/signal`, `/skills/compare`, `/healthz` and `/metrics` to port 8080. When you set up
+   [skill sharing](../share-skills/), also proxy `/admin` and everything under `/admin/` (the page's API and, with
+   [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider), `/admin/login`,
+   `/admin/callback`, `/admin/logout` and `/admin/api/me`). When you set up the [portal](../portal/), also proxy
+   `/portal` and everything under `/portal/`, and `/admin/callback` when people sign in to it. Pass the `Host` and
+   `Origin` headers through unchanged, and set `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
+   Keep the security headers the portal sends; a proxy that adds its own `Content-Security-Policy` must not loosen it.
+
+   **The proxy's own access log records `/admin/callback?code=…&state=…`.** Commonbook hides that query in its own
+   log, but a proxy logs the full request line. The code is single-use and only works with the browser's PKCE
+   verifier, yet it does not belong in a log: log `/admin/callback` without its query string (for example a log
+   format that uses the path instead of the full URI, or a rule that skips logging for that path), or keep the
+   proxy's access logs only briefly.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
 3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does
@@ -97,5 +109,27 @@ Everything lives in your own Postgres. Nothing is sent anywhere else.
 | Reuse signals | time, token name, `shown` or `used`, a 16-character sha256 prefix of the Claude Code session id, the hit's repository, kind and path, and for `used` the tool family and the seconds since it was shown. No prompt or tool text | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, like searches; pruned signals stay counted in `hint_signal_totals` |
 | Outcomes | time, token name, the search text, the work reused or extended, `reused`, `extended` or `built`, and the reason. Only when an agent calls the optional `report_outcome` | kept until you delete them (Commonbook never prunes them) |
 | Eval runs | the scores and cases of the retrieval eval | kept |
+| People (`people`) | for everyone who signed in with the identity provider: the issuer and subject (`sub`), the name and e-mail address the provider gave, whether the e-mail address is verified, whether the provider's groups or e-mail list made them an administrator, first and last sign-in. Only with [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider) | until an administrator removes the person |
+| Roles (`person_roles`) | the roles given in Commonbook, with when and by whom | until taken away, or the person is removed |
+| Guideline confirmations (`guideline_confirmations`) | with the [portal](../portal/): per person who confirmed a guideline, its id, the version (a hash) and when | until the person is removed |
+| First seen and changed (`artifact_seen`) | with the portal: per indexed item a hash of its content and when it was first loaded and last changed, for the news. No personal data | kept |
+| Agent tokens made on the admin page (`agent_tokens`) | the name, the sha256 of the token (never the token), when and by whom it was made and revoked, when it was last used | kept, also after revocation, for the list and the audit |
+| Use of environment tokens (`env_token_usage`) | per token name, when it was last used | kept |
+| Audit (`admin_audit`) | each token made or revoked, role given or taken away and person removed: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
 
 The forge tokens are not stored in the database. `/metrics` exposes counts and scores per agent, never a search text.
+
+The server log is not in the database, but it holds personal data too: with sign-in set up, it names people by the
+provider's subject, as `sub=<subject>` for a refused sign-in and `admin=<subject>` for a sign-in and each admin
+action. **Remove a person** does not touch the log. How long logs are kept is your choice: it is set where the
+logs go (for example Docker's logging driver and its rotation, or your log collector).
+
+### Remove a person
+
+On the admin page, under **People and roles**, choose **Remove person** next to them and confirm. This deletes their
+record, roles and guideline confirmations; the audit keeps its entries, without their name or e-mail address. The same through the API:
+`POST /admin/api/people/<id>/forget` (see [Tokens, people and the audit](../../reference/mcp/#tokens-people-and-the-audit)).
+Someone who signs in again is recorded again: to keep a person out, take them out of the client at your identity
+provider. Searches and outcomes are recorded per agent token, not per person, so they are not part of this; tokens the
+person made stay until an administrator revokes them. A backup of the database still holds what was removed until
+the backup itself is deleted, and the server log keeps its lines until it is rotated (see above).

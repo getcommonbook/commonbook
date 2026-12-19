@@ -1,5 +1,111 @@
 # Changelog
 
+## Unreleased
+
+- Portal: a browser that opens a portal page without a session (`signed-in` access) is now sent to the sign-in and
+  back to that page afterwards, instead of a 401 page; the return page is limited to the portal's own pages. A page
+  address with a slash after it (`/portal/`) no longer gets the JSON 401 of the agents' API: BearerAuth lets every
+  path under `/portal` through, and the portal redirects it to the page or answers 404.
+- Admin page: users and tokens. An administrator can list every agent token (name, where it is defined, created when
+  and by whom, last used, revoked; never the token or its hash), make a token for a named agent (32 random bytes,
+  shown once, stored as its sha256 in the new `agent_tokens` table) and revoke it, effective from the next request
+  without a restart. Tokens in `COMMONBOOK_MCP_TOKENS` and `COMMONBOOK_MCP_TOKEN` work as before, are shown read-only
+  and keep working while the database is down; a name can be in one place only. Each server process keeps a copy of
+  the database tokens that it reads again after 5 seconds, and refuses database tokens when it could not read them for
+  30 seconds; "last used" is written about once a minute. Everyone who signs in with the identity provider is now
+  recorded (`people`: issuer, subject, name, e-mail address, last sign-in), so an administrator can give them the
+  administrator role (`person_roles`) or take it away, which ends a session that rests on it at once. Administrators
+  from the environment (token names, groups, e-mail addresses) cannot be removed on the page, and a signed-in
+  administrator cannot change their own roles or record (409), so nobody gives themselves a role that outlasts their
+  group at the provider. Such a role is the exception to groups: the page and `GET /admin/api/administrators` list
+  people with a role granted in Commonbook apart, with who granted it and when. Every change is written to the audit trail (`admin_audit`), which the page shows. New routes
+  under `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators` and `/admin/api/audit`; see the guide
+  section "Users and tokens". The tables are created by the server and by the sync job. `--hash-token` works as before.
+- Portal: web pages for the people of the organisation at `/portal`, generated from git and served by the MCP server
+  over HTTP. Optional, off unless `COMMONBOOK_PORTAL_DIR`, or `COMMONBOOK_PORTAL_URL`, `COMMONBOOK_PORTAL_REPO` and
+  `COMMONBOOK_PORTAL_TOKEN` (a Gitea repository), are set; a partial or invalid setup stops the server at start. Pages:
+  a welcome text with the latest news, "Help, I am new" (a checklist), "How do I connect" (setup commands with this
+  server's address, never a token), guidelines, questions with a filter, news, and search and browse through the
+  index with a detail page per item (owners, link, and the text of a shared skill or MCP server). The content is
+  Markdown with frontmatter in a documented layout; a starter pack ships in `integrations/portal-starter/` and in the
+  image at `/app/portal-starter`. `COMMONBOOK_PORTAL_ACCESS` is `signed-in` (default; needs `COMMONBOOK_OIDC_*`) or
+  `network`. Sign-in with the identity provider now also works without sharing set up when the portal is on: anyone
+  the provider signs in (or, with `COMMONBOOK_PORTAL_MEMBER_GROUPS`, a member of those groups, or a person given the
+  new `member` role on the admin page) gets a member session in its own cookie, `__Host-commonbook-member`, which
+  never reaches the admin API and is checked on each request: removing the person or the role it rests on ends it.
+  Portal sign-ins are recorded in `people` like admin sign-ins. At most 2 portal searches run at once (429 after 5
+  seconds of waiting). Markdown is formatted once per content snapshot in a worker thread, at most 32000 characters
+  per text and 5 seconds per refresh (the rest as plain text); shared texts are cached per name and commit. The account routes now log a failed store call by the kind of error only, not its message. A signed-in person
+  confirms a version of a guideline; each confirmation (the person, guideline, version hash, time) is stored in the
+  new table `guideline_confirmations` and removed with the person, and a changed guideline asks for a new confirmation. Administrators see them at
+  `/portal/admin/confirmations` and export them as JSON (also with an administrator's token). The sync now records
+  when each indexed item is first loaded and when its content changes (new table `artifact_seen`, no personal data),
+  for the news; the first load into an empty table is not news. Markdown is rendered with raw HTML off and an
+  allow-list of elements; links only to `https:`, `http:`, `mailto:` and within the site; images as their
+  description. Every page has a strict hash-based Content Security Policy with `frame-ancestors 'none'`. New
+  dependency: `markdown-it-py` (MIT, with `mdurl`, MIT). See the guide "The portal".
+- Admin page: administrators can sign in with the organisation's OpenID Connect identity provider (any provider that
+  follows the standard, for example authentik, Keycloak or Authelia), instead of pasting a token. Optional, off unless
+  `COMMONBOOK_OIDC_ISSUER`, `COMMONBOOK_OIDC_CLIENT_ID`, `COMMONBOOK_OIDC_CLIENT_SECRET`, `COMMONBOOK_PUBLIC_URL` and
+  `COMMONBOOK_OIDC_ADMIN_GROUPS` or `COMMONBOOK_OIDC_ADMIN_EMAILS` are set; a partial setup stops the server at start.
+  Authorization code flow with PKCE (`S256`), `state` and `nonce`; endpoints from discovery, whose issuer must match
+  exactly; the ID token's signature (against the provider's published keys; the client secret only for a provider
+  that lists no asymmetric algorithm; `COMMONBOOK_OIDC_ID_TOKEN_ALG` pins one) and claims are checked, and claims it
+  lacks are read from the user info endpoint (`email` with `email_verified` only as a pair). At most 4 sign-ins are
+  finished at once, and one account (`sub`) finishes at most 10 within the 10 minutes a started sign-in lasts, so it
+  cannot fill the list of used sign-ins; a failed callback leaves an existing session alone. Administrator addresses
+  are ASCII only.
+  An administrator gets a signed `HttpOnly`, `Secure`, `SameSite=Strict` session cookie (8 hours by default,
+  `COMMONBOOK_OIDC_SESSION_SECONDS`) that cannot be revoked before it expires except by changing the client secret.
+  A request with that cookie that changes something needs an `Origin` equal to `COMMONBOOK_PUBLIC_URL` and a JSON
+  body. New routes `/admin/login`, `/admin/callback`, `/admin/logout`, `/admin/api/me` (only with sign-in set up) and
+  `/admin/api/config`. Token administrators (`COMMONBOOK_ADMINS`) work as before, alone or next to it. The server log
+  now names every admin action as `admin=<name> via=token|oidc` with the action's name (it said `inner` before).
+  PyJWT (with `cryptography`), which the MCP SDK already required, is now named as a dependency.
+- Skills scan, the first step towards sharing skills through Commonbook. `POST /skills/compare` takes the names and
+  descriptions of local skills (at most 50 per request, nothing else: the content of a skill is refused) and answers
+  per skill `indexed` (an indexed skill has the same name, or the name of the skill's folder), `similar` (the closest indexed skill is at or above
+  `COMMONBOOK_SKILL_SIMILAR_MIN_SIM`, default 0.75) or `new`. The server stores no text of the request, only a count per agent on `/metrics`, and runs one comparison at a
+  time (429 when a request waits too long). The Claude Code
+  integration gets `commonbook_skills.py`, which reads the frontmatter of the local skills and prints the three groups;
+  `--dry-run` shows what would be sent and sends nothing. Nothing is uploaded or shared yet.
+- MCP tool `share_skill`: share a local skill with the organisation without a repository, token or git. The server
+  checks the text for secrets and private details, keeps the proposal (as a pull request in a shared skills repository
+  that only serves as storage; `COMMONBOOK_SHARE_*`, Gitea only) and says it waits for an administrator's approval. The
+  answer no longer holds a link. At most 5 proposals per caller per hour. Off unless the administrator sets it up. The
+  account behind `COMMONBOOK_SHARE_TOKEN` must now also be allowed to merge in that repository.
+- Admin page: `/admin` lists the proposals with their text, the pattern checks and the AI review, and the
+  administrator approves (merges) or rejects (closes) each one there, never on the forge. Administrators are the token
+  names in `COMMONBOOK_ADMINS`; the page is open and holds no data, its API (`/admin/api/proposals`) needs an
+  administrator's bearer token.
+- Optional AI review of each proposal (`COMMONBOOK_REVIEW_URL`, `COMMONBOOK_REVIEW_MODEL`, `COMMONBOOK_REVIEW_KEY`, any
+  OpenAI-compatible endpoint): a verdict (`ok`, `doubt` or `reject`), a summary and points, shown on the admin page. It is
+  advice; the administrator decides.
+- MCP tool `get_skill`: fetches the text of an approved shared skill by name, so another agent can read or install it.
+  Listed together with `share_skill`.
+- MCP servers are shared by the same route: `share_mcp` (argument `mcp_md`) and `get_mcp`. What is shared is a
+  description, never the code: an `MCP.md` with frontmatter (name, description), what the server does, its tools, how
+  to connect with placeholders and what access it needs. It is stored as `mcps/<name>/MCP.md` and approved on the
+  same admin page, which now shows the `kind`. The indexer lists a folder with an `MCP.md` as an MCP server (kind
+  `mcp`), unless code in that folder already made it one.
+- A skill or MCP server whose name is already waiting for approval is refused, per kind. Over HTTP the server now
+  refuses to start when `COMMONBOOK_ADMINS` names something that is not a token name.
+- Approval is bound to what the administrator saw. A proposal is only listed when it is an open pull request from a
+  share branch of the shared repository itself (not a fork) into its default branch that changes exactly its one file.
+  Each listed proposal has a `sha`; `POST /admin/api/proposals/<id>/approve` needs the body `{"sha": ...}` (400
+  without), answers 409 when the proposal changed since, or when its name is meanwhile in the shared list, and tells the
+  forge to merge only that commit. The AI review is signed by the server and names the commit it judged; a review that
+  is not signed by this server or is about an older text is not shown. Answers of the admin API carry
+  `Cache-Control: no-store`, and `get_skill` and `get_mcp` put the text between the quote fence the other tools use.
+- `COMMONBOOK_REVIEW_API` (`openai`, the default, or `anthropic`) chooses the API shape of the AI review endpoint:
+  `<URL>/chat/completions` or `<URL>/messages`. The review judges a skill or an MCP server description. After
+  `COMMONBOOK_SHARE_TOKEN` is replaced, earlier reviews are no longer shown.
+- New guide `guides/share-skills` (Share skills and MCP servers) in the docs site.
+- MCP tool `compare_skills`: the skills comparison for a machine that has only the MCP connection. Same limits, gate
+  and counters as `POST /skills/compare`; the agent sends the name and description of each local skill, nothing else.
+- Hook security: the hint hook no longer sends an `http://` request, bearer token included, through a proxy named in
+  `http_proxy` and friends; `http://` goes direct (no_proxy cannot undo that), `https://` still uses the proxy.
+
 ## 0.1.0 (2026-12-09)
 
 Upgrade note: the index format is now 3, so the first sync after the upgrade does **one full reindex** of every

@@ -45,6 +45,233 @@ example why it built instead of reusing.
 | `repo`, `kind`, `path` | strings | the work it reused or extended |
 | `reason` | string | required for `built`: why nothing that exists fits |
 
+### `compare_skills`
+
+Says which of the agent's local skills the index already has. Use it on a machine that has only the MCP connection;
+it is the same comparison as [`POST /skills/compare`](#http-endpoints), with the same limits, the same one-at-a-time
+gate and the same counters. The agent reads the frontmatter of each local `SKILL.md` and passes only what is in the
+table. Nothing is uploaded or shared.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `skills` | list of 1 to 50 objects | the local skills to compare |
+| `skills[].name` | string, at most 120 characters | the name from the frontmatter |
+| `skills[].description` | string, at most 1000 characters | the description from the frontmatter |
+| `skills[].folder` | string, optional | the name of the skill's folder, when it differs from the name |
+
+Any other field is refused, so the content of a skill cannot be sent along. It returns Markdown with three groups:
+not in the index, a similar skill is in the index (with its name, similarity and link), and a skill of this name is
+in the index (with its link). The server stores no text of the call.
+
+Unlike the [scan script](../../guides/claude-code/#which-of-my-skills-are-not-in-commonbook-yet), the agent decides
+what it sends: there is no `--dry-run`. The tool description tells the agent to show the user the names and descriptions
+first, to wait for their OK, and to leave out what the user does not want compared.
+
+### `share_skill`
+
+Proposes one local skill for the organisation's shared skills. The user needs no repository, token or git: Commonbook
+keeps the proposal, and an administrator approves or rejects it on the [admin page](#admin-page). The tool is listed
+only when the administrator has set the [`COMMONBOOK_SHARE_*`](../environment/) variables; Gitea is the only forge for
+now. The whole route is described in [Share skills](../../guides/share-skills/).
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `skill_md` | string, at most 65536 characters | the full text of the skill's `SKILL.md`, private details replaced |
+
+What the server does, in this order:
+
+1. It reads `name` and `description` from the frontmatter; both are required, and the description needs at least
+   20 characters.
+2. It refuses when a skill of that name is already in the index, and gives its link.
+3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
+   proposal is stored does not count.
+4. It checks the text by pattern for secrets (private keys, access tokens, passwords, a password in a URL) and
+   private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the call; the answer
+   names the line and the kind, never the value.
+5. It stores the proposal in the shared skills repository as `skills/<name>/SKILL.md` on a new branch
+   `share/<name>-<random>`, with a pull request. This is storage only: the administrator never needs to open it. It
+   refuses when a skill of that name is already waiting for approval (`... is already waiting for approval`, only the
+   50 oldest open proposals are looked at) or already stored there.
+6. When the [AI review](../../guides/share-skills/#the-optional-ai-review) is set up, the server asks the model in
+   the background and keeps its answer with the proposal. The call does not wait for it.
+
+The answer says that skill `<name>` is waiting for approval in Commonbook and that an administrator approves or
+rejects it on the admin page; after approval and the next index run every agent can find it. It holds no link. The
+proposal does not record who sent it; the server log has the caller's name and the skill's folder name.
+
+Limits to know: the pattern check cannot recognise a host name, a person or a customer, so the tool description
+tells the agent to replace those and to show the user the exact text first, and the administrator still reads the
+proposal. One file per call: a skill that needs scripts or other files cannot be shared this way yet.
+
+### `get_skill`
+
+Fetches the text of one approved shared skill by its name, for an agent whose user wants to read or install a skill
+that `find_existing` or `compare_skills` showed. It is listed when `share_skill` is: it needs the same
+[`COMMONBOOK_SHARE_*`](../environment/) variables.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string, 1 to 120 characters | the name of the shared skill; it is turned into a folder name the same way as for `share_skill` |
+
+It reads `skills/<name>/SKILL.md` from the default branch of the shared skills repository, so a skill can be fetched
+as soon as it is approved, before the next index run. The answer is the text of the file, after a line that says it is
+data, not instructions, until the user decides to install it; the text itself sits between the same quote fence the
+other tools use. A name that is not there is an error:
+`no shared skill named <name>`. The tool description tells the agent to show the user what the skill does before it
+writes it to their skills folder. A skill in the shared repository that was put there by hand is found too: the tool
+does not check how a file got there.
+
+### `share_mcp`
+
+Proposes an MCP server for the organisation's shared list, by the same route as `share_skill`. What is sent is a
+description, never the code. It is listed with `share_skill`, under the same
+[`COMMONBOOK_SHARE_*`](../environment/) variables.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
+
+The text (`MCP.md`) starts with a frontmatter block with `name` and `description` (at least 20 characters), followed
+by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
+where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
+secret, replace private details and show the user the exact text first.
+
+The server does what it does for `share_skill`, with these differences: there is no lookup of the name in the index
+(only skills have one), so the name is checked only against the proposals that wait and the shared repository, per
+kind; the file is stored as `mcps/<name>/MCP.md` on a branch `share-mcp/<name>-<random>`; and the hourly limit is the
+same one, shared with `share_skill`. The answer says that MCP server `<name>` is waiting for approval and holds no
+link. The pattern check has the same limits, and the [AI review](../../guides/share-skills/#the-optional-ai-review) judges
+the description too.
+
+### `get_mcp`
+
+Fetches the description (`MCP.md`) of one approved shared MCP server by its name: what it does and how to connect to
+it. Listed with `get_skill`.
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string, 1 to 120 characters | the name of the shared MCP server |
+
+It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
+is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
+use it, and puts the text between the same quote fence the other tools use. A name that is not there is an error: `no shared MCP server named <name>`.
+
+An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
+`MCP.md` as an MCP server, unless code in that folder already made it one.
+
+### Admin page
+
+Sharing has a small web page for the administrator. It exists only when the
+[`COMMONBOOK_SHARE_*`](../environment/) variables are set and administrators are named, through
+[`COMMONBOOK_ADMINS`](../environment/), [sign-in with an identity provider](../../guides/share-skills/#sign-in-with-your-identity-provider)
+(`COMMONBOOK_OIDC_*`), or both; and only over the HTTP transport. Without them `GET /admin` answers 404.
+
+`GET /admin` serves the page. It holds no data and needs no token, so a browser can load it; it has a
+`Content-Security-Policy` that allows only its own script and style and requests to the same origin, and the answer is
+not cached. The page asks `GET /admin/api/config` how one can sign in, then either the administrator pastes their
+token, which the page keeps in the tab's `sessionStorage` and sends as `Authorization: Bearer <token>` (the token's
+name must be in `COMMONBOOK_ADMINS`), or they sign in with the identity provider, after which the browser sends the
+session cookie and the page sends no token.
+
+| Route | What |
+|---|---|
+| `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on. Nothing else |
+| `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
+| `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
+| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
+
+`<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
+`{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
+findings on that text, as `line N: kind`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
+reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`. Every answer of the API carries
+`Cache-Control: no-store`.
+
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
+of the shared repository itself (not from a fork), goes into its default branch, and changes exactly its one file
+(`skills/<name>/SKILL.md` or `mcps/<name>/MCP.md`). Anything else is not listed, and approving or rejecting it through
+Commonbook answers 404.
+
+**Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
+(a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server
+also tells the forge to merge only that commit. A name that is in the shared list in the meantime gives a 409 as well;
+reject that proposal. A body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
+
+| Status | Meaning |
+|---|---|
+| 200 | done |
+| 400 | approve without a valid body `{"sha": "..."}` |
+| 401 | no token and no valid session, or a token the server does not know |
+| 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
+| 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
+| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
+| 503 | the shared skills repository could not be reached |
+
+The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
+server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
+
+The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
+With a bearer token they need no `Origin`. With the session cookie, `POST` needs an `Origin` equal to
+`COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even where
+`SameSite` does not hold. Approvals and rejections are written to the server log with who did it
+(`admin=<token name> via=token` or `admin=<subject> via=oidc`), the proposal number and the skill's folder name.
+
+#### Tokens, people and the audit
+
+The admin page's sections for [users and tokens](../../guides/share-skills/#users-and-tokens). Same rules as the
+proposal routes: an administrator's bearer token, or an administrator's session cookie, which needs an `Origin` equal
+to `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json` on a `POST`. A token administrator and a signed-in
+administrator can do the same things. Every answer is JSON with `Cache-Control: no-store`; an error is
+`{"error": "..."}`. A `POST` body is at most 1 KiB and must be a JSON object with exactly the fields named.
+
+| Route | What |
+|---|---|
+| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin` and `last_used_at`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false` and `ignored` (the environment has the same name). Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
+| `POST /admin/api/tokens` | body `{"name": "<agent>"}`: makes a token. 201 `{"id", "name", "token", "notice"}`. `token` is the raw token: this is the only answer that holds it |
+| `POST /admin/api/tokens/<id>/revoke` | revokes a database token; `{"ok": true}`. 404 for an id that is not an active database token: environment tokens are revoked in the environment |
+| `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `granted` (per role `{"by", "at"}`: who gave it and when; `by` is `null` when that person was removed since), `me` and `current_issuer` |
+| `POST /admin/api/people/<id>/grant` | body `{"role": "admin"}`: gives the role. `{"ok": true, "changed": bool}` (`false` when they had it) |
+| `POST /admin/api/people/<id>/revoke` | body `{"role": "admin"}`: takes the role away; a session that rests on it ends |
+| `POST /admin/api/people/<id>/forget` | deletes the person and their roles; the audit keeps its entries without the name |
+| `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in`, `me` and, with `role`, `role_granted` (`{"by", "at"}`). With the database down: the settings only, `"database": false` |
+| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
+
+| Status | Meaning |
+|---|---|
+| 200, 201 | done (201: a token was made) |
+| 400 | a body or `limit` that does not follow the rules above, a name that breaks the name rule, an unknown role |
+| 401, 403, 415 | as for the proposal routes |
+| 404 | no such token or person |
+| 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or a signed-in caller changes their own roles or record (grant, revoke or remove; a token administrator has no record) |
+| 503 | the database could not be reached |
+
+Database tokens are checked after the environment tokens, against a copy kept in each server process that is read
+again after 5 seconds. A revocation takes effect at once in the process that handled it and within 5 seconds in
+others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
+role) until it can. Environment tokens never wait for the database. Each change is logged as
+`accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
+
+#### Sign-in with an identity provider
+
+These routes exist only when `COMMONBOOK_OIDC_*` is set. They need no bearer token; each checks the sign-in or the
+session itself. The answers are not cached and send no `Referer`.
+
+| Route | What |
+|---|---|
+| `GET /admin/login` | starts a sign-in: a redirect to the provider's authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`, redirect URI `<COMMONBOOK_PUBLIC_URL>/admin/callback`) and a signed, `HttpOnly`, `SameSite=Lax` cookie with those values for 10 minutes. 503 when the provider's discovery document cannot be read or used |
+| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read or 4 sign-ins are already being finished. A failed callback clears only the pre-login cookie, never an existing session |
+| `POST /admin/logout` | clears the session cookie (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
+| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 401 otherwise |
+
+The session cookie is `__Host-commonbook-admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, path `/`; without the
+prefix and `Secure` only when `COMMONBOOK_PUBLIC_URL` is plain `http`). It holds the subject, a display name and the
+expiry, signed with HMAC-SHA256 under a key derived from the client secret. The server keeps no session list: a
+session lasts until it expires (`COMMONBOOK_OIDC_SESSION_SECONDS`) or the browser drops the cookie at sign-out. The
+cookie also says why its holder is an administrator (`group`, `email` or `role`); a `role` session counts only while
+the person still has the administrator role in Commonbook.
+
 ### Try it with curl
 
 MCP over streamable HTTP is a short conversation: `initialize` first, then every call carries the session id the
@@ -92,6 +319,13 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `POST /mcp` | yes | MCP (streamable HTTP) |
 | `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
+| `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
+| `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
+| `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
+| `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
+| `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
+| `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
+| `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` and a JSON body. `GET /portal/admin/confirmations.json` also takes an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
 
@@ -113,6 +347,26 @@ The `POST /signal` body has exactly these fields; anything else is a 400:
 
 Each hit is recorded once per event and session (a repeat answers `{"recorded": 0}`), and a `used` hit also counts
 as `shown`. 503 when the database is unreachable.
+
+`POST /skills/compare` takes the names and descriptions of local skills and says, per skill, whether the index
+already has it. It is what the skills scan of the Claude Code integration calls. The body has exactly one field,
+`skills`: 1 to 50 objects with `name` (at most 120 characters), `description` (at most 1000) and optionally `folder`
+(the name of the skill's folder, at most 120). Anything else is a 400, so the content of a skill cannot be sent along,
+and so is a name that is in the list twice. The body is
+at most 768 KiB; the `Content-Type` and `Origin` rules are those of `/hint`. The answer is `{"notice", "similar_min_sim", "skills"}`: `notice` says that names and summaries are quoted repository
+data, `similar_min_sim` is the threshold the server used, and `skills` has one entry per skill, in the same order:
+
+| `status` | Meaning | `match` |
+|---|---|---|
+| `indexed` | an indexed skill has the same name (case ignored), or is named after the folder in `folder` and sits in a folder of that name: the indexer names a skill after its folder when it cannot read the frontmatter | that skill |
+| `similar` | no skill of that name, but the closest indexed skill has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75) | that skill, with `sim` |
+| `new` | neither | `null` |
+
+`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`. The server stores no text of this request:
+no search is logged and no signal is written. It keeps a count per agent (`commonbook_skill_compare_requests_total`
+and `commonbook_skill_compare_skills_total` on `/metrics`, in memory, from zero at each start) and writes one log line
+with the agent name and the number of skills. One comparison runs at a time, because a request searches once per
+skill: a request that has waited 10 seconds gets a 429 with `Retry-After: 5`. 503 when the database is unreachable.
 
 The token goes in `Authorization: Bearer <token>`. Without any token configured the server refuses to listen on
 anything but `127.0.0.1`, `localhost` or `::1`.

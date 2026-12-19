@@ -6,7 +6,9 @@ license = "AGPL-3.0-or-later"
 requires-python = ">=3.14,<3.15"  # one Python for the whole project and its images; 3.15 once onnxruntime and py-rust-stemmers ship cp315 wheels
 dependencies = [
   "PyYAML>=6",
+  "markdown-it-py>=4.4,<5",  # the portal's Markdown, with raw HTML off (MIT); 4.4 fixes slow parsing of crafted input
   "mcp>=2.3.0,<3",  # official MCP SDK (MIT)
+  "pyjwt[crypto]>=2.10,<3",  # ID token signatures for the admin sign-in (MIT); already required by mcp, named here so it cannot drop out
 ]
 
 [project.scripts]

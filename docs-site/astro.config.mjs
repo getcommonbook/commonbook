@@ -25,7 +25,7 @@ export default defineConfig({
       lastUpdated: false,
       sidebar: [
         { label: "Start", items: ["start/how-it-works", "start/install", "start/first-search"] },
-        { label: "Guides", items: ["guides/configure", "guides/claude-code", "guides/skill-gate", "guides/search-quality", "guides/production"] },
+        { label: "Guides", items: ["guides/configure", "guides/claude-code", "guides/skill-gate", "guides/share-skills", "guides/portal", "guides/search-quality", "guides/production"] },
         { label: "Reference", items: ["reference/mcp", "reference/environment"] },
         { label: "Project", items: ["project/faq", "project/status", "project/upgrading", "project/help", "project/support-the-project"] },
       ],

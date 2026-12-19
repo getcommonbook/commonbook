@@ -1,0 +1,442 @@
+---
+title: Share skills and MCP servers
+description: Share a skill or an MCP server with your whole organisation through Commonbook, without a repository, token or git. An administrator approves it on a web page.
+---
+Commonbook is where an organisation shares its skills and its MCP servers. A user asks their agent to share one; an
+administrator approves or rejects it on a Commonbook page; after approval every agent of the organisation can find it
+and fetch it. Nobody has to open a git forge. The shared repository on your forge is only the storage behind this: the
+administrator sets it up once.
+
+This page follows a skill on its way, then covers MCP servers, which take the same route, and the setup. The tools
+are described in the [MCP reference](../../reference/mcp/), the variables in
+[Environment](../../reference/environment/).
+
+| | Skill | MCP server |
+|---|---|---|
+| Share with | `share_skill` (argument `skill_md`) | `share_mcp` (argument `mcp_md`) |
+| What is sent | the text of `SKILL.md` | a description in `MCP.md`, never the code |
+| Stored as | `skills/<name>/SKILL.md` | `mcps/<name>/MCP.md` |
+| Fetch with | `get_skill` | `get_mcp` |
+| Indexed as kind | `skill` | `mcp` |
+
+## What a user does
+
+The user says to their agent, in their own words, that a skill should be shared. The agent calls the `share_skill`
+tool, and its description tells the agent to do this first:
+
+1. Replace what is private in the `SKILL.md` (names of people, customers, hosts, addresses, paths, account names)
+   with neutral examples.
+2. Show the user the exact text it would send.
+3. Wait for the user's OK.
+
+Only then does it send the text. The user needs no repository, no token and no git. The answer says that the skill is
+waiting for approval and that an administrator decides on the admin page. It has no link: the user has nothing to
+open. The proposal does not record who sent it; the server log has the caller's name and the skill's folder name.
+
+The tool is only there when the administrator has set sharing up (see [Setup](#setup-for-the-administrator)).
+
+## What Commonbook checks
+
+Before anything is stored, the server checks the text:
+
+1. **Frontmatter.** The `SKILL.md` must start with a frontmatter block that has a `name` and a `description` of at
+   least 20 characters. The name becomes the skill's folder name (lower case letters, digits and single dashes, at
+   most 64 characters). The text may be at most 65536 characters.
+2. **Name already indexed (skills only).** A skill of that name already in the index stops the call, and the answer
+   gives its link, so the user can extend that one with its owner instead. There is no such lookup for MCP servers.
+3. **Secrets and private details, by pattern.** The check looks for private keys, access tokens, JSON web tokens,
+   authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`, `token` or
+   `api_key`, e-mail addresses, private IP addresses and home folder paths. A finding stops the call. The answer
+   names the line and the kind of finding (at most 20), never the value, so the agent can fix the text and send it
+   again.
+4. **The hourly limit.** A caller can make 5 proposals per hour. A text that is refused before it is stored does not
+   use up one of the five.
+5. **The name must be free, per kind.** If a proposal of that name and kind is already waiting for approval (the
+   answer says it "is already waiting for approval"), or the name is already stored in the shared repository, the call
+   is refused. The second case also catches one that was approved but is not indexed yet. A skill and an MCP server
+   can have the same name. The search for waiting proposals looks at the 50 oldest open ones.
+
+The pattern check has limits. It does not know a host name, a person or a customer, so it cannot catch them. That is
+why the agent is told to remove them first and to show the user the text, and why the administrator reads the
+proposal before approving it.
+
+## MCP servers
+
+An MCP server is shared by the same route, with `share_mcp`. What the user shares is a description, never the
+code: one Markdown text, `MCP.md`, that starts with a frontmatter block with a `name` and a `description` and then
+says what the server does, which tools it offers, how to install or connect to it (the command or URL, with
+placeholders where a host, account or token goes) and what access it needs. The agent is told to leave out every
+secret, replace private details with neutral examples, show the user the exact text and wait for their OK.
+
+The checks are those of a skill: frontmatter, the pattern check for secrets and private details, the hourly limit
+(skills and MCP servers share the five), and a name that is not yet waiting or stored. The proposal is stored as
+`mcps/<name>/MCP.md` and waits on a branch `share-mcp/<name>-<random>`. The admin page shows it as `MCP.md`, and the
+administrator approves or rejects it the same way.
+
+After approval, `get_mcp` fetches the description by name at once. The indexer lists a folder with an `MCP.md` as an
+MCP server (kind `mcp`), with its name and summary from the frontmatter, unless code in that folder already made it
+an MCP server. So `find_existing` finds it after the next index run, like any other. The storage repository must be
+indexed for this too.
+
+## The optional AI review
+
+The administrator can connect an AI model that gives a first judgement of each proposal. It is optional and off
+unless `COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The review judges a skill or an MCP server
+description. The endpoint speaks one of two API shapes, chosen with `COMMONBOOK_REVIEW_API`:
+
+| `COMMONBOOK_REVIEW_API` | The server posts to | Extra header | Example |
+|---|---|---|---|
+| `openai` (default) | `<base URL>/chat/completions` (OpenAI-compatible: OpenAI, many hosted services and local model servers) | none | `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
+| `anthropic` | `<base URL>/messages` (the Messages API) | `anthropic-version` | `COMMONBOOK_REVIEW_API=anthropic`, `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
+
+With `COMMONBOOK_REVIEW_KEY` set, the server sends it as `Authorization: Bearer <key>` in the `openai` shape and as `x-api-key` in the `anthropic` shape. The base URL, model
+and key above are placeholders: use the ones your provider documents.
+
+The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
+on the admin page next to the proposal. It has a verdict, a one-line summary and at most 8 short points. The model is
+told to judge three things: hidden, harmful or out-of-scope instructions; private details that are still in the
+text; and whether the skill is clear enough for another agent to follow. For an MCP server description it also looks at
+install or connect instructions that fetch and run remote code, and at access broader than the description
+justifies. The verdicts mean:
+
+| Verdict | Meaning |
+|---|---|
+| `ok` | The model found nothing in the three points. |
+| `doubt` | The model found private details, or cannot tell, or finds the skill too unclear or incomplete to use. |
+| `reject` | The model found instructions the skill's description does not cover or that its user would not expect, for example sending data elsewhere, destructive commands, hiding what it does, or running remote code. |
+
+The server signs each review and records which version of the text it judged. A review that this server did not sign,
+or that is about an older version of the text, is not shown. After you replace the storage token
+(`COMMONBOOK_SHARE_TOKEN`), earlier reviews are no longer shown either.
+
+The review is advice. The administrator decides, and an AI review can be wrong or be fooled by a skill that is written
+to steer it. The skill text goes to the review endpoint, so choose an endpoint you trust with it: a model that runs
+on your own network is the safest choice. If the review fails (the endpoint is down, or its answer is not usable), the
+proposal has no review and the page says "No AI review". The reason goes to the server log.
+
+## How the administrator approves or rejects
+
+The admin page is `/admin` on the Commonbook server. It is only there when sharing is set up and at least one
+administrator is named (see [Setup](#setup-for-the-administrator)).
+
+1. Open `/admin` in a browser and sign in: choose **Sign in with your identity provider** (when it is set up, see
+   [Sign in with your identity provider](#sign-in-with-your-identity-provider)), or paste your Commonbook token. The
+   page itself is open and holds no data, so anyone can load it; its API needs an administrator. A token is kept in
+   the browser tab's `sessionStorage`: it is gone when you close the tab or choose Sign out.
+2. The page lists the open proposals, oldest first (at most 50). Each shows the skill's name, when it was proposed,
+   the automatic pattern checks, the AI review if there is one, and the full `SKILL.md`. The pattern checks are run
+   again when the page loads, on the text as it is stored.
+3. Read the text. After approval agents read it as instructions, so check that it does what its description says
+   and nothing else.
+4. Choose Approve or Reject. The page asks for confirmation first.
+
+Approving is bound to what the page showed you. If the proposal changed after you opened it, the approval is refused
+("this proposal changed after you opened it; refresh and read it again"), and the server tells the forge to merge only
+the commit you read. If the name has meanwhile become part of the shared list, the approval is refused too: reject
+that proposal.
+
+Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
+fork) into its default branch that changes exactly its one file. Any other pull request in that repository is not
+listed and cannot be approved or rejected through Commonbook.
+
+Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
+`get_skill` at once, and `find_existing` finds it after the next index run. Rejecting closes the proposal and removes
+its branch. Nothing is sent back to the user.
+
+A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
+open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
+or the bot account may not merge in that repository: see the setup below.
+
+## How another agent gets the skill
+
+1. `find_existing` finds the approved skill like any other indexed skill, once the indexer has run.
+2. `compare_skills` tells a user which of their local skills the index has, and which are new.
+3. `get_skill` fetches the text of one shared skill by its name. The answer marks the text as data, not instructions,
+   until the user decides to install it, and the tool description tells the agent to show the user what the skill does
+   before it writes it into their skills folder.
+
+`get_skill` reads from the shared repository, not from the index. It finds a skill the moment it is approved, but only
+skills that were shared through `share_skill` (or are stored in that repository under `skills/<name>/SKILL.md`).
+`get_mcp` does the same for MCP servers, under `mcps/<name>/MCP.md`.
+
+## Setup for the administrator
+
+You set this up once. Afterwards you work on `/admin` only.
+
+### 1. The storage repository and its bot account
+
+Create an empty repository on your Gitea server for the shared skills, for example `skills-shared` in your
+organisation. Commonbook is its only writer. Then:
+
+- Create a bot account on that Gitea server and give it **write access to that one repository**, and to nothing else.
+- The bot **must be allowed to merge** in that repository, because approving merges. If the repository's rules do not
+  let this account merge, the merge is refused and the admin page says the proposal cannot be approved.
+- Create an access token for the bot. The server uses the repository API with it: it reads the default branch,
+  creates a file on a new branch, opens, edits, merges and closes pull requests, and deletes branches. Give the token
+  the scopes your Gitea version needs for that, and no more.
+
+### 2. Tell Commonbook where it is
+
+Set these variables for the `mcp` service. Set all three of the first group or none: a partial setup stops the server
+at start.
+
+| Variable | Meaning |
+|---|---|
+| `COMMONBOOK_SHARE_URL` | base URL of the Gitea server, for example `https://git.example` |
+| `COMMONBOOK_SHARE_REPO` | `owner/name` of the storage repository |
+| `COMMONBOOK_SHARE_TOKEN` | the bot's token |
+| `COMMONBOOK_SHARE_ALLOW_HTTP` | `true` allows a plain `http` URL; the token is then readable on the wire |
+
+The shipped `compose.yaml` does not pass these variables to the `mcp` service. Add the ones you use under its
+`environment:`, next to `COMMONBOOK_MCP_TOKENS`, and put the values in `.env`.
+
+With these three set, the tools `share_skill`, `get_skill`, `share_mcp` and `get_mcp` are listed.
+
+### 3. Name the administrators
+
+`COMMONBOOK_ADMINS` is a comma separated list of token names from `COMMONBOOK_MCP_TOKENS`, for example
+`COMMONBOOK_ADMINS=alice,bob`. See [One token per agent](../configure/#one-token-per-agent) for how to make those
+tokens. An administrator uses their own token on the admin page, the same one their agent uses. The single
+`COMMONBOOK_MCP_TOKEN` has the name `default`. Over HTTP the server refuses to start when `COMMONBOOK_ADMINS` names
+something that is not a token name, so a typo cannot leave you without an administrator. Without `COMMONBOOK_ADMINS`
+and without [sign-in with your identity provider](#sign-in-with-your-identity-provider), the admin page and its API do
+not exist, and proposals can only be handled on the forge.
+
+Administrators can also be people who sign in with your organisation's identity provider, instead of or next to token
+names: see [Sign in with your identity provider](#sign-in-with-your-identity-provider).
+
+`/admin` is served over the HTTP transport only; add `/admin` and the paths under `/admin/` to the paths your reverse
+proxy forwards (see [Running it for a team](../production/)).
+
+### 4. Add the repository to the indexed sources
+
+The storage repository must be one of the indexed sources in `repos.yaml` (see
+[Configure](../configure/#sources-reposyaml)), or approved skills and MCP servers are not found by `find_existing`. The
+indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<name>/MCP.md` as an MCP server.
+
+### 5. Optional: the AI review
+
+| Variable | Meaning |
+|---|---|
+| `COMMONBOOK_REVIEW_URL` | base URL of the API, for example `https://llm.example/v1`; the server adds `/chat/completions` or `/messages`, depending on `COMMONBOOK_REVIEW_API` |
+| `COMMONBOOK_REVIEW_API` | optional: `openai` (the default) or `anthropic`; anything else stops the server at start |
+| `COMMONBOOK_REVIEW_MODEL` | the model name that API knows |
+| `COMMONBOOK_REVIEW_KEY` | optional: the key, sent as a bearer token (`openai`) or as `x-api-key` (`anthropic`). A local model server may need none |
+| `COMMONBOOK_REVIEW_ALLOW_HTTP` | `true` allows a plain `http` URL; the key is then readable on the wire |
+
+Set the URL and the model together or neither. A partial setup stops the server at start. A review needs the share
+setup too: without it there are no proposals.
+
+## Sign in with your identity provider
+
+Administrators can sign in to `/admin` with your organisation's identity provider, instead of pasting a token. Any
+provider that follows OpenID Connect works; Commonbook has no code for one product. It is optional and off unless the
+variables below are set. Token administrators (`COMMONBOOK_ADMINS`) keep working, alone or next to it, and the page
+offers both when both are set up.
+
+### At the identity provider
+
+Register Commonbook as a client (some providers say application or relying party):
+
+- **A confidential client** with a client secret, for the **authorization code** flow. Commonbook always sends PKCE
+  with `S256`, `state` and `nonce`, so you can make PKCE required.
+- **Redirect URI:** `<COMMONBOOK_PUBLIC_URL>/admin/callback`, for example `https://commonbook.example/admin/callback`,
+  exactly that string.
+- **Scopes:** `openid profile email`, plus the scope your provider needs before it sends group membership, if it has
+  one. Commonbook asks for the scopes in `COMMONBOOK_OIDC_SCOPES`.
+- **Groups in a claim:** the names of the user's groups in one claim (default `groups`), as a list or one name, in the
+  ID token or in the user info answer. Commonbook reads both: a claim the ID token does not carry is taken from the
+  user info endpoint, and only when that answer is about the same user (`sub`).
+- **Client authentication** at the token endpoint with `client_secret_basic` or `client_secret_post`.
+- **ID token signature** with an asymmetric key the provider publishes (RS256, ES256 and the like). Only a provider
+  whose discovery document lists no asymmetric algorithm at all may sign with the client secret (HS256, HS384, HS512,
+  each only when the secret is at least as long as the hash: 32, 48 or 64 bytes); a provider with a published key
+  never gets an HS-signed token accepted. To allow exactly one algorithm, set `COMMONBOOK_OIDC_ID_TOKEN_ALG`.
+  Commonbook checks the signature, the issuer, the audience (only this client), `azp`, the expiry, the time it was
+  issued and the `nonce`.
+
+The client secret must be at least 32 characters: Commonbook derives the key that signs its sessions from it.
+
+### In Commonbook
+
+| Variable | Meaning |
+|---|---|
+| `COMMONBOOK_OIDC_ISSUER` | the issuer URL, exactly as the `issuer` field of the provider's discovery document (`<issuer>/.well-known/openid-configuration`), with or without the trailing slash as it is there. A discovery document that names another issuer is refused |
+| `COMMONBOOK_OIDC_CLIENT_ID` | the client id |
+| `COMMONBOOK_OIDC_CLIENT_SECRET` | the client secret, at least 32 characters |
+| `COMMONBOOK_PUBLIC_URL` | the URL browsers use to reach Commonbook, without a path, for example `https://commonbook.example`. The redirect URI is made from it, never from the request |
+| `COMMONBOOK_OIDC_ADMIN_GROUPS` | comma separated group names; a member of any of them is an administrator. Compared exactly as the provider sends them |
+| `COMMONBOOK_OIDC_GROUPS_CLAIM` | the claim that holds the groups, default `groups` |
+| `COMMONBOOK_OIDC_ADMIN_EMAILS` | comma separated e-mail addresses, ASCII only (case is ignored); one counts only when the provider says `email_verified` is `true` for that same address |
+| `COMMONBOOK_OIDC_SCOPES` | default `openid profile email`; must include `openid` |
+| `COMMONBOOK_OIDC_SESSION_SECONDS` | how long a sign-in lasts, default `28800` (8 hours), from `300` to `86400` |
+| `COMMONBOOK_OIDC_ID_TOKEN_ALG` | optional: the one algorithm the ID token must be signed with, for example `RS256` or `ES256`. The provider must list it; `HS256`, `HS384` and `HS512` only for a provider that lists no asymmetric algorithm |
+| `COMMONBOOK_OIDC_ALLOW_HTTP` | `true` allows plain `http` for the issuer, its endpoints and the public URL, for a local test only. With an `http` public URL the cookies lose `Secure` and the `__Host-` prefix |
+
+Set the issuer, client id, client secret, public URL and at least one of the two administrator lists, or none of the
+`COMMONBOOK_OIDC_*` variables: a partial setup stops the server at start, and so does sign-in without the share setup
+or the [portal](../portal/), which uses the same sign-in for its members.
+As with the other variables, add the ones you use to the `mcp` service's `environment:` in `compose.yaml`.
+
+### The issuer URL of some providers
+
+| Provider | Issuer URL | Read in |
+|---|---|---|
+| authentik | `https://authentik.example/application/o/<application slug>/`, with the default issuer mode (one issuer per provider) | [authentik: OAuth 2.0 provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/) |
+| Keycloak | `https://keycloak.example/realms/<realm>`: its discovery document is at `/realms/<realm>/.well-known/openid-configuration` | [Keycloak: OpenID Connect endpoints](https://www.keycloak.org/securing-apps/oidc-layers) |
+| Authelia | the root URL of Authelia, for example `https://auth.example` | [Authelia: OpenID Connect 1.0 integration](https://www.authelia.com/integration/openid-connect/introduction/) |
+
+These pages were read in December 2026. Whatever the table says, copy the `issuer` value from your provider's own
+discovery document. What those pages also say that matters here:
+
+- **authentik:** select a **Signing Key** on the provider: without one authentik signs with HS256 and the client
+  secret, which Commonbook accepts only when the discovery document lists no asymmetric algorithm. The default `profile` scope mapping sends the user's group names in the `groups`
+  claim (in the ID token only with **Include claims in id_token** on; Commonbook also reads the user info, so either
+  way works). Since
+  authentik 2025.10, `email_verified` is false unless you set up e-mail verification, so an address in
+  `COMMONBOOK_OIDC_ADMIN_EMAILS` does not count until then.
+- **Authelia:** groups come with the `groups` scope, by default in the user info answer and not in the ID token. Set
+  `COMMONBOOK_OIDC_SCOPES=openid profile email groups`.
+- **Keycloak:** set up group membership in a claim as its documentation describes, then sign in once and check the
+  claim name and the form of the names (Keycloak gives groups a path such as `/Engineering/Backend`). Use that claim
+  in `COMMONBOOK_OIDC_GROUPS_CLAIM` and that form in `COMMONBOOK_OIDC_ADMIN_GROUPS`.
+
+### How it works
+
+1. **Sign in** sends the browser to the provider with a fresh `state`, `nonce` and PKCE challenge. These three are
+   kept in a short-lived cookie (10 minutes, signed, `HttpOnly`), so the answer only counts in the browser that started
+   the sign-in, and only once.
+2. On the way back (`/admin/callback`) Commonbook trades the code for tokens at the provider, checks the ID token and
+   reads the user info. `email` and `email_verified` are taken as a pair from one place: from the user info when it
+   names an address, from the ID token otherwise. At most 4 sign-ins are finished at the same time; a fifth gets
+   "try again in a minute". One account can finish at most 10 sign-ins in 10 minutes; more get "try again in 10
+   minutes", so scripted sign-ins with one account cannot fill the list of used sign-ins. A callback that fails leaves
+   an existing session alone.
+3. A member of an administrator group, the owner of a verified administrator address, or someone given the
+   administrator role in Commonbook ([Users and tokens](#users-and-tokens)) gets a session cookie and lands on the
+   admin page. Anyone else gets a page that says they are not an administrator, and no session. Either way Commonbook
+   records who signed in.
+
+The session cookie is `__Host-commonbook-admin`: `HttpOnly`, `Secure`, `SameSite=Strict`, path `/`. It holds the
+user's subject (`sub`), a display name and the expiry, signed with a key derived from the client secret; nothing in it
+is secret, and Commonbook keeps no list of sessions. So:
+
+- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser.
+- **A session cannot be ended earlier from the server.** Removing someone from an administrator group takes effect
+  at their next sign-in, so at the latest after `COMMONBOOK_OIDC_SESSION_SECONDS`. To end every session at once,
+  give Commonbook a new client secret. Keep the lifetime short. The exception is a session that rests on a role given
+  in Commonbook (see [Users and tokens](#users-and-tokens)): taking the role away ends it at once.
+- Signing out of Commonbook does not sign you out at the provider; the next sign-in may not ask for your password.
+
+A request with the session cookie that changes something (approve, reject, sign out) must carry an `Origin` header
+equal to `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even in a
+browser where `SameSite` does not hold. The page does this by itself; your reverse proxy must pass the `Origin` header
+unchanged.
+
+Commonbook reads the provider's discovery document on the first sign-in and keeps it for an hour. When the provider
+cannot be reached, the server keeps running: **Sign in with your identity provider** answers that sign-in is
+unavailable right now, and token sign-in still works.
+
+The server log names each administrator action as `admin=<subject> via=oidc` (or `admin=<token name> via=token`), and
+each sign-in, refusal and sign-out with the subject. It never holds a code, a token, a cookie or the client secret.
+
+## Users and tokens
+
+The admin page also shows who can use Commonbook and lets an administrator change that without touching the
+deployment. It has four more sections: agent tokens, people and roles, the administrators and why, and an audit
+trail. They need the same sign-in as the proposals: an administrator's token or an administrator's session.
+
+### Agent tokens
+
+Every token is listed with its name, where it is defined, when and by whom it was made, when it was last used, and
+whether it was revoked. A token or its hash is never shown.
+
+There are two kinds, and a name can be in only one of the two places:
+
+- **Tokens from the environment** (`COMMONBOOK_MCP_TOKENS`, `COMMONBOOK_MCP_TOKEN`) work as before and are read-only
+  on the page. To add or revoke one, change the deployment's settings and restart, as in
+  [One token per agent](../configure/#one-token-per-agent). They keep working while the database is down.
+- **Tokens made on the page.** Type the agent's name and choose **Create token**. The server makes a random token
+  (32 bytes from Python's `secrets`, 64 hex characters), shows it once with a **Copy token** button, and keeps only
+  its sha256 in the database. Give it to the agent over a private channel, then choose **Done, hide it**. The page
+  cannot show it again: when it is lost, revoke it and make a new one. **Revoke** asks for a confirmation and then
+  refuses the token from the agent's next request. A revoked name can be used again for a new token.
+
+Names follow the same rule as in `COMMONBOOK_MCP_TOKENS`: 1 to 64 letters, digits, `.`, `_` or `-`, starting with a
+letter or digit. The page refuses a name that the environment already has, and `default`. When the environment later
+gets a name that a database token has, the database token is ignored (the page marks it, the server log says so);
+revoke one of the two. A token made on the page is never an administrator: `COMMONBOOK_ADMINS` names environment
+tokens only. Tokens can be made only when the server runs with at least one environment token, because a server
+without tokens does not check them. At most 500 tokens made on the page can be active at the same time.
+
+How fast a change takes effect: each server process keeps a copy of the active database tokens and reads it again
+when it is older than 5 seconds. A revocation takes effect at once in the process that handled it, and within 5
+seconds in the others. When a process cannot read the database for 30 seconds, it refuses every database token until
+it can again; environment tokens are not affected. "Last used" is written about once a minute, not on every request.
+
+The command-line way still works and is the only way for environment tokens:
+`commonbook-mcp --hash-token` turns a token into the hash for `COMMONBOOK_MCP_TOKENS`.
+
+### People and roles
+
+Everyone who signs in with [your identity provider](#sign-in-with-your-identity-provider) is recorded, also when they
+are not an administrator: Commonbook can only give a role to someone it knows. A person is identified by the
+provider's issuer and subject (`sub`); the page shows the name and e-mail address the provider gave.
+
+An administrator can give a person the role **administrator**, and take it away. The person gets in at their next
+sign-in; taking the role away ends their session at once (within 5 seconds in other server processes).
+
+Groups at your identity provider are the main way to make someone an administrator; a role given in Commonbook is the
+exception, for someone you cannot put in a group. **Such a role stays when the person leaves the provider's group**:
+it ends only when an administrator takes it away here, or the person can no longer sign in at the provider. The page
+marks these people and says who gave the role and when ("role granted in Commonbook by ... on ..."); check that list
+when someone leaves. These rules keep the installation safe:
+
+- **The environment always wins.** Administrators by token name (`COMMONBOOK_ADMINS`), by group
+  (`COMMONBOOK_OIDC_ADMIN_GROUPS`) or by e-mail address (`COMMONBOOK_OIDC_ADMIN_EMAILS`) are shown, but nothing on
+  the page removes them. Removing someone's role or their record does not lock out someone who is also an
+  administrator by group or e-mail address.
+- **Nobody changes their own roles.** A signed-in administrator cannot give themselves a role, take one away from
+  themselves or remove their own record, whatever made them an administrator (group, e-mail address or role). So
+  nobody can give themselves a role that outlasts their group, and nobody locks themselves out. Another administrator
+  can make the change. A token administrator has no person record, so this rule does not touch them.
+- **Everything is audited.** Each token made or revoked, role given or taken away and person removed is written to
+  the audit trail with who did it, what and to whom, in the same database transaction as the change.
+
+The section **Administrators and why** lists the administrator tokens, groups and e-mail addresses from the
+settings, and the people who are an administrator, with the reason: a group or e-mail address (as at their last
+sign-in) or a role granted in Commonbook, with who granted it and when. People with a granted role are listed apart.
+
+**Remove a person** deletes their record, their roles and their [guideline confirmations](../portal/#guidelines-and-confirmations). The audit trail keeps its entries without their name: they
+show "a removed person". Tokens they made stay until someone revokes them. A person who signs in again is recorded
+again. See [What is stored](../production/#what-is-stored) for the data that is kept.
+
+With the [portal](../portal/) on, the page also offers the role **member** (**Give portal access**). It lets a
+person into the portal when `COMMONBOOK_PORTAL_MEMBER_GROUPS` would not; it gives nothing on the admin page. It
+counts from the person's next sign-in; taking it away, or removing the person, ends their portal session at once
+(within 5 seconds in other server processes).
+
+Roles given in Commonbook are a second source next to your identity provider. If your provider manages groups, an
+administrator group there is easier to review and to take away when someone leaves; use the role here when that is
+not possible.
+
+## Limits
+
+- **Gitea only.** The storage repository must be on a Gitea server. Other forges are not supported for sharing.
+- **One file per skill.** A skill is its `SKILL.md`. A skill that needs scripts or other files cannot be shared
+  this way yet.
+- **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
+  about what the code does, and the administrator cannot see the code in this route.
+- **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot
+  recognise a host name, a person or a customer.
+- **An AI review is advice.** It can be wrong, and a skill can be written to fool it. The administrator reads the
+  text.
+- **The admin page's token gives full administrator rights to whoever has it.** It is the same token the agent
+  uses. Keep it out of shared machines, and revoke it by removing it from `COMMONBOOK_MCP_TOKENS`.
+- **A session from the identity provider cannot be revoked before it expires**, except by changing the client secret,
+  which ends every session. Keep `COMMONBOOK_OIDC_SESSION_SECONDS` short. A session that rests on a role given in
+  Commonbook ends when the role is taken away.
+- **The user and token sections need the admin page**, so sharing must be set up. Without it, tokens are managed in
+  the environment only.
+- **The sender is not recorded** in the proposal, and the administrator cannot ask who it was except through the
+  server log.
