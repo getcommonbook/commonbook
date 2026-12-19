@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- PostgreSQL image: pgvector 0.8.7 to 1.0.0, now built on Debian 13. An existing database needs one manual step after
+  the upgrade (update the extension, reindex, refresh the collation version); see "To pgvector 1.0" in Upgrading. CI
+  tests and scans the same version.
 - Portal: a browser that opens a portal page without a session (`signed-in` access) is now sent to the sign-in and
   back to that page afterwards, instead of a 401 page; the return page is limited to the portal's own pages. A page
   address with a slash after it (`/portal/`) no longer gets the JSON 401 of the agents' API: BearerAuth lets every

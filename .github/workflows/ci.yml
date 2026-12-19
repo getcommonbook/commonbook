@@ -8,8 +8,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        # pinned by digest (multi-arch index of 0.8.7-pg16); dependabot's docker ecosystem does not read workflow files, bump it by hand
-        image: pgvector/pgvector:0.8.7-pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+        # pinned by digest (multi-arch index of 1.0.0-pg16); dependabot's docker ecosystem does not read workflow files, bump it by hand
+        image: pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env: { POSTGRES_USER: cb, POSTGRES_PASSWORD: cb, POSTGRES_DB: cbtest }
         ports: ["5432:5432"]
         options: --health-cmd "pg_isready -U cb" --health-interval 5s --health-retries 10
@@ -137,4 +137,4 @@ jobs:
       - name: Trivy scan of the pgvector image (report only)
         run: >-
           docker run --rm "$TRIVY_IMAGE" image --quiet --ignore-unfixed --severity CRITICAL,HIGH --exit-code 0
-          pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+          pgvector/pgvector:1.0.0-pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
