@@ -138,7 +138,8 @@ SCRIPT = """
     if (steps.length) update();
 
     const openLinked = () => {
-      const id = decodeURIComponent(location.hash.slice(1));
+      let id = "";
+      try { id = decodeURIComponent(location.hash.slice(1)); } catch (e) { return; }  // a malformed fragment
       const found = id.startsWith("q-") ? document.getElementById(id) : null;
       if (found instanceof HTMLDetailsElement) found.open = true;
     };

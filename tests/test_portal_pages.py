@@ -25,6 +25,7 @@ from test_portal import (BOB, CONFIRM_BUTTON, STARTER, FakeStore, _checked, _cli
 from commonbook.mcp import oidc
 from commonbook.portal import app as portal_app
 from commonbook.portal import content as portal_content
+from commonbook.portal import pages as portal_pages
 from commonbook.portal.markdown import render
 from commonbook.portal.text import TEXT
 from commonbook.ui import PAIRS, STYLE, contrast, resolved
@@ -570,3 +571,91 @@ def test_the_starter_pack_has_what_the_design_needs():
     assert [d.id for d in snapshot.onboarding if d.check == "guidelines"] == ["read-the-guidelines"]
     assert all("## Check that it works" in d.body for d in snapshot.connect)
     assert snapshot.home is not None and "- New here?" not in snapshot.home.body  # the four doors replace the list
+
+
+# ---------- review points: CSV cells, the row limit, other issuers, the fragment ----------
+@pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠"])
+def test_a_csv_cell_that_starts_like_a_formula_gets_a_quote(start):
+    """Every leading character on the OWASP CSV Injection page, also after leading whitespace."""
+    assert portal_app._csv_cell(start + "1+2") == "'" + start + "1+2"
+    assert portal_app._csv_cell("  " + start + "1+2") == "'  " + start + "1+2"
+    assert portal_app._csv_cell("　" + start + "SUM(A1)") == "'　" + start + "SUM(A1)"
+
+
+@pytest.mark.parametrize("value,expected", [("Ada Admin", "Ada Admin"), ("a=b", "a=b"), ("", ""), (None, ""),
+                                            (" plain", " plain"), (42, "42")])
+def test_a_csv_cell_without_a_formula_start_is_unchanged(value, expected):
+    assert portal_app._csv_cell(value) == expected
+
+
+def _summary_rows(admin) -> list[list[str]]:
+    tree = Tree(admin.get(portal_app.CONFIRMATIONS_PATH).text)
+    summary = next(t for t in tree.all("table") if "Per guideline" in t.text())
+    rows = [[" ".join(c.text().split()) for c in tr.walk() if c.tag == "td"] for tr in summary.walk() if tr.tag == "tr"]
+    return [row[1:] for row in rows if row]
+
+
+def _confirm_first(folder, idp, store) -> str:
+    """Uma confirms working-with-ai; returns its version."""
+    with _member(folder, idp, USER, store=store) as uma:
+        version = _version(uma.get(portal_app.GUIDELINE_PATH, params={"id": "working-with-ai"}).text)
+        assert uma.post(portal_app.CONFIRM_PATH, data={"id": "working-with-ai", "version": version},
+                        headers=FORM, follow_redirects=False).status_code == 303
+    return version
+
+
+def test_confirmations_from_another_issuer_count_nowhere(tmp_path, idp):
+    folder = _content(tmp_path / "c")
+    store = FakeStore()
+    version = _confirm_first(folder, idp, store)
+    store.confirm_guideline("https://other-idp.example", "x-1", "Other Issuer", "working-with-ai", version)
+    store.confirm_guideline("https://other-idp.example", "x-1", "Other Issuer", "data-and-secrets", "0" * 64)
+    with _member(folder, idp, ADMIN, store=store) as admin:
+        # Uma confirmed, Ada not; the other issuer's person is in no column: confirmed + not confirmed = 2 people.
+        assert _summary_rows(admin) == [["1", "0", "1"], ["0", "0", "2"]]
+        assert "Other Issuer" not in admin.get(portal_app.CONFIRMATIONS_PATH, params={"missing": "working-with-ai"}).text
+
+
+def test_the_summary_counts_only_people_known_here():
+    doc = portal_content.Doc(id="g", title="G", body="", version="v2")
+    people = [{"id": 1}, {"id": 2}]
+    rows = [{"person": 1, "guideline": "g", "version": "v2"}, {"person": 2, "guideline": "g", "version": "v1"},
+            {"person": 9, "guideline": "g", "version": "v2"}, {"person": 1, "guideline": "other", "version": "v1"}]
+    summary = portal_app.summarize_confirmations(doc, rows, people)
+    assert summary.current == {1} and summary.older == {2} and [p["id"] for p in summary.missing] == [2]
+    assert len(summary.current) + len(summary.missing) == len(people)
+    everyone = portal_app.summarize_confirmations(doc, rows, None)  # the people could not be read
+    assert everyone.current == {1, 9} and everyone.older == {2} and everyone.missing is None
+
+
+def test_past_the_row_limit_the_page_warns_and_the_csv_is_refused(tmp_path, idp, monkeypatch):
+    folder = _content(tmp_path / "c")
+    store = FakeStore()
+    _confirm_first(folder, idp, store)
+    with _member(folder, idp, ADMIN, store=store) as admin:
+        assert TEXT["confirmations_limited_title"] not in admin.get(portal_app.CONFIRMATIONS_PATH).text
+        assert admin.get(portal_app.CSV_PATH).status_code == 200  # one row, limit not reached
+        monkeypatch.setattr(portal_app, "CONFIRMATIONS_MAX", 1)
+        assert admin.get(portal_app.CSV_PATH).status_code == 200  # exactly at the limit: complete
+        store.confirm_guideline(oidc_issuer(store), "u-2", "Uma User", "data-and-secrets", "0" * 64)
+        page = admin.get(portal_app.CONFIRMATIONS_PATH)
+        audit("admin-confirmations-limited", page)
+        assert TEXT["confirmations_limited_title"] in page.text
+        assert TEXT["confirmations_limited_title"] in admin.get(portal_app.CONFIRMATIONS_PATH,
+                                                                params={"missing": "working-with-ai"}).text
+        for params in ({}, {"missing": "working-with-ai"}):
+            refused = admin.get(portal_app.CSV_PATH, params=params)
+            assert refused.status_code == 409 and "1 confirmations" in refused.json()["error"]
+
+
+def oidc_issuer(store: FakeStore) -> str:
+    """The issuer the people in the fake store signed in with (all from the test identity provider)."""
+    return next(i for (i, _s) in store.people)
+
+
+def test_a_malformed_fragment_cannot_stop_the_script():
+    """decodeURIComponent throws on "#%E0"; every call sits in a try, or the theme buttons and copy bars after it
+    would never be set up (checked in Chromium with a harness page too)."""
+    calls = portal_pages.SCRIPT.count("decodeURIComponent(")
+    guarded = len(re.findall(r"try \{[^}]*decodeURIComponent\(", portal_pages.SCRIPT))
+    assert calls >= 1 and guarded == calls

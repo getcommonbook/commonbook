@@ -22,7 +22,8 @@
 - Portal: administrators see per guideline how many people confirmed its current version, how many only an older
   one, and who has not confirmed it yet (people who signed in), and can download that and all confirmations as CSV
   (`/portal/admin/confirmations.csv`, `?missing=<guideline>`), with cells that a spreadsheet would run as a formula
-  defused.
+  defused (the OWASP list, full-width forms and leading whitespace included). Only people at the configured
+  identity provider are counted. Past the newest 10,000 confirmations the page warns and the CSV answers 409.
 - Portal content: optional frontmatter `summary`, `updated` and `change` for guidelines, `done` and
   `check: guidelines` for onboarding steps, `topic` for questions, and `lang` for any file. None of them changes a
   guideline's version. The starter pack uses them, and its connect pages say how to check that it works.

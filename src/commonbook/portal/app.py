@@ -380,11 +380,46 @@ def _initials(owner: str) -> str:
     return "".join(w[0] for w in words[:2]).upper() or "?"
 
 
+# The characters that make a spreadsheet read a cell as a formula, from the OWASP CSV Injection page
+# (https://owasp.org/www-community/attacks/CSV_Injection): = + - @, tab, carriage return, line feed, and the
+# full-width forms of = + - @ that some locales (Japanese) also read as formulas.
+_FORMULA_START = frozenset("=+-@\t\r\n\uff1d\uff0b\uff0d\uff20")
+
+
 def _csv_cell(value: object) -> str:
-    """A CSV cell that a spreadsheet does not run as a formula (OWASP, CSV injection): a leading = + - @, tab or
-    carriage return gets a ' in front."""
+    """A CSV cell that a spreadsheet does not run as a formula: a ' goes in front when the cell starts with one of
+    _FORMULA_START, also after leading whitespace (a spreadsheet may trim it). The csv module quotes separators and
+    doubles quotes, which the same page asks for."""
     text = "" if value is None else str(value)
-    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+    for char in text:  # tab, CR and LF are whitespace and formula starts at once
+        if char in _FORMULA_START:
+            return "'" + text
+        if not char.isspace():
+            break
+    return text
+
+
+@dataclass(frozen=True)
+class ConfirmationSummary:
+    """One guideline's confirmations: who confirmed the current version and who only an older one (person ids), and
+    the people who have not confirmed the current version (None when the list of people could not be read)."""
+    current: frozenset[int]
+    older: frozenset[int]
+    missing: tuple[dict, ...] | None
+
+
+def summarize_confirmations(doc: Doc, rows: list[dict], people: list[dict] | None) -> ConfirmationSummary:
+    """The confirmations of `doc`, counted over the people known at this server's identity provider only (`people`),
+    so that confirmed + not confirmed is the number of people, and a confirmation from another issuer counts
+    nowhere. Without the list of people every row counts and `missing` is None."""
+    if people is not None:
+        known = {p.get("id") for p in people}
+        rows = [r for r in rows if r["person"] in known]
+    mine = [r for r in rows if r["guideline"] == doc.id]
+    current = frozenset(r["person"] for r in mine if r["version"] == doc.version)
+    older = frozenset(r["person"] for r in mine) - current
+    missing = None if people is None else tuple(p for p in people if p.get("id") not in current)
+    return ConfirmationSummary(current, older, missing)
 
 
 _SHA = re.compile(r"[0-9a-f]{40,64}")
@@ -1444,19 +1479,16 @@ class Portal:
             return None
         return [p for p in found if isinstance(p, dict) and p.get("issuer") == self.issuer]  # type: ignore[attr-defined]
 
-    @staticmethod
-    def tally(doc: Doc, rows: list[dict], people: list[dict] | None) -> tuple[set[int], set[int], list[dict] | None]:
-        """Who confirmed the current version, who only an older one (person ids), and the people who signed in but
-        have not confirmed the current version (None without the list of people)."""
-        current = {r["person"] for r in rows if r["guideline"] == doc.id and r["version"] == doc.version}
-        older = {r["person"] for r in rows if r["guideline"] == doc.id} - current
-        missing = None if people is None else [p for p in people if p.get("id") not in current]
-        return current, older, missing
+    async def read_confirmations(self) -> tuple[list[dict], bool]:
+        """The newest CONFIRMATIONS_MAX confirmations, and whether there were more (then an early confirmer can be
+        missing from them, and a count of who has not confirmed would be wrong)."""
+        rows = list(await self.store("confirmations", CONFIRMATIONS_MAX + 1))  # type: ignore[call-overload]
+        return rows[:CONFIRMATIONS_MAX], len(rows) > CONFIRMATIONS_MAX
 
     async def confirmations(self, request: Request, viewer: Viewer) -> Response:
         title = t("confirmations_title")
         try:
-            rows = list(await self.store("confirmations", CONFIRMATIONS_MAX))  # type: ignore[call-overload]
+            rows, limited = await self.read_confirmations()
         except StoreDown:
             return await self.unavailable(request, viewer, CONFIRMATIONS_PATH, "catalog_unavailable")
         try:
@@ -1467,15 +1499,19 @@ class Portal:
         by_id = {d.id: d for d in guidelines}
         people = await self.people()
         crumbs = pages.breadcrumb([(t("admin_title"), esc(ADMIN_PATH)), (title, None)])
+        warning = (pages.state("alert", t("confirmations_limited_title"),
+                               [t("confirmations_limited", count=CONFIRMATIONS_MAX)], err=True, level=2)
+                   if limited else "")
         missing_id = request.query_params.get("missing") or ""
         only_id = request.query_params.get("guideline") or ""
         downloads = (f'<p class="actions"><a class="btn soft sm" href="{esc(EXPORT_PATH)}">{esc(t("confirmations_export"))}</a> '
                      f'<a class="btn soft sm" href="{esc(CSV_PATH)}">{esc(t("confirmations_export_csv"))}</a></p>')
         if missing_id in by_id:
             doc = by_id[missing_id]
-            current, older, missing = self.tally(doc, rows, people)
+            summary = summarize_confirmations(doc, rows, people)
+            older, missing = summary.older, summary.missing
             heading = t("confirmations_missing_title", title=doc.title)
-            body = crumbs + pages.pagehead(heading)
+            body = crumbs + pages.pagehead(heading) + warning
             if missing is None:
                 body += pages.paragraphs(t("confirmations_people_unknown"), cls="error")
             elif not missing:
@@ -1490,11 +1526,12 @@ class Portal:
                          f'{esc(t("confirmations_export_csv"))}</a></p>')
             body += f'<p><a href="{esc(CONFIRMATIONS_PATH)}">{esc(t("confirmations_all"))}</a></p>\n'
             return await self.render(request, 200, viewer, CONFIRMATIONS_PATH, heading, body)
-        body = crumbs + pages.pagehead(title, pages.paragraphs(t("confirmations_intro"), cls="lede"), downloads)
+        body = crumbs + pages.pagehead(title, pages.paragraphs(t("confirmations_intro"), cls="lede"), downloads) + warning
         if guidelines:
             summary = []
             for doc in guidelines:
-                current, older, missing = self.tally(doc, rows, people)
+                counted = summarize_confirmations(doc, rows, people)
+                current, older, missing = counted.current, counted.older, counted.missing
                 count = "—" if missing is None else str(len(missing))
                 missing_cell = (f'<a href="{link(CONFIRMATIONS_PATH, {"missing": doc.id})}">{esc(count)}</a>'
                                 if missing else esc(count))
@@ -1539,9 +1576,11 @@ class Portal:
         """The confirmations as CSV for a spreadsheet; with ?missing=<guideline>, who has not confirmed its current
         version. Cells that a spreadsheet would run as a formula are defused (_csv_cell)."""
         try:
-            rows = list(await self.store("confirmations", CONFIRMATIONS_MAX))  # type: ignore[call-overload]
+            rows, limited = await self.read_confirmations()
         except StoreDown:
             return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
+        if limited:  # an incomplete file would look complete in a spreadsheet
+            return JSONResponse({"error": t("confirmations_limited", count=CONFIRMATIONS_MAX)}, 409, headers=JSON_HEADERS)
         try:
             guidelines = (await self.content()).guidelines
         except ContentUnavailable:
@@ -1557,7 +1596,8 @@ class Portal:
             people = await self.people()
             if people is None:
                 return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
-            _, older, missing = self.tally(doc, rows, people)
+            counted = summarize_confirmations(doc, rows, people)
+            older, missing = counted.older, counted.missing
             writer.writerow(["guideline", "name", "email", "subject", "last_sign_in", "confirmed_older_version"])
             for p in missing or []:
                 writer.writerow([_csv_cell(v) for v in (doc.id, p.get("name"), p.get("email"), p.get("subject"),
