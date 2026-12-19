@@ -70,6 +70,9 @@ that changes something needs an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON
 makes agent tokens, gives people the administrator role and shows the audit, under /admin/api with the same rules
 (accounts.py).
 
+With COMMONBOOK_PORTAL_* set, the server also serves the portal for people under /portal (commonbook.portal), which
+checks every request itself; its paths pass BearerAuth without a token.
+
 The process keeps one Store, opened on first use, so the database pool and the embedding models load once.
 """
 from __future__ import annotations
@@ -103,6 +106,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, RedirectRespons
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .. import __version__
+from .. import portal as portal_mod
 from .. import review as review_mod
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
 from ..indexer.detect import clean_line
@@ -459,11 +463,15 @@ def _csp(page: str) -> str:
 def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None,
                  min_sim: float | None = None, share_target: object = _FROM_ENV,
                  admins: frozenset[str] | None = None, reviewer: object = _FROM_ENV,
-                 oidc: object = _FROM_ENV, accounts: accounts_mod.Accounts | None = None) -> MCPServer:
+                 oidc: object = _FROM_ENV, accounts: accounts_mod.Accounts | None = None,
+                 portal: object = _FROM_ENV) -> MCPServer:
     """The MCP server with its tools and the health route.
 
     `accounts` adds tokens, people, administrators and the audit to the admin page (accounts.py); pass the same object
     to http_app, which checks database tokens and role sessions with it.
+
+    `portal` is the people's portal (a portal.PortalConfig), None for none; left out, it is read from
+    COMMONBOOK_PORTAL_* once here. Pass the same object to http_app.
 
     `share_target` is the shared skills repository (a share.Target), None for no sharing; left out, it is read from
     COMMONBOOK_SHARE_* once here. Only with a target is the share_skill tool listed.
@@ -595,6 +603,11 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     login = load_login() if oidc is _FROM_ENV else oidc
     if login is not None and not isinstance(login, oidc_mod.OidcLogin):
         raise TypeError(f"oidc must be an oidc.OidcLogin or None, not {type(login).__name__}")
+    site = portal_mod.load(login) if portal is _FROM_ENV else portal
+    if site is not None and not isinstance(site, portal_mod.PortalConfig):
+        raise TypeError(f"portal must be a portal.PortalConfig or None, not {type(site).__name__}")
+    if site is not None:
+        portal_mod.Portal(site, get_store, login, share_target, admins, AGENT_SCOPE_KEY, accounts).add_to(server)
 
     def review_proposal(number: int, skill_md: str, sha: str) -> None:
         """Ask the AI reviewer and keep its answer with the proposal. Runs beside the call that proposed it; a
@@ -805,8 +818,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         if accounts is not None:
             accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)
-        if login is not None:
-            _oidc_routes(server, login, admins, accounts)
+    if login is not None and (share_target is not None or site is not None):
+        _oidc_routes(server, login, admins, accounts, site)
 
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
@@ -1232,8 +1245,9 @@ NOT_AN_ADMINISTRATOR = ("You are signed in at your identity provider, but your a
 
 
 def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset[str],
-                 accounts: accounts_mod.Accounts | None = None) -> None:
-    """GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me."""
+                 accounts: accounts_mod.Accounts | None = None, site: portal_mod.PortalConfig | None = None) -> None:
+    """GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me. With the portal, the callback
+    also finishes a sign-in started at /portal/login (portal.after_sign_in), after accounts has recorded the person."""
     cfg = login.config
 
     def clear(response: Response, name: str, samesite: Literal["lax", "strict"]) -> None:
@@ -1274,7 +1288,11 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
             log.error("oidc: sign-in failed on an unexpected %s", type(e).__name__)
             response = _sign_in_page(502, "Sign-in failed: the identity provider's answer could not be handled.")
         else:
-            if done.session is None or done.cookie is None:  # someone else signed in at the provider in this browser
+            handled = (await run_in_threadpool(portal_mod.after_sign_in, site, login, done, accounts)
+                       if site is not None else None)
+            if handled is not None:
+                response = handled
+            elif done.session is None or done.cookie is None:  # someone else signed in at the provider in this browser
                 log.info("oidc: sign-in refused: sub=%s is not an administrator", done.sub)
                 response = _sign_in_page(403, NOT_AN_ADMINISTRATOR)
                 clear(response, login.session_cookie, "strict")
@@ -1562,10 +1580,12 @@ def metrics_token_required(raw: str | None = None) -> bool:
 
 
 def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics_needs_token: bool | None = None,
-             oidc: oidc_mod.OidcLogin | None = None, accounts: accounts_mod.Accounts | None = None) -> ASGIApp:
+             oidc: oidc_mod.OidcLogin | None = None, accounts: accounts_mod.Accounts | None = None,
+             portal: portal_mod.PortalConfig | None = None) -> ASGIApp:
     """The streamable HTTP app on /mcp, behind BearerAuth when tokens are configured, and behind RouteGuard. With
     `oidc` (the same object build_server got), the sign-in routes are open and session cookies are read. With
-    `accounts` (the same object build_server got), database tokens and role sessions count too.
+    `accounts` (the same object build_server got), database tokens and role sessions count too. With `portal` (same),
+    its paths pass BearerAuth (the portal checks each request itself) and portal.HostGuard.
 
     Refuses (ConfigError) to build an app without tokens for any host outside TOKENLESS_HOSTS, and a
     metrics-token requirement (argument, or COMMONBOOK_METRICS_TOKEN_REQUIRED when None) without any token.
@@ -1579,10 +1599,14 @@ def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics
         raise ConfigError(f"{METRICS_TOKEN_ENV} is set but no token is configured: set {TOKENS_ENV} or {TOKEN_ENV}")
     app: ASGIApp = server.streamable_http_app(streamable_http_path=MCP_PATH, host=host)
     open_paths = OPEN_PATHS - {METRICS_PATH} if metrics_needs_token else OPEN_PATHS
+    open_paths = open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths
+    open_paths = open_paths | portal_mod.ROUTE_PATHS if portal is not None else open_paths
     if tokens:
-        app = BearerAuth(app, tokens, open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths, accounts)
+        app = BearerAuth(app, tokens, open_paths, accounts)
     if oidc is not None:
         app = AdminSessions(app, oidc, accounts)
+    if portal is not None:
+        app = portal_mod.HostGuard(app, host, portal.public_url)
     return RouteGuard(app, host)
 
 
@@ -1630,10 +1654,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         target = share.load_target()
         login = load_login()
-        if login is not None and target is None:  # without sharing there is nothing to administer
+        site = portal_mod.load(login) if a.transport == "http" else None
+        if login is not None and target is None and site is None:  # nothing to sign in to
             raise ConfigError(f"sign-in with an identity provider ({oidc_mod.ISSUER_ENV} and the rest) needs sharing "
-                              f"to be set up too: set COMMONBOOK_SHARE_URL, COMMONBOOK_SHARE_REPO and "
-                              f"COMMONBOOK_SHARE_TOKEN, or unset the COMMONBOOK_OIDC_* variables")
+                              f"or the portal to be set up too: set COMMONBOOK_SHARE_URL, COMMONBOOK_SHARE_REPO and "
+                              f"COMMONBOOK_SHARE_TOKEN, or COMMONBOOK_PORTAL_*, or unset the COMMONBOOK_OIDC_* variables")
     except ValueError as e:  # ConfigError is a ValueError
         print(f"commonbook-mcp: {e}", file=sys.stderr)
         return 2
@@ -1645,7 +1670,7 @@ def main(argv: list[str] | None = None) -> int:
             except ConfigError as e:
                 print(f"commonbook-mcp: {e}", file=sys.stderr)
                 return 2
-            build_server(holder.get, local_agent=local_agent, share_target=target, oidc=None).run("stdio")
+            build_server(holder.get, local_agent=local_agent, share_target=target, oidc=None, portal=None).run("stdio")
             return 0
         try:
             tokens = load_tokens(os.environ.get(TOKEN_ENV), os.environ.get(TOKENS_ENV))
@@ -1654,15 +1679,17 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigError(f"{ADMINS_ENV} names no token in {TOKENS_ENV}: {', '.join(unknown)}")
             accounts = accounts_mod.Accounts(holder.get, token_sources(os.environ.get(TOKEN_ENV), tokens),  # type: ignore[arg-type]
                                              admin_names(), login.config if login is not None else None,
-                                             check_tokens=bool(tokens))
-            server = build_server(holder.get, share_target=target, oidc=login, accounts=accounts)
-            app = http_app(server, a.host, tokens, oidc=login, accounts=accounts)
+                                             check_tokens=bool(tokens), portal=site is not None)
+            server = build_server(holder.get, share_target=target, oidc=login, accounts=accounts, portal=site)
+            app = http_app(server, a.host, tokens, oidc=login, accounts=accounts, portal=site)
         except ConfigError as e:
             print(f"commonbook-mcp: {e}", file=sys.stderr)
             return 2
         if login is not None:
             log.info("admin sign-in with the identity provider %s on; sessions last %d seconds", login.config.issuer,
                      login.config.session_seconds)
+        if site is not None:
+            log.info("portal on at %s for %s; content from %r", portal_mod.PREFIX, site.access, site.source)
         if tokens:
             log.info("bearer auth on for %d agent(s): %s", len(tokens), ", ".join(name for name, _ in tokens))
         else:

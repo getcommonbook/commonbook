@@ -6,6 +6,7 @@
 !src
 !docker
 !LICENSE
+!integrations/portal-starter
 # Never in the image, even inside the allowed folders.
 **/__pycache__
 **/*.pyc

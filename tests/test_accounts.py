@@ -553,7 +553,7 @@ def test_a_role_given_in_commonbook(gitea, store, idp, caplog):
         r = _sign_in(client, idp, {**USER, "email": "uma@example.org", "email_verified": True})
         assert r.status_code == 403
         people = client.get(acc.PEOPLE_PATH, headers=_as(ALICE)).json()
-        assert people["roles"] == ["admin"] and people["oidc"] is True
+        assert people["roles"] == ["admin", "member"] and people["oidc"] is True and people["portal"] is False
         uma = next(p for p in people["people"] if p["name"] == "Uma User")
         assert uma["email"] == "uma@example.org" and uma["email_verified"] is True and uma["roles"] == []
         assert uma["idp_admin"] == "" and uma["me"] is False and "subject" not in uma and "issuer" not in uma
@@ -590,7 +590,8 @@ def test_a_role_given_in_commonbook(gitea, store, idp, caplog):
 
 
 BOSS = {"sub": "u-3", "name": "Bo Boss", "email": "boss@example.org", "email_verified": True, "groups": ["staff"]}
-CHANGES = (("grant", {"role": "admin"}), ("revoke", {"role": "admin"}), ("forget", {}))
+CHANGES = (("grant", {"role": "admin"}), ("revoke", {"role": "admin"}), ("grant", {"role": "member"}),
+           ("revoke", {"role": "member"}), ("forget", {}))
 
 
 def _refused_on_self(client, person_id):

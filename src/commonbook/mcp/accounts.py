@@ -89,6 +89,8 @@ class AccountStore(Protocol):
 
     def account_snapshot(self, issuer: str | None) -> tuple[list[tuple[int, str, bytes]], list[str]]: ...
 
+    def portal_snapshot(self, issuer: str) -> tuple[list[str], list[str]]: ...
+
     def touch_tokens(self, database: dict[int, float], environment: dict[str, float]) -> None: ...
 
     def create_token(self, name: str, digest: bytes, actor: dict, active_max: int) -> int | None: ...
@@ -143,6 +145,8 @@ class _Copy:
     tokens: tuple[tuple[int, str, bytes], ...]  # (id, name, sha256 digest) of the active database tokens
     admins: frozenset[str]  # subjects at the configured issuer with the admin role
     at: float  # _monotonic() of the read
+    people: frozenset[str] = frozenset()  # with the portal on: subjects at the issuer recorded in people
+    members: frozenset[str] = frozenset()  # with the portal on: those with the member role
 
 
 class Accounts:
@@ -150,18 +154,20 @@ class Accounts:
 
     `get_store` opens the store (server.OneStore.get); `env_tokens` maps each environment token name to the variable
     that defines it; `admins` are the COMMONBOOK_ADMINS names; `oidc` is the sign-in's configuration, None without one;
-    `check_tokens` is False when the server runs without bearer tokens, so a database token would never be asked for.
+    `check_tokens` is False when the server runs without bearer tokens, so a database token would never be asked for;
+    `portal` is True when the portal is on, so the page offers its "member" role.
     """
 
     def __init__(self, get_store: Callable[[], AccountStore], env_tokens: Mapping[str, str],
                  admins: frozenset[str] = frozenset(), oidc: oidc_mod.OidcConfig | None = None,
-                 check_tokens: bool = True):
+                 check_tokens: bool = True, portal: bool = False):
         self._get_store = get_store
         self.env_tokens = dict(env_tokens)
         self.admins = admins
         self.oidc = oidc
         self.issuer = oidc.issuer if oidc is not None else None
         self.check_tokens = check_tokens
+        self.portal = portal
         self._lock = threading.Lock()
         self._copy: _Copy | None = None
         self._generation = 0  # raised by every change made here: a read that started before it is not kept
@@ -185,7 +191,7 @@ class Accounts:
         try:
             store.touch_tokens(database, environment)
         except Exception as e:
-            log.warning("accounts: could not write when tokens were last used: %s", e)
+            _failed("could not write when tokens were last used", e)
             with self._lock:
                 for key, at in database.items():
                     self._used_db[key] = max(at, self._used_db.get(key, 0.0))
@@ -200,10 +206,11 @@ class Accounts:
             store = self._get_store()
             self._flush(store)
             tokens, admins = store.account_snapshot(self.issuer)
+            people, members = store.portal_snapshot(self.issuer) if self.portal and self.issuer else ([], [])
         except Exception as e:
             with self._lock:
                 self._failed_at = _monotonic()
-            log.warning("accounts: could not read the database tokens and roles: %s", e)
+            _failed("could not read the database tokens and roles", e)
             return
         kept = []
         for token_id, name, digest in tokens:
@@ -217,7 +224,7 @@ class Accounts:
         with self._lock:
             self._failed_at = None
             if generation == self._generation:
-                self._copy = _Copy(tuple(kept), frozenset(admins), _monotonic())
+                self._copy = _Copy(tuple(kept), frozenset(admins), _monotonic(), frozenset(people), frozenset(members))
 
     def _start_load(self) -> asyncio.Future | None:
         """The read in progress, a new one, or None while the last failed read is less than CACHE_SECONDS ago."""
@@ -247,17 +254,18 @@ class Accounts:
             return None
         return copy
 
-    def changed(self, token_id: int | None = None, subject: str | None = None) -> None:
-        """After a change made here: take a revoked token or role out of the copy now, and read it again on the next
-        request."""
+    def changed(self, token_id: int | None = None, subject: str | None = None, forgotten: bool = False) -> None:
+        """After a change made here: take a revoked token, a role or a removed person out of the copy now, and read it
+        again on the next request. `subject` loses both roles until that read; `forgotten` also its people entry."""
+        gone = {subject} if subject else set()
         with self._lock:
             self._generation += 1
             copy = self._copy
             if copy is None:
                 return
-            self._copy = _Copy(tuple(t for t in copy.tokens if t[0] != token_id),
-                               copy.admins - {subject} if subject else copy.admins,
-                               min(copy.at, _monotonic() - CACHE_SECONDS))
+            self._copy = _Copy(tuple(t for t in copy.tokens if t[0] != token_id), copy.admins - gone,
+                               min(copy.at, _monotonic() - CACHE_SECONDS),
+                               copy.people - gone if forgotten else copy.people, copy.members - gone)
 
     # ---------- the request path ----------
     async def token_name(self, presented: bytes) -> str | None:
@@ -299,6 +307,14 @@ class Accounts:
         copy = await self._current()
         return copy is not None and session.sub in copy.admins
 
+    async def person_state(self, sub: str) -> tuple[bool, bool, bool] | None:
+        """For the portal's member sessions: whether the person at the configured issuer is recorded in people, holds
+        the member role, and holds the admin role; None when that cannot be checked."""
+        copy = await self._current()
+        if copy is None:
+            return None
+        return sub in copy.people, sub in copy.members, sub in copy.admins
+
     # ---------- sign-in ----------
     def after_sign_in(self, login: oidc_mod.OidcLogin, done: oidc_mod.Finished) -> oidc_mod.Finished:
         """Record who signed in, and give a session to someone whose admin role is in Commonbook. Runs in a worker
@@ -307,23 +323,26 @@ class Accounts:
         try:
             store = self._get_store()
         except Exception as e:
-            log.warning("accounts: could not record a sign-in: %s", e)
+            _failed("could not record a sign-in", e)
             return done
         try:
             store.record_sign_in(issuer, done.sub, done.name or None, done.email, done.email_verified,
                                  done.via if done.session is not None else "")
         except Exception as e:
-            log.warning("accounts: could not record a sign-in: %s", e)
+            _failed("could not record a sign-in", e)
+        else:
+            if self.portal:
+                self.changed()  # the next request reads the people again, so a new member's session holds at once
         if done.session is not None:
             return done
         try:
             roles = store.roles_of(issuer, done.sub)
         except Exception as e:
-            log.warning("accounts: could not read the roles of a person who signed in: %s", e)
+            _failed("could not read the roles of a person who signed in", e)
             return done
         if "admin" not in roles:
             return done
-        return login.issue(done.sub, done.name, "role", done.email, done.email_verified)
+        return login.issue(done.sub, done.name, "role", done.email, done.email_verified, done.groups, done.to)
 
     # ---------- what the page shows ----------
     def store(self) -> AccountStore:
@@ -332,6 +351,12 @@ class Accounts:
     def pending_env_use(self) -> dict[str, float]:
         with self._lock:
             return dict(self._used_env)
+
+
+def _failed(what: str, e: BaseException) -> None:
+    """Log a failed store call by the kind of error only: a database error's message may quote what it was given (a
+    name, an e-mail address, a token's hash), and the log is read by more people than the database."""
+    log.warning("accounts: %s (%s)", what, type(e).__name__)
 
 
 def _refuse(message: str, status: int) -> JSONResponse:
@@ -397,7 +422,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
             database, usage = await in_store(lambda: accounts.store().list_tokens())  # type: ignore[misc]
             available = True
         except Exception as e:
-            log.warning("accounts: could not list the database tokens: %s", e)
+            _failed("could not list the database tokens", e)
             database, usage, available = [], {}, False
         rows = []
         for name, variable in accounts.env_tokens.items():
@@ -439,7 +464,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         except TokenLimit as e:
             return _refuse(str(e), 409)
         except Exception as e:
-            log.warning("accounts: could not create a token: %s", e)
+            _failed("could not create a token", e)
             return _refuse(UNAVAILABLE, 503)
         if token_id is None:
             return _refuse(f"an active token named {name} exists; revoke it first", 409)
@@ -457,7 +482,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         try:
             name = await in_store(lambda: accounts.store().revoke_token(token_id, actor.for_store(issuer)))
         except Exception as e:
-            log.warning("accounts: could not revoke a token: %s", e)
+            _failed("could not revoke a token", e)
             return _refuse(UNAVAILABLE, 503)
         if name is None:
             return _refuse("there is no active database token with this id; tokens from the environment are revoked "
@@ -480,10 +505,10 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         try:
             people = await in_store(lambda: accounts.store().list_people())
         except Exception as e:
-            log.warning("accounts: could not list people: %s", e)
+            _failed("could not list people", e)
             return _refuse(UNAVAILABLE, 503)
         return JSONResponse({"people": [person_row(p, actor) for p in people], "roles": list(ROLES),  # type: ignore[union-attr]
-                             "oidc": accounts.oidc is not None}, headers=NO_STORE)
+                             "oidc": accounts.oidc is not None, "portal": accounts.portal}, headers=NO_STORE)
 
     async def change_person(request: Request, change: str) -> JSONResponse:
         actor = actor_of(request)
@@ -501,7 +526,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         try:
             person = await in_store(lambda: accounts.store().person(person_id))
         except Exception as e:
-            log.warning("accounts: could not read a person: %s", e)
+            _failed("could not read a person", e)
             return _refuse(UNAVAILABLE, 503)
         if person is None:
             return _refuse("there is no such person", 404)
@@ -514,12 +539,13 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
                 done = await in_store(lambda: accounts.store().set_role(person_id, role, change == "grant",  # type: ignore[arg-type]
                                                                         actor.for_store(issuer)))
         except Exception as e:
-            log.warning("accounts: could not change a person: %s", e)
+            _failed("could not change a person", e)
             return _refuse(UNAVAILABLE, 503)
         if done is None or (change == "forget" and done is False):
             return _refuse("there is no such person", 404)
         if change != "grant":
-            accounts.changed(subject=person["subject"] if person["issuer"] == issuer else None)  # type: ignore[index]
+            accounts.changed(subject=person["subject"] if person["issuer"] == issuer else None,  # type: ignore[index]
+                             forgotten=change == "forget")
         else:
             accounts.changed()
         log.info("accounts: admin=%s via=%s %s person=%d role=%s changed=%s", actor.label, actor.how, change, person_id,
@@ -552,7 +578,7 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         try:
             people = await in_store(lambda: accounts.store().list_people())
         except Exception as e:
-            log.warning("accounts: could not list people: %s", e)
+            _failed("could not list people", e)
             people = []
             answer.update(database=False, error=UNAVAILABLE)
         rows = []
@@ -582,6 +608,6 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         try:
             entries = await in_store(lambda: accounts.store().audit(int(raw)))
         except Exception as e:
-            log.warning("accounts: could not read the audit: %s", e)
+            _failed("could not read the audit", e)
             return _refuse(UNAVAILABLE, 503)
         return JSONResponse({"entries": entries}, headers=NO_STORE)
