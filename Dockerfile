@@ -50,6 +50,9 @@ RUN chmod -R a+rX /app/src /app/pyproject.toml /app/uv.lock \
  && uv sync --locked --extra server --no-dev --no-cache
 
 COPY docker/healthcheck.py /app/healthcheck.py
+# The portal's starter content (COMMONBOOK_PORTAL_DIR=/app/portal-starter), so a new installation has a filled portal.
+COPY integrations/portal-starter /app/portal-starter
+RUN chmod -R a+rX /app/portal-starter
 
 # Non-root. /models (embedding model cache) and /app/.commonbook (clones + index) are owned by this
 # user, so a named volume mounted there starts out writable for it.

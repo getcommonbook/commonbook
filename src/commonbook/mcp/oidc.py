@@ -23,6 +23,10 @@ ends at its expiry or when the browser drops the cookie at sign-out; it cannot b
 the client secret, which ends every session. A session that came from a Commonbook role is the exception: the server
 checks the role on each request (accounts.py), so taking the role away ends it.
 
+With the portal on (commonbook.portal), someone who is not an administrator can get a member session for the portal
+only: start(to="portal") marks the sign-in, and the portal calls member_session(). A member cookie has its own name
+and is signed with its own key, so it is never read as an administrator's session.
+
 Outbound calls use the standard library, follow no redirects, and have a timeout and a cap on the answer. Errors never
 carry the client secret, a code, a token or what the provider answered.
 """
@@ -291,6 +295,10 @@ def derive_key(config: OidcConfig, purpose: str) -> bytes:
 
 
 SESSION_VIAS = ("group", "email", "role")  # why a session's holder is an administrator; "" in a cookie made before
+# Why a portal member got in: everyone the provider signs in, a member group, the member role in Commonbook, or being
+# an administrator (who also gets a member cookie, for links from mail or chat) by the provider ("admin") or by the
+# administrator role in Commonbook ("admin-role"). The portal checks each one on every request.
+MEMBER_VIAS = ("everyone", "group", "role", "admin", "admin-role")
 
 
 @dataclass(frozen=True)
@@ -298,7 +306,8 @@ class Session:
     sub: str
     name: str
     expires: int
-    via: str = ""
+    via: str = ""  # one of SESSION_VIAS for an administrator, MEMBER_VIAS for a member
+    role: str = "admin"  # "admin" (the admin cookie) or "member" (the portal's cookie, never valid as an admin's)
 
 
 # ---------- the provider ----------
@@ -522,6 +531,13 @@ class Finished:
     name: str = ""  # display_name of the claims
     email: str | None = None  # the e-mail address the provider gave, cleaned; None when it gave none
     email_verified: bool = False
+    groups: frozenset[str] = frozenset()  # from the groups claim, for the portal's member check
+    to: str = "admin"  # where the sign-in was started: one of DESTINATIONS, never a URL
+
+
+# Where a sign-in can return to. A fixed name in the signed pre-login cookie, so the callback never redirects to an
+# address that came from a request.
+DESTINATIONS = ("admin", "portal")
 
 
 class OidcLogin:
@@ -532,20 +548,25 @@ class OidcLogin:
         self.provider = provider or Provider(config)
         self._login_key = derive_key(config, "login")
         self._session_key = derive_key(config, "session")
+        self._member_key = derive_key(config, "member")  # another key: a member cookie can never pass as an admin's
         self._spent: dict[str, float] = {}
         self._by_subject: dict[str, list[tuple[float, str]]] = {}  # subject -> (expiry, state digest) in _spent
         self._spent_lock = threading.Lock()
         self._finishing = threading.BoundedSemaphore(FINISH_MAX)
         prefix = "__Host-" if config.secure else ""
         self.session_cookie = f"{prefix}commonbook-admin"
+        self.member_cookie = f"{prefix}commonbook-member"
         self.login_cookie = f"{prefix}commonbook-login"
 
     def __repr__(self) -> str:
         return f"OidcLogin({self.config!r})"
 
-    def start(self) -> Started:
-        """A new sign-in: the provider's authorization URL and the pre-login cookie that holds state, nonce and the
-        PKCE verifier. OidcError(503) when the provider's discovery document cannot be had."""
+    def start(self, to: str = "admin") -> Started:
+        """A new sign-in: the provider's authorization URL and the pre-login cookie that holds state, nonce, the
+        PKCE verifier and where to return (`to`, one of DESTINATIONS). OidcError(503) when the provider's discovery
+        document cannot be had."""
+        if to not in DESTINATIONS:
+            raise ValueError(f"to must be one of {', '.join(DESTINATIONS)}")
         meta = self.provider.metadata()
         state, nonce, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         challenge = _b64(hashlib.sha256(verifier.encode("ascii")).digest())  # RFC 7636, section 4.2: S256
@@ -555,7 +576,7 @@ class OidcLogin:
         endpoint = meta.authorization_endpoint
         url = endpoint + ("&" if urllib.parse.urlparse(endpoint).query else "?") + urllib.parse.urlencode(params)
         cookie = seal(self._login_key, {"p": "login", "state": state, "nonce": nonce, "verifier": verifier,
-                                        "exp": int(_now()) + LOGIN_SECONDS})
+                                        "to": to, "exp": int(_now()) + LOGIN_SECONDS})
         return Started(url, cookie)
 
     def _spend(self, state: str, expires: float) -> bool:
@@ -650,19 +671,25 @@ class OidcLogin:
         name = display_name(claims)
         email = clean_text(claims.get("email"), EMAIL_MAX, fence_safe=False) or None
         verified = claims.get("email_verified") is True
+        groups = self.groups_of(claims)
+        to = started.get("to") if started.get("to") in DESTINATIONS else "admin"
         if not via:
-            return Finished(claims["sub"], None, None, "", name, email, verified)
-        return self.issue(claims["sub"], name, via, email, verified)
+            return Finished(claims["sub"], None, None, "", name, email, verified, groups, to)
+        return self.issue(claims["sub"], name, via, email, verified, groups, to)
 
-    def issue(self, sub: str, name: str, via: str, email: str | None = None, email_verified: bool = False) -> Finished:
-        """A session and its cookie for someone who is an administrator `via` one of SESSION_VIAS."""
+    def issue(self, sub: str, name: str, via: str, email: str | None = None, email_verified: bool = False,
+              groups: frozenset[str] = frozenset(), to: str = "admin") -> Finished:
+        """A session and its cookie for someone who is an administrator `via` one of SESSION_VIAS. `groups` and `to`
+        are carried on from the sign-in, for the portal."""
         if via not in SESSION_VIAS:
             raise ValueError(f"via must be one of {', '.join(SESSION_VIAS)}")
+        if to not in DESTINATIONS:
+            raise ValueError(f"to must be one of {', '.join(DESTINATIONS)}")
         now = int(_now())
         session = Session(sub, name, now + self.config.session_seconds, via)
         cookie = seal(self._session_key, {"p": "session", "sub": session.sub, "name": session.name, "iat": now,
                                           "exp": session.expires, "via": via})
-        return Finished(session.sub, session, cookie, via, name, email, email_verified)
+        return Finished(session.sub, session, cookie, via, name, email, email_verified, groups, to)
 
     def validate_id_token(self, meta: Metadata, token: str, nonce: str) -> dict:
         """The ID token's claims after the checks of OpenID Connect Core 1.0, section 3.1.3.7: signature with the
@@ -712,14 +739,7 @@ class OidcLogin:
     def admin_by(self, claims: Mapping[str, object]) -> str:
         """"group" or "email" when the claims make this person an administrator, "" otherwise. A group claim may be a
         list of names or one name; an e-mail address counts only with email_verified exactly true."""
-        groups = claims.get(self.config.groups_claim)
-        if isinstance(groups, str):
-            names = {groups}
-        elif isinstance(groups, list):
-            names = {g for g in groups if isinstance(g, str)}
-        else:
-            names = set()
-        if names & self.config.admin_groups:
+        if self.groups_of(claims) & self.config.admin_groups:
             return "group"
         email = claims.get("email")
         if (claims.get("email_verified") is True and isinstance(email, str) and email.isascii()
@@ -727,10 +747,37 @@ class OidcLogin:
             return "email"
         return ""
 
+    def groups_of(self, claims: Mapping[str, object]) -> frozenset[str]:
+        """The group names in the configured groups claim: a list of names or one name."""
+        groups = claims.get(self.config.groups_claim)
+        if isinstance(groups, str):
+            return frozenset({groups})
+        if isinstance(groups, list):
+            return frozenset(g for g in groups if isinstance(g, str))
+        return frozenset()
+
+    def member_session(self, sub: str, name: str, via: str) -> tuple[Session, str]:
+        """A portal member's session and its signed cookie, for someone the portal let in after finish(), `via` one of
+        MEMBER_VIAS. Sealed with its own key, so read_session() refuses it: a member never reaches the admin API."""
+        if via not in MEMBER_VIAS:
+            raise ValueError(f"via must be one of {', '.join(MEMBER_VIAS)}")
+        now = int(_now())
+        session = Session(sub, name, now + self.config.session_seconds, via, "member")
+        cookie = seal(self._member_key, {"p": "member", "sub": sub, "name": name, "iat": now, "exp": session.expires,
+                                         "via": via})
+        return session, cookie
+
+    def read_member(self, cookie: str | None) -> Session | None:
+        """The member session of a valid, unexpired member cookie, or None."""
+        return self._read(self._member_key, "member", cookie)
+
     def read_session(self, cookie: str | None) -> Session | None:
         """The session of a valid, unexpired session cookie, or None."""
-        payload = unseal(self._session_key, cookie)
-        if payload is None or payload.get("p") != "session":
+        return self._read(self._session_key, "session", cookie)
+
+    def _read(self, key: bytes, purpose: str, cookie: str | None) -> Session | None:
+        payload = unseal(key, cookie)
+        if payload is None or payload.get("p") != purpose:
             return None
         sub, name, iat, exp = (payload.get(k) for k in ("sub", "name", "iat", "exp"))
         if not (isinstance(sub, str) and sub and isinstance(name, str) and isinstance(iat, int)
@@ -740,9 +787,13 @@ class OidcLogin:
         if exp <= now or iat > now + LEEWAY_SECONDS or exp - iat > self.config.session_seconds:
             return None
         via = payload.get("via", "")
-        if via != "" and via not in SESSION_VIAS:
+        if purpose == "session":
+            if via != "" and via not in SESSION_VIAS:
+                return None
+            return Session(sub, name, exp, via)
+        if via not in MEMBER_VIAS:
             return None
-        return Session(sub, name, exp, via)
+        return Session(sub, name, exp, via, "member")
 
 
 def merge_userinfo(claims: Mapping[str, object], info: Mapping[str, object], groups_claim: str) -> dict:
