@@ -7,14 +7,15 @@ under `/portal`. It is optional and off unless you set it up.
 
 | Page | What it shows | Where it comes from |
 |---|---|---|
-| Home (`/portal`) | a welcome text and the latest news | `index.md` in the content, and the index |
-| Help, I am new (`/portal/start`) | a checklist of first steps | `onboarding/` |
-| How do I connect (`/portal/connect`) | per assistant the commands to set it up, with this server's address | `connect/` |
-| Guidelines (`/portal/guidelines`) | the guidelines, and for each one whether you confirmed its current version | `guidelines/`, and the database |
-| Questions (`/portal/faq`) | the questions and answers, with a filter | `faq/` |
+| Home (`/portal`) | a welcome line with a search field, four doors (I am new here, What am I allowed to do, connect my assistant, find a skill or tool), your first week, what you still have to confirm, and the latest news | `index.md` in the content, and the index |
+| Start here (`/portal/start`) | the first steps, one at a time, each with "Done when" | `onboarding/` |
+| Connect (`/portal/connect`) | per assistant the commands to set it up, with this server's address and copy buttons | `connect/` |
+| Guidelines (`/portal/guidelines`) | the guidelines, and for each one whether you confirmed its current version; your own record, to print | `guidelines/`, and the database |
+| Questions (`/portal/faq`) | the questions and answers, with a filter and a link to each question | `faq/` |
 | News (`/portal/news`) | new and updated skills, MCP servers and tools from the index, and hand-written posts | the index, and `news/` |
 | Skills and tools (`/portal/catalog`) | search and browse through everything indexed; per item its owners, its link, and for a shared skill or MCP server its text | the index, and the [shared repository](../share-skills/) |
-| Confirmations (`/portal/admin/confirmations`) | who confirmed which version of which guideline, for administrators | the database |
+| Administration (`/portal/admin`) | for administrators: the confirmations, the admin page (when skill sharing is on), and which content the portal shows | the database |
+| Confirmations (`/portal/admin/confirmations`) | per guideline how many people confirmed its current version, who has not yet, and every confirmation | the database |
 
 The portal is generated from git. There is no editor, no upload and no page builder: to change a page, change a file
 in the content repository. Text from a repository is shown as text: it can never run in a reader's browser (see
@@ -26,10 +27,10 @@ The content is a folder of Markdown files with frontmatter, in a git repository 
 ships a starter pack in `integrations/portal-starter/`, with neutral texts that work on day one:
 
 ```text
-index.md              the welcome text on the front page
-onboarding/*.md       "Help, I am new": one step per file (title, order)
-guidelines/*.md       one guideline per file (title, order); the file name is the guideline's id
-faq/*.md              one question per file (question, order); the text is the answer
+index.md              the front page: its title and one short paragraph under it
+onboarding/*.md       "Start here": one step per file (title, order, done, check)
+guidelines/*.md       one guideline per file (title, order, summary, updated, change); the file name is its id
+faq/*.md              one question per file (question, order, topic); the text is the answer
 news/*.md             hand-written posts (title, date: YYYY-MM-DD)
 connect/*.md          one assistant per file (title, order)
 ```
@@ -53,6 +54,21 @@ order: 1
   without that the file name.
 - **`order`** sorts the files of a folder, lowest first, then by file name; a file without it counts as 1000.
 - **`date`** is required in `news/`, as `YYYY-MM-DD`. Posts are shown newest first.
+- **`summary`** (guidelines): one line under the guideline's title in the list.
+- **`updated`** (guidelines): the day of this version, as `YYYY-MM-DD`; the page says "Version of 18 December
+  2026" and the confirm box "You are confirming the version of ...". Without it the page shows the version code.
+- **`change`** (guidelines): one sentence on what changed, shown to people who confirmed an older version. Without
+  it they read that the author did not describe the change.
+- **`done`** (onboarding): the sentence after "Done when:" on the step.
+- **`check: guidelines`** (onboarding): the portal marks this step done by itself once the person confirmed every
+  guideline. Every other step a person ticks themselves; the ticks are kept in their own browser only
+  (`localStorage`), and the server never sees them.
+- **`topic`** (faq): with more than eight questions, the page starts with a list of them, grouped by topic.
+- **`lang`** (any file): a language tag such as `nl` or `pt-BR` when the text is not in English; the page marks the
+  text with it, so a screen reader reads it in that language. Anything that is not a language tag is ignored.
+
+`summary`, `updated`, `change`, `done`, `check`, `topic` and `lang` are not part of a guideline's version: fixing
+them asks nobody to confirm again.
 - In `connect/` and `index.md`, `{{mcp_url}}` becomes the server's MCP address (`<COMMONBOOK_PUBLIC_URL>/mcp`) and
   `{{public_url}}` the public URL. The commands on the page never hold a token: each person asks for their own.
 
@@ -110,7 +126,7 @@ COMMONBOOK_PUBLIC_URL: ${COMMONBOOK_PUBLIC_URL}
 
 ## Who sees what
 
-| | Reading pages and search | Confirming a guideline | Confirmations page | Confirmations export (`.json`) |
+| | Reading pages and search | Confirming a guideline | Administration and confirmations pages | Confirmations export (`.json`, `.csv`) |
 |---|---|---|---|---|
 | Not signed in, `signed-in` access | no: to the sign-in, and back to that page after it | no | no | no |
 | Not signed in, `network` access | yes | no | no | no |
@@ -170,13 +186,22 @@ for an administrator's member cookie) keeps reading the portal until the cookie 
 `COMMONBOOK_OIDC_SESSION_SECONDS` (8 hours by default), as an administrator by group keeps the admin page. Keep that
 lifetime short, or take the person out of the client at your provider and remove them here.
 
-**Changes need the page's origin.** Confirming a guideline and signing out are `POST` requests that must carry an
-`Origin` header equal to `COMMONBOOK_PUBLIC_URL` and a JSON body, so another site cannot use the cookie.
+**Changes need the page's origin.** Confirming a guideline and signing out are plain HTML forms that `POST` to the
+portal, so they work without JavaScript. Each request must carry exactly one `Origin` header equal to
+`COMMONBOOK_PUBLIC_URL`, and a body that is a form (`application/x-www-form-urlencoded`) or JSON; when the browser
+sends `Sec-Fetch-Site`, it must say `same-origin`. A form on another site carries that site's origin (or `null`), so
+it is refused whatever `SameSite` does. The pages send `Referrer-Policy: same-origin` for this: with `no-referrer` a
+browser sends `Origin: null` even on a form of the page's own site (the Fetch standard, "serializing a request
+origin"). Other sites still get no referrer. A confirm answers with the guideline's page (303), which then shows
+**Confirmed** and the next guideline to read; signing out answers with `/portal/signed-out`. When the session ended
+before the form was sent, the browser goes to the sign-in and back to the page the form was on.
 
 ## Guidelines and confirmations
 
 Each guideline has a version: the SHA-256 of its title and text. On its page a signed-in person reads it and chooses
-**I have read this version and will follow it**. The portal then shows "You confirmed this version on ...".
+**I have read this version and I will follow it** at the end of the text. The page then opens with **Confirmed**
+and a link to the next guideline still to confirm, and says "You confirmed this version on ...". The navigation shows
+how many guidelines the person still has to confirm.
 
 When the title or the text of a guideline changes, its version changes, and the guidelines page shows **Changed
 since you confirmed** until the person confirms the new version. Changing only `order`, the frontmatter comments, or
@@ -187,12 +212,23 @@ A confirmation is evidence that a person said they read that version. It is not 
 page shows a guideline's version as the first 12 characters of the hash; the export has the full hash, so you can
 check it against the file in git at any commit.
 
-An administrator sees every confirmation on `/portal/admin/confirmations` (the newest 10000) and can download them as
-JSON from `/portal/admin/confirmations.json`, also with an administrator's token, for example:
+An administrator sees on `/portal/admin/confirmations`, per guideline, how many people confirmed its current
+version, how many confirmed only an older one, and how many people who signed in have not confirmed the current
+version. **Not confirmed yet** opens the list of those people (name, e-mail address, subject, last sign-in), to
+download as CSV. Below that are all confirmations, newest first (at most 10000), also per guideline. "Who has not
+confirmed" counts the people in the `people` table who signed in through this server's identity provider; someone who
+never signed in is not in it.
+
+The confirmations download as JSON from `/portal/admin/confirmations.json` and as CSV from
+`/portal/admin/confirmations.csv` (add `?missing=<guideline id>` for who has not confirmed it), also with an
+administrator's token, for example:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" https://commonbook.example/portal/admin/confirmations.json
 ```
+
+In the CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so a
+spreadsheet shows a name such as `=HYPERLINK(...)` as text instead of running it.
 
 ## Search, browse and news
 
@@ -226,8 +262,8 @@ that leaves the index leaves the news.
 | Guideline confirmations (`guideline_confirmations`) | the person (a row in `people`), the guideline's id (its file name), the version (hash) and the time | until the person is removed |
 | First seen and changed (`artifact_seen`) | per indexed item its repository, kind, path, a hash of its content, and when it was first loaded and last changed. No personal data | kept, also after the item leaves the index |
 
-The confirmations page and its export show each person's subject, current name and (in the export) e-mail address
-from `people`. The portal stores nothing else. The search texts people type are not stored, and the server log has no
+The confirmations pages and their exports show each person's subject, current name and e-mail address from
+`people`. The portal stores nothing else. The search texts people type are not stored, and the server log has no
 search text, no cookie, and no subject next to a confirmation. It does log each sign-in and sign-out with the
 subject, as for the admin page.
 
@@ -250,7 +286,9 @@ renderer is [markdown-it-py](https://github.com/executablebooks/markdown-it-py) 
 writes the HTML itself from a short list of allowed elements:
 
 - raw HTML in a file is shown as text;
-- an image is shown as its description: the portal loads nothing from elsewhere;
+- an image is shown as its description ("[Image: ...]"), and as nothing when it has none: the portal loads nothing
+  from elsewhere;
+- a table or a code block scrolls sideways inside its own region, which a keyboard can reach;
 - a link works only for `https:`, `http:`, `mailto:` and addresses within the site, and opens with
   `rel="nofollow noopener noreferrer"`; any other link is shown as its text;
 - invisible and control characters are removed, and text over 100000 characters is cut;
@@ -261,9 +299,21 @@ writes the HTML itself from a short list of allowed elements:
   file from slowing the server down.
 
 Every page has a strict Content Security Policy: no script or style but the page's own, named by hash, nothing from
-another origin, and no framing (`frame-ancestors 'none'`). Pages also send `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer` and `Cache-Control: no-store`. There is no JavaScript framework and no build step:
-the one small script on each page sends the confirm and sign-out requests.
+another origin, forms only to the portal itself (`form-action 'self'`), and no framing (`frame-ancestors 'none'`).
+Pages also send `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` and `Cache-Control: no-store`.
+There is no JavaScript framework and no build step. Everything works without JavaScript; the one small script on each
+page only adds what needs it: copy buttons, the choice of a light or dark theme (kept in the browser), the ticks on
+the Start here steps (kept in the browser), opening a linked question, and printing your own confirmations.
+
+## The design
+
+The pages follow the Front door design: warm, plain and calm, in light and dark (the browser's setting, or the
+reader's choice), from a 320 px phone to a wide screen. The shared design system is in `src/commonbook/ui/`: the
+colour tokens with their contrast pairs, the stylesheet and the icons, as Python, for the portal and the admin page.
+Every text of the portal's own pages is in `src/commonbook/portal/text.py`, ready for a translation. The pages are
+checked by tests against an accessibility checklist (WCAG 2.2 AA): one `<h1>`, headings that skip no level, a skip
+link, a label on every field, unique ids, captions on tables, dates as `<time>`, the contrast of every colour pair in
+both themes, logical CSS properties only, and motion only when the reader allows it.
 
 When the server listens on `127.0.0.1` (the default), the portal answers only requests for `127.0.0.1`, `localhost`
 or the host of `COMMONBOOK_PUBLIC_URL`, against DNS rebinding.

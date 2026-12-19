@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Portal: a new look, the "Front door" design, on every page, in light and dark (the browser's setting, or a choice
+  kept in the browser) and from a 320 px phone to a wide screen. The front page has a search field, four doors (I am
+  new here, What am I allowed to do, connect my assistant, find a skill or tool), your first week and what you still
+  have to confirm. The navigation says what a person comes for: Start here, Connect, Guidelines (with the number still
+  to confirm), Questions, News, Skills and tools, and Administration for administrators. Start here shows each step
+  with "Done when" and lets a person tick it (in their own browser only); the guidelines step is done by itself once
+  every guideline is confirmed. Search results lead with the best match and say whom to ask. A guideline shows its
+  status at the top, its date, what changed since an older version, a confirm box at the end, and afterwards a
+  "Confirmed" banner with the next guideline. Questions have a link each (`?open=`) and a "Still stuck?" block that
+  the footer's "Get help" points at. Copy buttons for the server address, commands and links. Clear empty, error and
+  busy states. Every text of the portal's own pages is in `src/commonbook/portal/text.py`.
+- Portal: confirming a guideline and signing out are now plain HTML forms that work without JavaScript. They need the
+  same exact `Origin` as before, now also `Sec-Fetch-Site: same-origin` when the browser sends it, and take a form
+  body as well as JSON (JSON answers as before; a form gets a 303 to a page). The pages now send
+  `Referrer-Policy: same-origin` instead of `no-referrer`, because with `no-referrer` a browser sends `Origin: null` on
+  a form of the page's own site; other sites still get no referrer. CSP adds `form-action 'self'`. New pages:
+  `/portal/signed-out`, and `/portal/admin` for administrators.
+- Portal: administrators see per guideline how many people confirmed its current version, how many only an older
+  one, and who has not confirmed it yet (people who signed in), and can download that and all confirmations as CSV
+  (`/portal/admin/confirmations.csv`, `?missing=<guideline>`), with cells that a spreadsheet would run as a formula
+  defused.
+- Portal content: optional frontmatter `summary`, `updated` and `change` for guidelines, `done` and
+  `check: guidelines` for onboarding steps, `topic` for questions, and `lang` for any file. None of them changes a
+  guideline's version. The starter pack uses them, and its connect pages say how to check that it works.
+- Portal Markdown: a table or code block scrolls in a region a keyboard can reach; an image is shown as
+  "[Image: description]", and as nothing without a description. FAQ answers start at `<h3>`, under the question.
+- A shared design system in `src/commonbook/ui/` (colour tokens with their WCAG contrast pairs, stylesheet, icons),
+  for the portal and the admin page.
+
 - Portal: a browser that opens a portal page without a session (`signed-in` access) is now sent to the sign-in and
   back to that page afterwards, instead of a 401 page; the return page is limited to the portal's own pages. A page
   address with a slash after it (`/portal/`) no longer gets the JSON 401 of the agents' API: BearerAuth lets every

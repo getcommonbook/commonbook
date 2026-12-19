@@ -1,6 +1,10 @@
 ---
 title: Working with AI assistants
 order: 1
+summary: What you may and may not do with an AI assistant at work, and who stays responsible.
+updated: 2026-12-18
+# Add "change: <one sentence>" when you change the text: people who confirmed an older version see it. It does not
+# change the version; only the title and the text do.
 # Adapt: this is a neutral template, not legal advice. Have it checked before you publish it.
 ---
 ## Allowed

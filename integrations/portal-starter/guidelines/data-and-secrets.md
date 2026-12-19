@@ -1,6 +1,8 @@
 ---
 title: Data, secrets and personal information
 order: 2
+summary: What never goes into a prompt, and what to replace before you share a skill.
+updated: 2026-12-18
 # Adapt: link your own data classification and privacy policy.
 ---
 ## Never put into a prompt

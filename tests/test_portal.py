@@ -35,7 +35,7 @@ BOB = "bob-token-0123456789abcdef-0123456789abcd"  # a token that is not an admi
 PORTAL_TOKEN = "portal-read-token-0123456789abcdef"
 HOSTILE = '<script>alert(1)</script><img src=x onerror="alert(2)">'
 JSON_PAGE = {"Origin": PUBLIC, "Content-Type": "application/json"}
-CONFIRM_BUTTON = f'data-post="{portal_app.CONFIRM_PATH}"'
+CONFIRM_BUTTON = f'action="{portal_app.CONFIRM_PATH}"'
 
 
 class FakeStore:
@@ -124,6 +124,12 @@ class FakeStore:
         self._maybe_fail()
         return [{k: r[k] for k in ("guideline", "version", "at")} for r in self.rows
                 if (r["issuer"], r["subject"]) == (issuer, subject)]
+
+    def list_people(self):  # the fields the portal reads from store.list_people
+        self._maybe_fail()
+        return [{"id": p["id"], "issuer": i, "subject": s, "name": p["name"], "email": None,
+                 "last_sign_in": "2026-12-18T09:00:00+00:00", "roles": sorted(p["roles"])}
+                for (i, s), p in self.people.items()]
 
     def confirmations(self, limit=10000):
         self._maybe_fail()
@@ -225,7 +231,7 @@ def _checked(r) -> _Page:
     assert r.headers["content-security-policy"] == csp()
     assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["referrer-policy"] == "same-origin"  # was no-referrer: a form post needs its Origin
     assert r.headers["cache-control"] == "no-store"
     page = _Page()
     page.feed(r.text)
@@ -236,7 +242,7 @@ def _checked(r) -> _Page:
         assert tag not in ("img", "iframe", "object", "embed", "link", "base"), tag
         if "href" in attrs:
             assert not attrs["href"].lower().startswith(("javascript", "data", "vbscript", "//")), attrs
-    assert '<html lang="en">' in r.text and '<main id="main">' in r.text and "<h1>" in r.text
+    assert '<html lang="en" dir="ltr">' in r.text and '<main id="main">' in r.text and "<h1>" in r.text
     return page
 
 
@@ -437,10 +443,10 @@ def test_an_administrator_signing_in_through_the_portal_gets_the_admin_session(f
         assert r.status_code == 303 and r.headers["location"] == portal_app.HOME_PATH
         assert "SameSite=strict" in r.headers["set-cookie"] or "samesite=strict" in r.headers["set-cookie"].lower()
         assert client.get(oidc.ME_PATH).json()["via"] == "oidc"
-        assert "Confirmations" in client.get(portal_app.HOME_PATH).text
+        assert "Administration" in client.get(portal_app.HOME_PATH).text
         client.cookies.delete("__Host-commonbook-admin")  # as on a link from another site: no Strict cookie
         page = client.get(portal_app.HOME_PATH)
-        assert page.status_code == 200 and "Confirmations" not in page.text
+        assert page.status_code == 200 and "Administration" not in page.text
         assert client.get(portal_app.CONFIRMATIONS_PATH).status_code == 403
     assert "to=portal" in caplog.text
 
@@ -739,7 +745,7 @@ def test_the_starter_pack_fills_every_page(folder, idp):
     assert [d.order for d in snapshot.onboarding] == [1, 2, 3, 4, 5]
     with _member(folder, idp) as client:
         start = client.get(portal_app.START_PATH).text
-        assert start.count("<li><h2>") == 5 and "Request an account" in start
+        assert start.count("<li id=\"step-") == 5 and "Request an account" in start
         assert "Welcome to the AI portal" in client.get(portal_app.HOME_PATH).text
 
 
@@ -775,17 +781,17 @@ def test_faq_search_filters_on_every_word(folder, idp):
     with _member(folder, idp) as client:
         page = client.get(portal_app.FAQ_PATH, params={"q": "token assistant"}).text
         assert "How do I get a token for my assistant?" in page and "What is Commonbook?" not in page
-        assert "<details open" in page
-        assert "No question matches." in client.get(portal_app.FAQ_PATH, params={"q": "zebra-unicorn"}).text
+        assert re.search(r"<details class=\"q\" id=\"q-[a-z0-9-]+\" open>", page)
+        assert "No question matches “zebra-unicorn”." in client.get(portal_app.FAQ_PATH, params={"q": "zebra-unicorn"}).text
         assert "<details class" in client.get(portal_app.FAQ_PATH).text
 
 
 # ---------- guideline confirmations ----------
 def _guideline_version(client, gid="working-with-ai") -> str:
     page = client.get(portal_app.GUIDELINE_PATH, params={"id": gid}).text
-    body = re.search(r'data-body="([^"]+)"', page)
+    body = re.search(r'name="version" value="([0-9a-f]+)"', page)
     assert body, page
-    return json.loads(body.group(1).replace("&quot;", '"'))["version"]
+    return body.group(1)
 
 
 def test_confirm_a_guideline_then_a_changed_text_asks_again(tmp_path, idp, monkeypatch, caplog):
@@ -795,7 +801,7 @@ def test_confirm_a_guideline_then_a_changed_text_asks_again(tmp_path, idp, monke
     folder = _content(tmp_path / "c")
     store = FakeStore()
     with _member(folder, idp, store=store) as client:
-        assert "Not confirmed" in client.get(portal_app.GUIDELINES_PATH).text
+        assert "To confirm" in client.get(portal_app.GUIDELINES_PATH).text
         version = _guideline_version(client)
         r = client.post(portal_app.CONFIRM_PATH, json={"id": "working-with-ai", "version": version}, headers=JSON_PAGE)
         assert r.status_code == 200 and r.json()["ok"] is True
@@ -803,7 +809,8 @@ def test_confirm_a_guideline_then_a_changed_text_asks_again(tmp_path, idp, monke
         assert store.people[(idp.issuer, USER["sub"])]["name"] == USER["name"]  # one person, from the sign-in
         assert (store.rows[0]["guideline"], store.rows[0]["version"]) == ("working-with-ai", version)
         page = client.get(portal_app.GUIDELINE_PATH, params={"id": "working-with-ai"}).text
-        assert "You confirmed this version on 2026-12-18 10:00 UTC." in page and CONFIRM_BUTTON not in page
+        assert ("You confirmed this version on <time datetime=\"2026-12-18T10:00:00+00:00\">18 Dec 2026, 10:00 UTC</time>."
+                in page and CONFIRM_BUTTON not in page)
         again = client.post(portal_app.CONFIRM_PATH, json={"id": "working-with-ai", "version": version}, headers=JSON_PAGE)
         assert again.json()["at"] == r.json()["at"] and len(store.rows) == 1  # the first time stays
 
@@ -833,7 +840,13 @@ def test_confirm_a_guideline_then_a_changed_text_asks_again(tmp_path, idp, monke
     ({"Origin": "https://evil.example", "Content-Type": "application/json"}, None, 403),
     ({"Origin": PUBLIC.replace("https", "http"), "Content-Type": "application/json"}, None, 403),
     ({"Origin": PUBLIC, "Content-Type": "text/plain"}, None, 415),
-    ({"Origin": PUBLIC, "Content-Type": "application/x-www-form-urlencoded"}, "id=working-with-ai", 415),
+    # A form is the page itself now (it works without the script), so this one is refused for its shape: no version.
+    ({"Origin": PUBLIC, "Content-Type": "application/x-www-form-urlencoded"}, "id=working-with-ai", 400),
+    ({"Origin": PUBLIC, "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, None, 403),
+    ({"Origin": PUBLIC, "Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "same-site"},
+     "id=working-with-ai&version=x", 403),
+    ({"Origin": "null", "Content-Type": "application/x-www-form-urlencoded"}, "id=working-with-ai&version=x", 403),
+    ({"Origin": PUBLIC, "Content-Type": "application/x-www-form-urlencoded"}, "id=a&id=b&version=x", 400),
     (JSON_PAGE, '{"id": "working-with-ai"}', 400),
     (JSON_PAGE, '{"id": "working-with-ai", "version": "x", "subject": "someone-else"}', 400),
     (JSON_PAGE, "not json", 400),
@@ -902,9 +915,9 @@ def test_search_uses_the_agents_search_with_a_kind_filter_and_pages(folder, idp)
     with _member(folder, idp, store=store) as client:
         page = client.get(portal_app.CATALOG_PATH, params={"q": "a tool", "kind": "tool"}).text
         assert store.calls[-1] == ("search", "a tool", 21 * 3, ["tool"])  # results.find overfetches 3x
-        assert page.count('<article class="card">') == 20 and 'rel="next"' in page and "page=2" in page
+        assert page.count('<li class="result') == 20 and 'rel="next"' in page and "page=2" in page
         page = client.get(portal_app.CATALOG_PATH, params={"q": "a tool", "kind": "tool", "page": "2"}).text
-        assert page.count('<article class="card">') == 10 and 'rel="prev"' in page and "page=1" in page
+        assert page.count('<li class="result') == 10 and 'rel="prev"' in page and "page=1" in page
         client.get(portal_app.CATALOG_PATH, params={"q": "x", "kind": "bogus", "page": "9999"})
         assert store.calls[-1][3] is None and store.calls[-1][2] == (5 * 20 + 1) * 3  # capped at five pages
 

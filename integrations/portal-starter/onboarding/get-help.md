@@ -1,6 +1,7 @@
 ---
 title: Where to get help
 order: 5
+done: You know where to ask when you are stuck.
 # Adapt: put your own chat channel, mailbox or office hours here.
 ---
 - Look in the [questions](/portal/faq) first.

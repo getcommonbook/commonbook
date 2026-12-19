@@ -3,16 +3,21 @@
 
 Layout of that repository (other files and folders are ignored, nothing is read recursively):
 
-    index.md              the welcome text on the portal's front page (optional)
-    onboarding/*.md       "Help, I am new": one step per file; title, order
-    guidelines/*.md       one guideline per file; title, order. The file name is the guideline's id
-    faq/*.md              one question per file; question (or title), order; the text is the answer
+    index.md              the welcome text on the portal's front page (optional): title, and a short paragraph
+    onboarding/*.md       "Start here": one step per file; title, order, done ("Done when: ..."), check
+                          ("guidelines": the step is done when every guideline is confirmed, from the confirmations)
+    guidelines/*.md       one guideline per file; title, order, summary (one line for the list), updated
+                          (YYYY-MM-DD, "Version of ..."), change (what changed, for people who confirmed an older
+                          version). The file name is the guideline's id
+    faq/*.md              one question per file; question (or title), order, topic; the text is the answer
     news/*.md             hand-written posts; title, date (YYYY-MM-DD)
     connect/*.md          one assistant or tool per file; title, order; {{mcp_url}} and {{public_url}} are filled in
 
+Any file may also say lang (a language tag such as "nl" or "pt-BR") when its text is not in the portal's language.
 File names are lower case letters, digits and dashes, ending in .md; at most FILES_MAX per folder and FILE_MAX bytes
 each. Frontmatter is read with the indexer's own reader (safe YAML, no aliases, bounded), and only scalar values
-count.
+count. Only the title and the text make a guideline's version: summary, updated and change can be fixed without
+asking anyone to confirm again.
 
 Two sources, one shape: a Gitea repository read through its API with a read token (GiteaSource, the same client and
 redirect rules as sharing), or a folder on disk (DirSource: a git checkout, or the starter pack), read with the
@@ -56,9 +61,12 @@ RETRY_SECONDS = 30  # after a failed refresh with a snapshot in hand
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\.md")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+_LANG = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+CHECKS = frozenset({"guidelines"})  # what an onboarding step's `check` may name
+NOTE_MAX = 500  # characters of a summary, change note or "done when"
 # The top heading level of each folder's text where the portal shows it, the order they are formatted in (what
 # matters most first, should the budget run out) and what the home page uses ("").
-TOP = {"": 2, "guidelines": 2, "onboarding": 3, "connect": 3, "faq": 2, "news": 4}
+TOP = {"": 2, "guidelines": 2, "onboarding": 3, "connect": 3, "faq": 3, "news": 4}
 
 
 class ContentUnavailable(Exception):
@@ -74,6 +82,13 @@ class Doc:
     order: int = ORDER_DEFAULT
     date: str | None = None  # YYYY-MM-DD, news posts only
     html: str = field(default="", compare=False)  # the body as safe HTML, made once per snapshot (parse)
+    summary: str = ""  # guidelines: one line for the list
+    updated: str | None = None  # guidelines: YYYY-MM-DD, the day of this version
+    change: str = ""  # guidelines: what changed in this version
+    done: str = ""  # onboarding: when the step counts as done
+    check: str = ""  # onboarding: one of CHECKS, a status the portal computes
+    topic: str = ""  # faq: the group heading
+    lang: str = ""  # the language of the text, when it differs from the portal's
 
 
 @dataclass(frozen=True)
@@ -86,6 +101,7 @@ class Content:
     connect: tuple[Doc, ...]
     revision: str
     skipped: tuple[str, ...] = ()  # "folder/file: why", for the log
+    read_at: str = ""  # when this snapshot was read (ISO 8601, UTC), for administrators
 
     def guideline(self, gid: str) -> Doc | None:
         return next((d for d in self.guidelines if d.id == gid), None)
@@ -98,11 +114,40 @@ def version_of(title: str, body: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _scalar(value: object) -> str | None:
+def _scalar(value: object, limit: int = TITLE_MAX) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (str, int, float, dt.date)):
         return None
     text = value.isoformat() if isinstance(value, dt.date) else str(value)
-    return clean_line(text, TITLE_MAX) or None
+    return clean_line(text, limit) or None
+
+
+def _day(value: object) -> str | None:
+    """A real day as YYYY-MM-DD, or None."""
+    text = _scalar(value)
+    if text is None or not _DATE.fullmatch(text):
+        return None
+    try:
+        dt.date.fromisoformat(text)
+    except ValueError:
+        return None
+    return text
+
+
+def _extras(folder: str, meta: Mapping[str, object]) -> dict[str, str | None]:
+    """The optional frontmatter a folder knows, checked; what does not fit is left out."""
+    def note(key: str) -> str:
+        return _scalar(meta.get(key), NOTE_MAX) or ""
+
+    lang = _scalar(meta.get("lang")) or ""
+    out: dict[str, str | None] = {"lang": lang if _LANG.fullmatch(lang) else ""}
+    if folder == "guidelines":
+        out.update(summary=note("summary"), updated=_day(meta.get("updated")), change=note("change"))
+    elif folder == "onboarding":
+        check = _scalar(meta.get("check")) or ""
+        out.update(done=note("done"), check=check if check in CHECKS else "")
+    elif folder == "faq":
+        out.update(topic=_scalar(meta.get("topic")) or "")
+    return out
 
 
 def _first_heading(body: str) -> tuple[str | None, str]:
@@ -130,12 +175,10 @@ def parse_doc(folder: str, name: str, text: str) -> Doc | str:
         date = _scalar(meta.get("date"))
         if date is None or not _DATE.fullmatch(date):
             return "a news post needs a date (YYYY-MM-DD) in its frontmatter"
-        try:
-            dt.date.fromisoformat(date)
-        except ValueError:
+        if _day(date) is None:
             return "the date is not a real day"
     body = body.strip("\n")  # before the version: blank lines at either end are no change of the text
-    return Doc(doc_id, title, body, version_of(title, body), order, date)
+    return Doc(doc_id, title, body, version_of(title, body), order, date, **_extras(folder, meta))  # type: ignore[arg-type]
 
 
 def _identity(body: str) -> str:
@@ -318,6 +361,7 @@ class ContentCache:
                 return current
             for line in content.skipped:
                 log.info("portal: skipped %s", line)
+            content = replace(content, read_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
             self._content, self._at = content, now
             return content
         finally:

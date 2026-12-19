@@ -16,7 +16,7 @@ from commonbook.mcp import server as srv
 from commonbook.portal import app as portal_app
 
 PAGES = sorted(portal_app.RETURN_PATHS)
-READ_PAGES = sorted(portal_app.RETURN_PATHS - {portal_app.CONFIRMATIONS_PATH})
+READ_PAGES = sorted(portal_app.RETURN_PATHS - {portal_app.ADMIN_PATH, portal_app.CONFIRMATIONS_PATH})
 
 
 @pytest.fixture

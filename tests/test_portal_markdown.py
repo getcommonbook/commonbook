@@ -12,8 +12,15 @@ from commonbook.portal.content import FILE_MAX
 from commonbook.portal.markdown import FORMAT_MAX, TEXT_MAX, Budget, format_doc, render, safe_href
 
 ALLOWED_TAGS = {"p", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "table", "thead", "tbody", "tr",
-                "th", "td", "em", "strong", "s", "code", "pre", "hr", "br", "a"}
+                "th", "td", "em", "strong", "s", "code", "pre", "hr", "br", "a", "div", "span"}
 ALLOWED_ATTRS = {"a": {"href", "rel"}, "ol": {"start"}}
+# The only div and span the renderer writes, with every attribute pinned to its value: the keyboard-reachable scroll
+# region around a table or a code block, and an image's alt text. Never anything from the text.
+PINNED = {
+    "div": [{"class": "table-wrap", "role": "region", "tabindex": "0", "aria-label": "Table, scrolls sideways"},
+            {"class": "table-wrap code", "role": "region", "tabindex": "0", "aria-label": "Code, scrolls sideways"}],
+    "span": [{"class": "img-alt"}],
+}
 
 
 class _Check(HTMLParser):
@@ -35,13 +42,16 @@ def _safe(out: str) -> _Check:
     parser.close()
     for tag, attrs in parser.tags:
         assert tag in ALLOWED_TAGS, (tag, out)
-        assert set(attrs) <= ALLOWED_ATTRS.get(tag, set()), (tag, attrs, out)
+        if tag in PINNED:
+            assert attrs in PINNED[tag], (tag, attrs, out)
+        else:
+            assert set(attrs) <= ALLOWED_ATTRS.get(tag, set()), (tag, attrs, out)
         if tag == "a":
             assert safe_href(attrs["href"]), attrs
             assert attrs["rel"] == "nofollow noopener noreferrer"
     lowered = out.lower()
     for bad in ("<script", "<img", "<iframe", "<svg", "<object", "<embed", "<style", "<form", "<input", "<meta",
-                "<link", "<base", "<div", "<span", "<b "):
+                "<link", "<base", "<b "):
         assert bad not in lowered, (bad, out)
     return parser
 

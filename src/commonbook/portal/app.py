@@ -10,22 +10,28 @@ Roles, checked on the server for every route (ROUTES names what each one needs):
 - a bearer token of an administrator (COMMONBOOK_ADMINS) reaches only the JSON export of confirmations. Tokens are
   for agents; any other token counts for nothing here.
 
-A request with a session cookie that changes something (confirm, sign out) needs an Origin equal to
-COMMONBOOK_PUBLIC_URL and a JSON body, the rule of the admin page. Searches by people are not logged.
+A request with a session cookie that changes something (confirm, sign out) needs exactly one Origin header equal to
+COMMONBOOK_PUBLIC_URL, and a body that is JSON (a script) or an HTML form (application/x-www-form-urlencoded, the
+pages themselves, which work without a script); a Sec-Fetch-Site header, when the browser sends one, must say
+same-origin. A form on another site carries that site's Origin (or "null"), so it is refused whatever SameSite does.
+The pages send Referrer-Policy: same-origin: with no-referrer a browser sends "Origin: null" even on a same-origin form
+post (Fetch Standard, "serializing a request origin"). Searches by people are not logged.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
 import posixpath
+import re
 import threading
 import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 
 import anyio
@@ -44,8 +50,8 @@ from ..sources.forges import check_url
 from . import pages
 from .content import Content, ContentCache, ContentUnavailable, DirSource, Doc, GiteaSource, Source
 from .markdown import format_doc
-from .pages import Viewer, esc, link
-from .text import t
+from .pages import Viewer, chip, esc, fmt, icon, link, when
+from .text import plural, t
 
 log = logging.getLogger("commonbook.portal")
 
@@ -74,15 +80,21 @@ CATALOG_PATH = PREFIX + "/catalog"
 ITEM_PATH = PREFIX + "/item"  # ?repo=&kind=&path=
 LOGIN_PATH = PREFIX + "/login"
 LOGOUT_PATH = PREFIX + "/logout"
+SIGNED_OUT_PATH = PREFIX + "/signed-out"
+ADMIN_PATH = PREFIX + "/admin"
 CONFIRMATIONS_PATH = PREFIX + "/admin/confirmations"
 EXPORT_PATH = PREFIX + "/admin/confirmations.json"
+CSV_PATH = PREFIX + "/admin/confirmations.csv"
+ADMIN_PAGE_PATH = "/admin"  # the server's own admin page (mcp/admin_page.py), when it has one
+HELP_ID = "help"  # the FAQ's "Still stuck?" block, where the footer's "Get help" goes
 # Every path the portal may serve: BearerAuth lets them through without a token, and the portal checks them itself.
 ROUTE_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, GUIDELINE_PATH, CONFIRM_PATH, FAQ_PATH,
-                         NEWS_PATH, CATALOG_PATH, ITEM_PATH, LOGIN_PATH, LOGOUT_PATH, CONFIRMATIONS_PATH, EXPORT_PATH})
+                         NEWS_PATH, CATALOG_PATH, ITEM_PATH, LOGIN_PATH, LOGOUT_PATH, SIGNED_OUT_PATH, ADMIN_PATH,
+                         CONFIRMATIONS_PATH, EXPORT_PATH, CSV_PATH})
 # The pages a sign-in may return to (return_target): the ones a person reads, never sign-in, sign-out, a change or the
 # export. NEXT is the parameter of /portal/login that names it.
 RETURN_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, GUIDELINE_PATH, FAQ_PATH, NEWS_PATH,
-                          CATALOG_PATH, ITEM_PATH, CONFIRMATIONS_PATH})
+                          CATALOG_PATH, ITEM_PATH, ADMIN_PATH, CONFIRMATIONS_PATH})
 NEXT = "next"
 RETURN_FIELDS_MAX = 10
 
@@ -110,10 +122,12 @@ def return_target(value: object) -> str:
 # administrator's session. ADMIN: an administrator's session. EXPORT: that, or an administrator's bearer token.
 # OPEN: nothing (the route checks what it needs itself).
 READ, SIGNED, ADMIN, EXPORT, OPEN = "read", "signed", "admin", "export", "open"
-NAV = ((HOME_PATH, "nav_home"), (START_PATH, "nav_start"), (CONNECT_PATH, "nav_connect"),
-       (GUIDELINES_PATH, "nav_guidelines"), (FAQ_PATH, "nav_faq"), (NEWS_PATH, "nav_news"),
-       (CATALOG_PATH, "nav_catalog"))
-ADMIN_NAV = ((CONFIRMATIONS_PATH, "nav_confirmations"),)
+# (path, text key, icon). The names follow the UX review: what a person comes for, not how the portal is built.
+# No "Home": the brand in the header links to the front page (and is marked as the current page there).
+NAV = ((START_PATH, "nav_start", "compass"), (CONNECT_PATH, "nav_connect", "plug"),
+       (GUIDELINES_PATH, "nav_guidelines", "shield"), (FAQ_PATH, "nav_faq", "question"),
+       (NEWS_PATH, "nav_news", "news"), (CATALOG_PATH, "nav_catalog", "search"))
+ADMIN_NAV = ((ADMIN_PATH, "nav_admin", "key"),)
 
 PAGE_SIZE = 20
 SEARCH_PAGES = 5  # a search shows at most this many pages: it is a ranking, not a list
@@ -125,6 +139,8 @@ NEWS_MAX = 50
 HOME_NEWS = 3
 BODY_MAX = 1024  # bytes of a confirm or sign-out request
 CONFIRMATIONS_MAX = 10000
+FAQ_TOC = 8  # more questions than this: a list of them at the top, grouped by topic
+JSON_TYPE, FORM_TYPE = "application/json", "application/x-www-form-urlencoded"
 # Searches the portal runs at once, and how long a request waits for its turn before a 429. A search embeds the query
 # with the model the agents' searches use; with COMMONBOOK_PORTAL_ACCESS=network anyone who reaches the server can ask,
 # and behind a reverse proxy every visitor has the proxy's address, so the bound is on the work, not per visitor.
@@ -140,7 +156,7 @@ SHARED_WAIT_SECONDS = 5.0
 MEMBER_ROLE = "member"  # the role in db.store.ROLES that lets a person into the portal; a test keeps them in step
 
 PAGE_HEADERS = {"Content-Security-Policy": pages.csp(), "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "X-Frame-Options": "DENY"}
+                "Referrer-Policy": "same-origin", "Cache-Control": "no-store", "X-Frame-Options": "DENY"}
 JSON_HEADERS = {"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
@@ -231,6 +247,22 @@ SIGN_IN_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"
                    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
 
 
+def titled(status: int, title: str) -> str:
+    """The document title of a page: what it is, after "Not found: " or "Unavailable: " on a 404 or a 503."""
+    prefix = {404: "title_not_found", 503: "title_unavailable"}.get(status)
+    return f"{t(prefix)}: {title}" if prefix else title
+
+
+def standalone(status: int, title: str, body: str, sign_in: str | None = None) -> Response:
+    """A page without navigation or search, for someone who is not (or no longer) signed in: a refused sign-in, a
+    sign-in that could not start, the signed-out page. `body` is HTML built here and holds the h1."""
+    chrome = pages.Chrome(Viewer("anonymous"), sign_in, NAV, ADMIN_NAV, LOGOUT_PATH, HOME_PATH, CATALOG_PATH,
+                          FAQ_PATH + "#" + HELP_ID, bare=True)
+    return Response(pages.page(chrome, "", titled(status, title), body), status_code=status,
+                    media_type="text/html; charset=utf-8",
+                    headers=PAGE_HEADERS)
+
+
 def member_via(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.Finished,
                accounts: accounts_mod.Accounts | None) -> str | None:
     """Why someone who is not an administrator may use the portal (one of oidc.MEMBER_VIAS), or None. Everyone the
@@ -278,7 +310,8 @@ def after_sign_in(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.F
     via = member_via(cfg, login, done, accounts)
     if via is None:
         log.info("oidc: sign-in refused: sub=%s is not a portal member", done.sub)
-        response = PlainTextResponse(f"{t('not_a_member')}\n", status_code=403, headers=SIGN_IN_HEADERS)
+        response = standalone(403, t("not_a_member_title"),
+                              pages.state("lock", t("not_a_member_title"), [t("not_a_member")]))
         response.delete_cookie(login.member_cookie, path="/", secure=secure, httponly=True, samesite="lax")
         return response
     _, cookie = login.member_session(done.sub, done.name, via)
@@ -332,23 +365,33 @@ class StoreDown(Exception):
     """The store could not be opened or a query failed."""
 
 
-def _when(value: object) -> str:
-    """An ISO 8601 time as "YYYY-MM-DD HH:MM UTC"; a date stays a date."""
-    if not isinstance(value, str):
-        return ""
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return value[:20]
-    if len(value) == 10:
-        return value
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+def _kind(kind: object, form: str = "kind") -> str:
+    """The name of a kind of artifact: form "kind" ("Skill"), "kinds" ("Skills") or "kind_lc" ("skill")."""
+    return t(f"{form}_{kind}") if kind in KINDS else str(kind)
 
 
-def _kind(kind: object) -> str:
-    return t(f"kind_{kind}") if kind in KINDS else str(kind)
+def _content_type(request: Request) -> str:
+    return (_single(request, "content-type") or "").partition(";")[0].strip().lower()
+
+
+def _initials(owner: str) -> str:
+    """Two letters for an owner's badge: "@team-search" gives "TS"; a decoration, hidden from screen readers."""
+    words = [w for w in "".join(c if c.isalnum() else " " for c in owner).split() if w]
+    return "".join(w[0] for w in words[:2]).upper() or "?"
+
+
+def _csv_cell(value: object) -> str:
+    """A CSV cell that a spreadsheet does not run as a formula (OWASP, CSV injection): a leading = + - @, tab or
+    carriage return gets a ' in front."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+_SHA = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _revision_text(revision: str) -> str:
+    return t("content_revision_commit", commit=revision[:12]) if _SHA.fullmatch(revision) else t("content_revision_files")
 
 
 def _wants_page(request: Request) -> bool:
@@ -450,10 +493,12 @@ class Portal:
             (GUIDELINE_PATH, ["GET"], READ, self.guideline), (CONFIRM_PATH, ["POST"], SIGNED, self.confirm),
             (FAQ_PATH, ["GET"], READ, self.faq), (NEWS_PATH, ["GET"], READ, self.news),
             (CATALOG_PATH, ["GET"], READ, self.catalog), (ITEM_PATH, ["GET"], READ, self.item),
-            (CONFIRMATIONS_PATH, ["GET"], ADMIN, self.confirmations), (EXPORT_PATH, ["GET"], EXPORT, self.export),
+            (ADMIN_PATH, ["GET"], ADMIN, self.admin), (CONFIRMATIONS_PATH, ["GET"], ADMIN, self.confirmations),
+            (EXPORT_PATH, ["GET"], EXPORT, self.export), (CSV_PATH, ["GET"], EXPORT, self.export_csv),
         ]
         if self.login is not None:
-            found += [(LOGIN_PATH, ["GET"], OPEN, self.sign_in), (LOGOUT_PATH, ["POST"], OPEN, self.sign_out)]
+            found += [(LOGIN_PATH, ["GET"], OPEN, self.sign_in), (LOGOUT_PATH, ["POST"], OPEN, self.sign_out),
+                      (SIGNED_OUT_PATH, ["GET"], OPEN, self.signed_out)]
         return found
 
     def add_to(self, server) -> None:  # type: ignore[no-untyped-def]  # an MCPServer; typed loosely to keep the import out
@@ -463,7 +508,7 @@ class Portal:
     def _guarded(self, needs: str, handler: Callable[[Request, Viewer], Awaitable[Response]]):  # type: ignore[no-untyped-def]
         async def endpoint(request: Request) -> Response:
             viewer = await self.viewer(request)
-            refusal = self.refusal(request, needs, viewer)
+            refusal = await self.refusal(request, needs, viewer)
             return refusal if refusal is not None else await handler(request, viewer)
         return endpoint
 
@@ -504,7 +549,20 @@ class Portal:
         return {"everyone": not self.cfg.member_groups, "group": bool(self.cfg.member_groups), "role": member,
                 "admin": True, "admin-role": admin}.get(session.via, False)
 
-    def refusal(self, request: Request, needs: str, viewer: Viewer) -> Response | None:
+    def sign_in_href(self, request: Request) -> str:
+        """The sign-in, and back to this page after it (plain /portal/login from the front page)."""
+        wanted = return_target(request.url.path + ("?" + request.url.query if request.url.query else ""))
+        return LOGIN_PATH if wanted == HOME_PATH else LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: wanted})
+
+    def referer_target(self, request: Request) -> str:
+        """The portal page a form was sent from (its Referer, same origin only), as return_target allows it."""
+        referer = _single(request, "referer") or ""
+        if not referer.startswith(self.cfg.public_url + "/"):
+            return HOME_PATH
+        parts = urllib.parse.urlsplit(referer)
+        return return_target(parts.path + ("?" + parts.query if parts.query else ""))
+
+    async def refusal(self, request: Request, needs: str, viewer: Viewer) -> Response | None:
         if needs == OPEN or (needs == READ and (viewer.signed_in or self.cfg.access == NETWORK)):
             return None
         if (needs == SIGNED and viewer.signed_in) or (needs in (ADMIN, EXPORT) and viewer.role == "admin"):
@@ -517,32 +575,63 @@ class Portal:
                 return JSONResponse({"error": "this token is not an administrator"}, 403, headers=JSON_HEADERS)
             return JSONResponse({"error": "unauthorized"}, 401, headers=JSON_HEADERS)
         if needs == SIGNED:
+            if self.login is not None and not token and _content_type(request) == FORM_TYPE:
+                # A form of a page whose session ended: to the sign-in, and back to that page. Nothing is changed.
+                location = LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: self.referer_target(request)})
+                return RedirectResponse(location, status_code=303, headers=SIGN_IN_HEADERS)
             return JSONResponse({"error": t("confirm_needs_session")}, 401, headers=JSON_HEADERS)
         if needs == ADMIN and viewer.signed_in:
-            return self.html(403, viewer, "", t("forbidden"), pages.paragraphs(t("forbidden")))
+            home = f'<a class="btn" href="{esc(HOME_PATH)}">{esc(t("go_home"))}</a>'
+            return await self.render(request, 403, viewer, "", t("forbidden_title"),
+                                     pages.state("lock", t("forbidden_title"), [t("forbidden")], home))
         if self.login is not None and not token and _wants_page(request):
             # A person who opened a link: to the sign-in, and back to this page after it.
             wanted = request.url.path + ("?" + request.url.query if request.url.query else "")
             location = LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: return_target(wanted)})
-            return RedirectResponse(location, status_code=303,
-                                    headers=SIGN_IN_HEADERS)
+            return RedirectResponse(location, status_code=303, headers=SIGN_IN_HEADERS)
         message = t("sign_in_needed") if self.login is not None else t("sign_in_unavailable")
-        return self.html(401, viewer, "", t("sign_in_title"), pages.paragraphs(message))
+        action = (f'<a class="btn" href="{esc(self.sign_in_href(request))}">{esc(t("sign_in_button"))}</a>'
+                  if self.login is not None else "")
+        return await self.render(request, 401, viewer, "", t("sign_in_title"),
+                                 pages.state("lock", t("sign_in_title"),
+                                             [message] + ([t("sign_in_how")] if self.login is not None else []),
+                                             action), bare=True)
 
     # ---------- helpers ----------
-    def chrome(self, viewer: Viewer) -> pages.Chrome:
-        return pages.Chrome(viewer, LOGIN_PATH if self.login is not None else None, NAV, ADMIN_NAV, LOGOUT_PATH)
-
-    def html(self, status: int, viewer: Viewer, current: str, title: str, body: str,
-             extra: Mapping[str, str] | None = None) -> Response:
-        return Response(pages.page(self.chrome(viewer), current, title, body), status_code=status,
+    async def render(self, request: Request, status: int, viewer: Viewer, current: str, title: str, body: str,
+                     extra: Mapping[str, str] | None = None, search: bool = True, bare: bool = False,
+                     waiting: int | None = None) -> Response:
+        """A whole page. `waiting`, the guidelines the viewer still has to confirm (the count on Guidelines in the
+        navigation), is looked up when the caller does not know it."""
+        if waiting is None:
+            waiting = await self.waiting(viewer) if viewer.signed_in and not bare else 0
+        chrome = pages.Chrome(viewer, self.sign_in_href(request) if self.login is not None else None, NAV, ADMIN_NAV,
+                              LOGOUT_PATH, HOME_PATH, CATALOG_PATH, FAQ_PATH + "#" + HELP_ID, waiting, bare)
+        return Response(pages.page(chrome, current, titled(status, title), body, search), status_code=status,
                         media_type="text/html; charset=utf-8", headers={**PAGE_HEADERS, **(extra or {})})
+
+    async def waiting(self, viewer: Viewer) -> int:
+        """How many guidelines the viewer has not confirmed in their current version; 0 when that cannot be read."""
+        try:
+            content = await self.content()
+            statuses = await self.statuses(viewer, content.guidelines) or {}
+        except (ContentUnavailable, StoreDown):
+            return 0
+        return sum(1 for d in content.guidelines if statuses.get(d.id, ("open", ""))[0] != "confirmed")
 
     async def content(self) -> Content:
         return await run_in_threadpool(self.cache.get)
 
-    def unavailable(self, viewer: Viewer, current: str, title: str, key: str) -> Response:
-        return self.html(503, viewer, current, title, pages.paragraphs(t(key)))
+    async def unavailable(self, request: Request, viewer: Viewer, current: str, key: str, status: int = 503) -> Response:
+        title = t("catalog_unavailable_title") if key == "catalog_unavailable" else t("content_unavailable_title")
+        body = pages.state("alert", title, [t(key)], err=True)
+        return await self.render(request, status, viewer, current, title, body, waiting=0)
+
+    async def empty(self, request: Request, viewer: Viewer, current: str, title: str, folder: str, lede: str = "") -> Response:
+        """A page whose folder of the content repository has no files yet."""
+        lines = [t("content_empty")] + ([t("content_empty_admin", folder=folder)] if viewer.role == "admin" else [])
+        body = pages.pagehead(title, lede) + pages.state("inbox", t("content_empty"), lines[1:], level=2)
+        return await self.render(request, 200, viewer, current, title, body)
 
     async def store(self, method: str, *args: object) -> object:
         """One store call in a worker thread, the portal's tables made first; StoreDown for any failure. Only the
@@ -568,9 +657,10 @@ class Portal:
         return body.replace("{{mcp_url}}", self.cfg.mcp_url).replace("{{public_url}}", self.cfg.public_url)
 
     @staticmethod
-    def md(doc: Doc) -> str:
-        """A text's HTML, made when the content was read (content.parse)."""
-        return f'<div class="md">{doc.html}</div>\n'
+    def md(doc: Doc, cls: str = "md", tag: str = "div") -> str:
+        """A text's HTML, made when the content was read (content.parse), with its language when it has its own."""
+        lang = f' lang="{esc(doc.lang)}"' if doc.lang else ""
+        return f'<{tag} class="{cls}"{lang}>{doc.html}</{tag}>\n'
 
     async def statuses(self, viewer: Viewer, guidelines: tuple[Doc, ...]) -> dict[str, tuple[str, str]] | None:
         """Per guideline id: (status, when) for a signed-in viewer, status "confirmed", "changed" or "open"; None for
@@ -590,178 +680,460 @@ class Portal:
                 out[doc.id] = ("open", "")
         return out
 
-    # ---------- pages ----------
+    @staticmethod
+    def status_chip(status: tuple[str, str] | None) -> str:
+        """A guideline's status for the viewer, as a chip: text and icon, never colour alone."""
+        if status is None:
+            return chip(t("status_anonymous"), "line", "lock")
+        kind, at = status
+        if kind == "confirmed":
+            return f'<span class="chip ok">{icon("check")}{fmt("status_confirmed_on", {"date": when(at, short=True)})}</span>'
+        if kind == "changed":
+            return chip(t("status_changed"), "sun", "alert")
+        return chip(t("status_open"), "sun", "clock")
+
+    @staticmethod
+    def version_line(doc: Doc) -> str:
+        if doc.updated:
+            return (f'<p class="version">{icon("clock")}{fmt("guideline_version_dated", {"date": when(doc.updated)})}'
+                    f' <span class="meta">({esc(t("guideline_version_code", code=doc.version[:12]))})'
+                    "</span></p>\n")
+        return f'<p class="version">{icon("clock")}{esc(t("guideline_version_code", code=doc.version[:12]))}</p>\n'
+
+    # ---------- the front page ----------
     async def home(self, request: Request, viewer: Viewer) -> Response:
         title = t("home_title")
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, HOME_PATH, title, "content_unavailable")
-        parts = [self.md(content.home) if content.home else ""]
+            return await self.unavailable(request, viewer, HOME_PATH, "content_unavailable")
         if content.home and content.home.title != content.home.id:
             title = content.home.title
-        parts.append(f"<h2>{esc(t('home_sections'))}</h2>\n<ul>")
-        parts += [f'<li><a href="{esc(path)}">{esc(t(key))}</a></li>' for path, key in NAV[1:]]
-        parts.append("</ul>\n")
+        statuses: dict[str, tuple[str, str]] = {}
         if viewer.signed_in and content.guidelines:
             try:
                 statuses = await self.statuses(viewer, content.guidelines) or {}
             except StoreDown:
                 statuses = {}
-            waiting = [d for d in content.guidelines if statuses.get(d.id, ("open", ""))[0] != "confirmed"]
-            parts.append(f"<h2>{esc(t('home_to_confirm'))}</h2>\n")
+        waiting = [d for d in content.guidelines if statuses.get(d.id, ("open", ""))[0] != "confirmed"]
+        lede = self.md(content.home, "lede md") if content.home else pages.paragraphs(t("home_lead"), cls="lede")
+        parts = [f'<div class="hero"><div class="intro"><h1>{esc(title)}</h1>{lede}'
+                 f'<search class="find"><form method="get" action="{esc(CATALOG_PATH)}">'
+                 f'<label for="home-q">{esc(t("home_search_label"))}</label><div class="bigsearch">{icon("search")}'
+                 f'<input type="search" id="home-q" name="q" maxlength="{QUERY_MAX}">'
+                 f'<button class="btn" type="submit">{esc(t("catalog_button"))}</button></div></form></search></div>\n']
+        if content.onboarding:
+            parts.append(self.week(content, statuses if viewer.signed_in else None))
+        parts.append("</div>\n")
+        doors = (("door_start", START_PATH, "compass", {"count": len(content.onboarding)}),
+                 ("door_guidelines", GUIDELINES_PATH, "shield", {}), ("door_connect", CONNECT_PATH, "plug", {}),
+                 ("door_catalog", CATALOG_PATH, "search", {}))
+        parts.append(f'<h2 class="ask">{esc(t("home_ask"))}</h2>\n<ul class="doors">')
+        for key, path, ico, values in doors:
+            parts.append(f'<li class="door"><span class="ill">{icon(ico)}</span><h3><a href="{esc(path)}">'
+                         f'{esc(t(key))}</a></h3><p>{esc(t(key + "_text", **values))}</p>'
+                         f'<p class="go">{esc(t(key + "_go"))}</p></li>')
+        parts.append("</ul>\n")
+        if viewer.signed_in and content.guidelines:
             if waiting:
-                parts.append("<ul>" + "".join(f'<li><a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a></li>'
-                                              for d in waiting) + "</ul>\n")
+                first = link(GUIDELINE_PATH, {"id": waiting[0].id})
+                parts.append(f'<section class="band sun" aria-labelledby="band-h"><h2 id="band-h">'
+                             f'{esc(plural("home_to_confirm_count", len(waiting)))}</h2><ul>'
+                             + "".join(f'<li><a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a></li>'
+                                       for d in waiting)
+                             + f'</ul><p><a class="btn" href="{first}">{esc(t("home_read_confirm"))}</a></p></section>\n')
             else:
-                parts.append(pages.paragraphs(t("home_all_confirmed"), cls="ok"))
+                parts.append(f'<section class="band"><p>{icon("check")}{esc(t("home_all_confirmed"))}</p></section>\n')
+        elif not viewer.signed_in and self.login is not None and content.guidelines:
+            parts.append(f'<section class="band"><p>{esc(t("home_sign_in_for_you"))} '
+                         f'<a href="{esc(LOGIN_PATH)}">{esc(t("sign_in"))}</a></p></section>\n')
         latest = (await self.news_entries(content))[:HOME_NEWS]
         if latest:
-            parts.append(f"<h2>{esc(t('home_news'))}</h2>\n" + "".join(self.news_card(e, short=True) for e in latest))
-        return self.html(200, viewer, HOME_PATH, title, "".join(parts))
+            parts.append(f'<section aria-labelledby="news-h"><h2 id="news-h" class="sec">{esc(t("home_news"))}</h2>'
+                         f'<ul class="feed">{"".join(self.news_item(e, short=True) for e in latest)}</ul>'
+                         f'<p><a href="{esc(NEWS_PATH)}">{esc(t("home_all_news"))}</a></p></section>\n')
+        return await self.render(request, 200, viewer, HOME_PATH, title, '<div class="home">' + "".join(parts) + "</div>",
+                                 search=False, waiting=len(waiting) if viewer.signed_in else 0)
 
+    def computed(self, doc: Doc, statuses: dict[str, tuple[str, str]] | None) -> str | None:
+        """"done" or "todo" for a step the portal can check itself (check: guidelines), None for one the reader ticks."""
+        if doc.check != "guidelines":
+            return None
+        done = statuses is not None and all(v[0] == "confirmed" for v in statuses.values())
+        return "done" if done else "todo"
+
+    def week(self, content: Content, statuses: dict[str, tuple[str, str]] | None) -> str:
+        """The first-week trail on the front page; the script marks the steps ticked in this browser."""
+        items = []
+        for doc in content.onboarding:
+            state = self.computed(doc, statuses)
+            attrs = f' data-step="{esc(doc.id)}" data-title="{esc(doc.title)}"'
+            attrs += f' data-computed="{state}"' if state else ""
+            cls = ' class="done"' if state == "done" else ""
+            items.append(f'<li{cls}{attrs}><span class="dot" aria-hidden="true"></span>'
+                         f'<a href="{link(START_PATH, fragment="step-" + doc.id)}">{esc(doc.title)}</a></li>')
+        progress = esc(t("home_week_progress", done="{done}", total="{total}"))
+        return (f'<aside class="week" aria-labelledby="week-h"><h2 id="week-h">{esc(t("home_week"))}</h2>'
+                f'<p class="meta" data-progress="{progress}" data-js hidden></p><ol class="trail">{"".join(items)}</ol>'
+                f'<p><a href="{esc(START_PATH)}">{esc(t("home_week_go"))}</a></p></aside>\n')
+
+    # ---------- start here ----------
     async def start(self, request: Request, viewer: Viewer) -> Response:
         title = t("start_title")
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, START_PATH, title, "content_unavailable")
+            return await self.unavailable(request, viewer, START_PATH, "content_unavailable")
         if not content.onboarding:
-            return self.html(200, viewer, START_PATH, title, pages.paragraphs(t("content_empty")))
-        steps = "".join(f"<li><h2>{esc(d.title)}</h2>\n{self.md(d)}</li>\n" for d in content.onboarding)
-        body = pages.paragraphs(t("start_intro")) + f'<ol class="steps">\n{steps}</ol>\n'
-        return self.html(200, viewer, START_PATH, title, body)
+            return await self.empty(request, viewer, START_PATH, title, "onboarding")
+        statuses = None
+        if viewer.signed_in and any(d.check for d in content.onboarding):
+            try:
+                statuses = await self.statuses(viewer, content.guidelines)
+            except StoreDown:
+                statuses = None
+        steps = []
+        for number, doc in enumerate(content.onboarding, 1):
+            state = self.computed(doc, statuses)
+            attrs = f' id="step-{esc(doc.id)}" data-step="{esc(doc.id)}" data-title="{esc(doc.title)}"'
+            attrs += f' data-computed="{state}"' if state else ""
+            cls = ' class="done"' if state == "done" else ""
+            if state:
+                status = chip(t("start_status_done" if state == "done" else "start_status_todo"),
+                              "ok" if state == "done" else "sun")
+                status = status.replace('<span class=', '<span data-state class=', 1)
+            else:
+                status = f'<span class="chip line" data-state data-js hidden>{esc(t("start_status_todo"))}</span>'
+            here = f'<span class="chip" data-here hidden>{icon("path")}{esc(t("start_here"))}</span>'
+            extra = ""
+            if doc.check == "guidelines" and statuses is not None:
+                done = sum(1 for v in statuses.values() if v[0] == "confirmed")
+                extra = pages.paragraphs(t("start_guidelines_progress", done=done, total=len(statuses)), cls="meta")
+            done_when = (f'<p class="donewhen">{icon("check")}{esc(t("start_done_when", text=doc.done))}</p>'
+                         if doc.done else "")
+            tick = ("" if state else f'<label class="did" data-js hidden><input type="checkbox" data-tick> '
+                    f'{esc(t("start_mark_done"))}<span class="sr-only">: {esc(doc.title)}</span></label>')
+            steps.append(f'<li{cls}{attrs}><span class="bead" aria-hidden="true"></span><div class="step card">'
+                         f'<h2><span class="sr-only">{esc(t("start_step", number=number))}</span>{esc(doc.title)}</h2>'
+                         f'<p class="tags">{status} {here}</p>{done_when}{extra}{self.md(doc)}{tick}</div></li>\n')
+        progress = esc(t("start_progress", done="{done}", total="{total}"))
+        lede = (pages.paragraphs(t("start_intro", count=len(content.onboarding)), cls="lede")
+                + f'<p class="progress"><span class="chip" data-progress="{progress}" data-js hidden></span></p>'
+                + f'<p class="meta" data-js hidden>{esc(t("start_saved_here"))}</p>')
+        body = pages.pagehead(title, lede) + f'<ol class="path">\n{"".join(steps)}</ol>\n'
+        return await self.render(request, 200, viewer, START_PATH, title, body)
 
+    # ---------- connect ----------
     async def connect(self, request: Request, viewer: Viewer) -> Response:
         title = t("connect_title")
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, CONNECT_PATH, title, "content_unavailable")
-        body = [pages.paragraphs(t("connect_intro")),
-                pages.definition_list([(t("connect_server"), f"<code>{esc(self.cfg.mcp_url)}</code>")])]
-        body += [f'<section class="card"><h2>{esc(d.title)}</h2>\n{self.md(d)}</section>\n' for d in content.connect]
-        if not content.connect:
-            body.append(pages.paragraphs(t("content_empty")))
-        return self.html(200, viewer, CONNECT_PATH, title, "".join(body))
+            return await self.unavailable(request, viewer, CONNECT_PATH, "content_unavailable")
+        token_help = next((d for d in content.faq if "token" in d.id), None)
+        lede = pages.paragraphs(t("connect_intro"), cls="lede")
+        if token_help is not None:
+            lede += f'<p><a href="{link(FAQ_PATH, {"open": token_help.id}, "q-" + token_help.id)}">{esc(t("connect_token_link"))}</a></p>'
+        body = [pages.pagehead(title, lede),
+                f'<div class="copyrow"><label for="mcp-url">{esc(t("connect_server"))}</label>'
+                f'<input id="mcp-url" class="mono" readonly value="{esc(self.cfg.mcp_url)}" '
+                f'data-copy="{esc(t("copy_address"))}"></div>\n']
+        if content.connect:
+            body.append(f'<nav class="choose" aria-labelledby="choose-h"><h2 id="choose-h">{esc(t("connect_choose"))}'
+                        "</h2><ul>" + "".join(f'<li><a class="chip line" href="#tool-{esc(d.id)}">{icon("plug")}'
+                                              f"{esc(d.title)}</a></li>" for d in content.connect) + "</ul></nav>\n")
+            body += [f'<section class="tool card" id="tool-{esc(d.id)}" aria-labelledby="tool-{esc(d.id)}-h"><header>'
+                     f'<span class="ill">{icon("plug")}</span><h2 id="tool-{esc(d.id)}-h">{esc(d.title)}</h2></header>'
+                     f"{self.md(d)}</section>\n" for d in content.connect]
+        else:
+            body.append(pages.state("inbox", t("content_empty"),
+                                    [t("content_empty_admin", folder="connect")] if viewer.role == "admin" else [],
+                                    level=2))
+        return await self.render(request, 200, viewer, CONNECT_PATH, title, "".join(body))
 
-    def status_text(self, status: tuple[str, str] | None) -> tuple[str, str]:
-        """(text, css class) of a guideline's status for the viewer."""
-        if status is None:
-            return t("status_anonymous"), "meta"
-        kind, _ = status
-        return {"confirmed": (t("status_confirmed"), "ok"), "changed": (t("status_changed"), "warn")}.get(
-            kind, (t("status_open"), "warn"))
-
+    # ---------- guidelines ----------
     async def guidelines(self, request: Request, viewer: Viewer) -> Response:
         title = t("guidelines_title")
         try:
             content = await self.content()
             statuses = await self.statuses(viewer, content.guidelines)
         except ContentUnavailable:
-            return self.unavailable(viewer, GUIDELINES_PATH, title, "content_unavailable")
+            return await self.unavailable(request, viewer, GUIDELINES_PATH, "content_unavailable")
         except StoreDown:
-            return self.unavailable(viewer, GUIDELINES_PATH, title, "catalog_unavailable")
+            return await self.unavailable(request, viewer, GUIDELINES_PATH, "catalog_unavailable")
+        lede = pages.paragraphs(t("guidelines_intro"), cls="lede")
         if not content.guidelines:
-            return self.html(200, viewer, GUIDELINES_PATH, title, pages.paragraphs(t("content_empty")))
+            return await self.empty(request, viewer, GUIDELINES_PATH, title, "guidelines", lede)
+        if statuses is not None:
+            done = sum(1 for v in statuses.values() if v[0] == "confirmed")
+            lede += pages.paragraphs(t("guidelines_progress", done=done, total=len(content.guidelines)), cls="progress")
+        cards = []
+        for d in content.guidelines:
+            status = None if statuses is None else statuses.get(d.id)
+            open_ = status is None or status[0] != "confirmed"
+            summary = f"<p>{esc(d.summary)}</p>" if d.summary else ""
+            dated = f' <span class="meta">{fmt("guideline_version_dated", {"date": when(d.updated)})}</span>' \
+                if d.updated else ""
+            cards.append(f'<li class="promise{" open" if open_ and statuses is not None else ""}">'
+                         f'<h2><a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a></h2>{summary}'
+                         f'<p class="tags">{self.status_chip(status)}{dated}</p></li>')
+        body = pages.pagehead(title, lede) + f'<ul class="promises">{"".join(cards)}</ul>\n'
+        if statuses is not None:
+            body += self.my_confirmations(content, statuses)
+        waiting = 0 if statuses is None else sum(1 for v in statuses.values() if v[0] != "confirmed")
+        return await self.render(request, 200, viewer, GUIDELINES_PATH, title, body, waiting=waiting)
+
+    def my_confirmations(self, content: Content, statuses: dict[str, tuple[str, str]]) -> str:
+        """The viewer's own record: what they confirmed and when, to print for themselves."""
         rows = []
         for d in content.guidelines:
-            text, cls = self.status_text(None if statuses is None else statuses.get(d.id))
-            rows.append(f'<tr><td><a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a></td>'
-                        f'<td class="{cls}">{esc(text)}</td></tr>')
-        body = (f'<table class="list"><thead><tr><th scope="col">{esc(t("col_guideline"))}</th>'
-                f'<th scope="col">{esc(t("guideline_status"))}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>\n')
-        return self.html(200, viewer, GUIDELINES_PATH, title, body)
+            kind, at = statuses.get(d.id, ("open", ""))
+            if kind == "open":
+                continue
+            version = t("version_current") if kind == "confirmed" else t("status_changed")
+            rows.append((f'<a href="{link(GUIDELINE_PATH, {"id": d.id})}">{esc(d.title)}</a>', esc(version), when(at)))
+        head = f'<section class="mine" aria-labelledby="mine-h"><h2 id="mine-h">{esc(t("my_confirmations"))}</h2>'
+        if not rows:
+            return head + pages.paragraphs(t("my_confirmations_none"), cls="meta") + "</section>\n"
+        printer = (f'<p data-js hidden><button class="btn soft sm" type="button" data-print>{icon("print")}'
+                   f'{esc(t("print_record"))}</button></p>')
+        return (head + pages.table([t("col_guideline"), t("col_version"), t("col_confirmed")], rows,
+                                   t("my_confirmations"), "mine") + printer + "</section>\n")
 
     async def guideline(self, request: Request, viewer: Viewer) -> Response:
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, GUIDELINES_PATH, t("guidelines_title"), "content_unavailable")
+            return await self.unavailable(request, viewer, GUIDELINES_PATH, "content_unavailable")
         doc = content.guideline(request.query_params.get("id") or "")
         if doc is None:
-            return self.html(404, viewer, GUIDELINES_PATH, t("guidelines_title"), pages.paragraphs(t("guideline_gone")))
-        parts = [pages.paragraphs(t("guideline_version", version=doc.version[:12]), cls="meta"), self.md(doc)]
+            return await self.guideline_gone(request, viewer)
+        return await self.guideline_page(request, viewer, content, doc,
+                                         banner=request.query_params.get("confirmed") == "1")
+
+    async def guideline_gone(self, request: Request, viewer: Viewer) -> Response:
+        title = t("guideline_gone_title")
+        back = f'<a class="btn" href="{esc(GUIDELINES_PATH)}">{esc(t("guidelines_title"))}</a>'
+        return await self.render(request, 404, viewer, GUIDELINES_PATH, title,
+                                 pages.state("question", title, [t("guideline_gone")], back))
+
+    async def guideline_page(self, request: Request, viewer: Viewer, content: Content, doc: Doc, banner: bool = False,
+                             error: str = "", status_code: int = 200) -> Response:
+        """One guideline, with its confirmation for the viewer. `banner`: just confirmed (the form's answer led
+        here); it shows only when the store says so. `error`: why a confirmation failed, in the confirm box."""
+        statuses: dict[str, tuple[str, str]] | None = None
+        store_down = False
         if viewer.signed_in:
             try:
-                status = (await self.statuses(viewer, (doc,)) or {}).get(doc.id, ("open", ""))
+                statuses = await self.statuses(viewer, content.guidelines) or {}
             except StoreDown:
-                parts.append(pages.paragraphs(t("catalog_unavailable"), cls="warn"))
-                return self.html(200, viewer, GUIDELINES_PATH, doc.title, "".join(parts))
-            kind, when = status
-            if kind == "confirmed":
-                parts.append(pages.paragraphs(t("guideline_confirmed", when=_when(when)), cls="ok"))
-            else:
-                key = "guideline_changed" if kind == "changed" else "guideline_open"
-                parts.append(pages.paragraphs(t(key, when=_when(when)), cls="warn"))
-                payload = json.dumps({"id": doc.id, "version": doc.version})
-                parts.append(pages.post_button(CONFIRM_PATH, payload, t("guideline_confirm"),
-                                               GUIDELINE_PATH + "?" + urllib.parse.urlencode({"id": doc.id})))
+                store_down = True
+        status = statuses.get(doc.id, ("open", "")) if statuses is not None else None
+        kind, at = status if status is not None else ("", "")
+        others = [d for d in content.guidelines if d.id != doc.id]
+        next_open = next((d for d in others if statuses is not None and statuses.get(d.id, ("open", ""))[0] != "confirmed"),
+                         None)
+        parts = []
+        if banner and kind == "confirmed":
+            follow = (f'<a class="btn" href="{link(GUIDELINE_PATH, {"id": next_open.id})}">'
+                      f'{esc(t("confirmed_next", title=next_open.title))}</a>' if next_open is not None
+                      else f'<p>{esc(t("confirmed_all"))}</p><a class="btn soft" href="{esc(GUIDELINES_PATH)}">'
+                           f'{esc(t("my_confirmations"))}</a>')
+            body = fmt("confirmed_banner_body", {"when": when(at)}, title=doc.title)
+            parts.append(f'<div class="confirmed" role="status"><span class="big">{icon("check")}'
+                         f'{esc(t("confirmed_banner_title"))}</span><p>{body}</p><div class="next">{follow}</div></div>\n')
+        parts.append(pages.breadcrumb([(t("guidelines_title"), esc(GUIDELINES_PATH)), (doc.title, None)]))
+        parts.append(f"<h1>{esc(doc.title)}</h1>\n")
+        line = self.status_chip(status) if status is not None else (
+            chip(t("status_anonymous"), "line", "lock") if not store_down else "")
+        if kind in ("open", "changed") or (status is None and not store_down):
+            line += f' <a href="#confirm">{esc(t("guideline_go_confirm"))}</a>'
+        parts.append(f'<p class="statusline">{line}</p>\n' if line else "")
+        parts.append(self.version_line(doc))
+        if kind == "changed":
+            note = t("guideline_what_changed", text=doc.change) if doc.change else t("guideline_changed_no_note")
+            parts.append(f'<div class="changed">{icon("alert")}<p>{esc(note)}</p></div>\n')
+        parts.append(self.md(doc, "card reader md", "article"))
+        if store_down:
+            parts.append(pages.state("alert", t("catalog_unavailable_title"), [t("catalog_unavailable")], err=True,
+                                     level=2))
+        elif kind == "confirmed":
+            parts.append(f'<section class="confirmed end" id="confirm"><p class="big">{icon("check")}'
+                         + fmt("guideline_confirmed", {"when": when(at)})
+                         + f'</p><p>{esc(t("guideline_confirmed_more"))}</p></section>\n')
+        elif viewer.signed_in:
+            reread = "<p>" + fmt("guideline_changed", {"when": when(at)}) + "</p>" \
+                if kind == "changed" else ""
+            confirming = (fmt("guideline_confirming_dated", {"date": when(doc.updated)})
+                          if doc.updated else esc(t("guideline_confirming_code", code=doc.version[:12])))
+            alert = f'<p class="error" role="alert">{icon("alert")}{esc(error)}</p>' if error else ""
+            parts.append(f'<section class="confirm" id="confirm" aria-labelledby="confirm-h">'
+                         f'<h2 id="confirm-h">{esc(t("guideline_confirm_title"))}</h2>{reread}<p>{confirming}</p>'
+                         f'{alert}<form method="post" action="{esc(CONFIRM_PATH)}" data-once>'
+                         f'<input type="hidden" name="id" value="{esc(doc.id)}">'
+                         f'<input type="hidden" name="version" value="{esc(doc.version)}">'
+                         f'<button class="btn" type="submit">{icon("check")}{esc(t("guideline_confirm"))}</button>'
+                         "</form></section>\n")
         elif self.login is not None:
-            parts.append(f'<p><a class="button" href="{esc(LOGIN_PATH)}">{esc(t("guideline_sign_in"))}</a></p>\n')
+            parts.append(f'<section class="confirm" id="confirm" aria-labelledby="confirm-h">'
+                         f'<h2 id="confirm-h">{esc(t("guideline_confirm_title"))}</h2>'
+                         f'<p><a class="btn" href="{esc(self.sign_in_href(request))}">{esc(t("guideline_sign_in"))}'
+                         "</a></p></section>\n")
         else:
             parts.append(pages.paragraphs(t("guideline_no_sign_in"), cls="meta"))
-        return self.html(200, viewer, GUIDELINES_PATH, doc.title, "".join(parts))
+        index = content.guidelines.index(doc)
+        pair = []
+        if index > 0:
+            prev = content.guidelines[index - 1]
+            pair.append(f'<a rel="prev" href="{link(GUIDELINE_PATH, {"id": prev.id})}"><span class="meta">'
+                        f'{esc(t("guideline_prev"))}</span> {esc(prev.title)}</a>')
+        if index + 1 < len(content.guidelines):
+            nxt = content.guidelines[index + 1]
+            pair.append(f'<a rel="next" href="{link(GUIDELINE_PATH, {"id": nxt.id})}"><span class="meta">'
+                        f'{esc(t("guideline_next"))}</span> {esc(nxt.title)}</a>')
+        if pair:
+            parts.append(f'<nav class="prevnext" aria-label="{esc(t("guidelines_title"))}">{"".join(pair)}</nav>\n')
+        url = self.cfg.public_url + GUIDELINE_PATH + "?" + urllib.parse.urlencode({"id": doc.id})
+        parts.append(f'<p class="print-only">{esc(t("printed_from", url=url))}</p>\n')
+        waiting = None if statuses is None else sum(1 for v in statuses.values() if v[0] != "confirmed")
+        return await self.render(request, status_code, viewer, GUIDELINES_PATH, doc.title, "".join(parts),
+                                 waiting=waiting if viewer.signed_in else 0)
 
+    # ---------- questions ----------
     async def faq(self, request: Request, viewer: Viewer) -> Response:
         title = t("faq_title")
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, FAQ_PATH, title, "content_unavailable")
+            return await self.unavailable(request, viewer, FAQ_PATH, "content_unavailable")
         query = " ".join((request.query_params.get("q") or "").split())[:QUERY_MAX]
+        wanted = request.query_params.get("open") or ""
         terms = query.casefold().split()
         found = [d for d in content.faq if all(term in f"{d.title}\n{d.body}".casefold() for term in terms)]
-        form = (f'<form class="search" method="get" action="{esc(FAQ_PATH)}" role="search">'
-                f'<label>{esc(t("faq_search"))}<input type="search" name="q" value="{esc(query)}" maxlength="{QUERY_MAX}">'
-                f'</label><button type="submit">{esc(t("faq_search_button"))}</button></form>\n')
-        opened = " open" if terms else ""
-        items = "".join(f"<details{opened} class=\"card\"><summary>{esc(d.title)}</summary>\n{self.md(d)}</details>\n"
-                        for d in found)
-        return self.html(200, viewer, FAQ_PATH, title, form + (items or pages.paragraphs(t("faq_none"))))
+        form = (f'<search class="find"><form method="get" action="{esc(FAQ_PATH)}">'
+                f'<label for="faq-q">{esc(t("faq_search"))}</label><div class="bigsearch">{icon("search")}'
+                f'<input type="search" id="faq-q" name="q" value="{esc(query)}" maxlength="{QUERY_MAX}">'
+                f'<button class="btn" type="submit">{esc(t("faq_search_button"))}</button></div></form></search>\n')
+        parts = [pages.pagehead(title, pages.paragraphs(t("faq_intro"), cls="lede")), form]
+        if terms:
+            said = plural("faq_count", len(found), query=query) if found else t("faq_none_query", query=query)
+            parts.append(f'<p class="count" role="status">{esc(said)} <a href="{esc(FAQ_PATH)}">'
+                         f'{esc(t("faq_show_all"))}</a></p>\n')
+        elif len(content.faq) > FAQ_TOC:
+            groups: dict[str, list[Doc]] = {}
+            for d in content.faq:
+                groups.setdefault(d.topic or t("faq_other_topic"), []).append(d)
+            lists = "".join((f"<h3>{esc(topic)}</h3>" if len(groups) > 1 else "")
+                            + "<ul>" + "".join(f'<li><a href="#q-{esc(d.id)}">{esc(d.title)}</a></li>' for d in docs)
+                            + "</ul>" for topic, docs in groups.items())
+            parts.append(f'<nav class="toc" aria-labelledby="toc-h"><h2 id="toc-h">{esc(t("faq_all"))}</h2>{lists}</nav>\n')
+        elif not content.faq:
+            parts.append(pages.state("inbox", t("content_empty"),
+                                     [t("content_empty_admin", folder="faq")] if viewer.role == "admin" else [],
+                                     level=2))
+        items = []
+        for d in found:
+            opened = " open" if terms or d.id == wanted else ""
+            href = link(FAQ_PATH, {"open": d.id}, "q-" + d.id)
+            items.append(f'<details class="q" id="q-{esc(d.id)}"{opened}><summary>{icon("question")}<h2>{esc(d.title)}</h2></summary>'
+                         f'<div class="answer">{self.md(d)}<p class="meta"><a href="{href}" data-copy-link="{href}" '
+                         f'data-copy-label="{esc(t("faq_copy_link", title=d.title))}">{esc(t("faq_link"))}</a></p>'
+                         "</div></details>\n")
+        parts.append(f'<div class="qa">{"".join(items)}</div>\n' if items else "")
+        helper = next((d for d in content.onboarding if d.id == "get-help"), None)
+        parts.append(f'<section class="card stuck" id="{HELP_ID}" aria-labelledby="help-h"><h2 id="help-h">'
+                     f'{esc(t("faq_still_stuck"))}</h2>'
+                     + (self.md(helper) if helper is not None else pages.paragraphs(t("faq_still_stuck_none")))
+                     + "</section>\n")
+        return await self.render(request, 200, viewer, FAQ_PATH, title, "".join(parts))
 
+    # ---------- news ----------
     async def news_entries(self, content: Content) -> list[dict]:
         """News from the index (new and updated artifacts) and the posts from the content repository, newest first.
         The index part is left out when the store is down."""
-        entries: list[dict] = [{"date": d.date or "", "post": d} for d in content.news]
+        entries: list[dict] = [{"date": d.date or "", "sort": d.date or "", "post": d} for d in content.news]
         try:
             rows = await self.store("news", NEWS_DAYS, NEWS_MAX)
         except StoreDown:
             rows = []
         for row in rows:  # type: ignore[attr-defined]
-            if isinstance(row, dict):
-                entries.append({"date": _when(row.get("at"))[:10], "at": _when(row.get("at")), "row": row})
-        entries.sort(key=lambda e: e.get("at") or e["date"], reverse=True)
+            if isinstance(row, dict) and isinstance(row.get("at"), str):
+                at = str(row["at"])
+                moment = pages.moment_of(at)
+                day = moment.date().isoformat() if moment is not None else at[:10]
+                entries.append({"date": day, "sort": moment.isoformat() if moment else at, "at": at, "row": row})
+        entries.sort(key=lambda e: e["sort"], reverse=True)
         return entries
 
     def item_link(self, row: Mapping[str, object]) -> str:
         return link(ITEM_PATH, {"repo": row.get("repo") or "", "kind": row.get("kind") or "", "path": row.get("path") or ""})
 
-    def news_card(self, entry: dict, short: bool = False) -> str:
+    def news_item(self, entry: dict, short: bool = False) -> str:
+        """One entry of a feed, an <li> with an h3."""
         if "post" in entry:
             doc: Doc = entry["post"]
             text = "" if short else self.md(doc)
-            return (f'<article class="card"><h3>{esc(doc.title)}</h3><p class="meta">{esc(t("news_post"))}, '
-                    f"{esc(doc.date or '')}</p>\n{text}</article>\n")
+            target = link(NEWS_PATH, fragment="post-" + doc.id)
+            head = f'<a href="{target}">{esc(doc.title)}</a>' if short else esc(doc.title)
+            return (f'<li id="post-{esc(doc.id)}"><span class="ic">{icon("news")}</span><div><h3>{head}</h3>'
+                    f'<p class="meta">{esc(t("news_post"))} · {when(doc.date)}</p>{text}</div></li>\n')
         row = entry["row"]
         clean = results.sanitize_hit(row)
-        label = t("news_new" if row.get("event") == "new" else "news_updated", kind=_kind(clean["kind"]))
+        label = t("news_new" if row.get("event") == "new" else "news_updated", kind=_kind(clean["kind"], "kind_lc"))
+        owners = f' · {esc(t("news_owned_by", owners=", ".join(clean["owners"])))}' if clean["owners"] else ""
         summary = "" if short or not clean["summary"] else f"<p>{esc(clean['summary'])}</p>"
-        return (f'<article class="card"><h3><a href="{self.item_link(row)}">{esc(clean["name"])}</a></h3>'
-                f'<p class="meta">{esc(label)}, {esc(entry.get("at") or entry["date"])}</p>{summary}</article>\n')
+        ico = clean["kind"] if clean["kind"] in KINDS else "doc"
+        return (f'<li><span class="ic">{icon(ico)}</span><div><h3><a href="{self.item_link(row)}">{esc(clean["name"])}'
+                f'</a></h3><p class="meta">{esc(label)} · {when(entry["at"])}{owners}</p>{summary}</div></li>\n')
 
     async def news(self, request: Request, viewer: Viewer) -> Response:
         title = t("news_title")
         try:
             content = await self.content()
         except ContentUnavailable:
-            return self.unavailable(viewer, NEWS_PATH, title, "content_unavailable")
+            return await self.unavailable(request, viewer, NEWS_PATH, "content_unavailable")
+        show = request.query_params.get("show") or ""
+        show = show if show in ("posts", "index") else ""
         entries = await self.news_entries(content)
-        body = "".join(self.news_card(e) for e in entries) or pages.paragraphs(t("news_none", days=NEWS_DAYS))
-        return self.html(200, viewer, NEWS_PATH, title, body)
+        if show:
+            entries = [e for e in entries if ("post" in e) == (show == "posts")]
+        filters = "".join(
+            f'<li><a href="{link(NEWS_PATH, {"show": value} if value else None)}"'
+            f'{" aria-current=\"true\"" if value == show else ""}>{esc(t(key))}</a></li>'
+            for value, key in (("", "news_filter_all"), ("posts", "news_filter_posts"), ("index", "news_filter_index")))
+        parts = [pages.pagehead(title, pages.paragraphs(t("news_intro", days=NEWS_DAYS), cls="lede")),
+                 f'<nav class="filters" aria-label="{esc(t("news_filter"))}"><ul>{filters}</ul></nav>\n']
+        if not entries:
+            parts.append(pages.state("inbox", t("news_none_title"), [t("news_none", days=NEWS_DAYS)], level=2))
+        days: dict[str, list[dict]] = {}
+        for e in entries:
+            days.setdefault(e["date"], []).append(e)
+        for day, group in days.items():
+            parts.append(f'<section aria-labelledby="day-{esc(day)}"><h2 class="day" id="day-{esc(day)}">{when(day)}</h2>'
+                         f'<ul class="feed">{"".join(self.news_item(e) for e in group)}</ul></section>\n')
+        return await self.render(request, 200, viewer, NEWS_PATH, title, "".join(parts))
+
+    # ---------- skills and tools ----------
+    def result(self, raw: Mapping[str, object], best: bool = False, tag: str = "h3") -> str:
+        h = results.sanitize_hit(dict(raw))
+        ico = h["kind"] if h["kind"] in KINDS else "doc"
+        owners = ", ".join(h["owners"])
+        initials = f'<span class="initials" aria-hidden="true">{esc(_initials(h["owners"][0]))}</span>' if owners \
+            else '<span class="initials none" aria-hidden="true">?</span>'
+        ask = esc(t("item_ask", owners=owners)) if owners else esc(t("item_owners_unknown"))
+        facts = []
+        ago = pages.age(h.get("last_commit"))
+        if ago:
+            facts.append(fmt("item_last_change", {"age": pages.ago(h.get("last_commit"))}))
+        if h["also_in"]:
+            facts.append(esc(plural("item_also_in", len(h["also_in"]))))
+        facts.append(esc(h["repo"]))
+        tags = chip(_kind(h["kind"]), "line", ico) + (" " + chip(t("catalog_best"), "sun") if best else "")
+        return (f'<li class="result{" best" if best else ""}"><{tag}><a href="{self.item_link(raw)}">{esc(h["name"])}</a></{tag}>'
+                f'<p class="tags">{tags}</p>' + (f"<p>{esc(h['summary'])}</p>" if h["summary"] else "")
+                + f'<p class="ask">{initials}{ask}</p><p class="meta">{" · ".join(facts)}</p></li>\n')
 
     async def catalog(self, request: Request, viewer: Viewer) -> Response:
-        title = t("catalog_title")
         query = " ".join((request.query_params.get("q") or "").split())[:QUERY_MAX]
         kind = request.query_params.get("kind") or ""
         kind = kind if kind in KINDS else ""
@@ -769,13 +1141,22 @@ class Portal:
         number = int(raw_page) if raw_page.isascii() and raw_page.isdigit() and 0 < len(raw_page) < 5 else 1
         number = max(1, min(number, SEARCH_PAGES if query else BROWSE_PAGES))
         kinds = [kind] if kind else None
-        options = "".join(f'<option value="{esc(k)}"{" selected" if k == kind else ""}>{esc(_kind(k))}</option>'
-                          for k in KINDS)
-        form = (f'<form class="search" method="get" action="{esc(CATALOG_PATH)}" role="search">'
-                f'<label>{esc(t("catalog_search"))}<input type="search" name="q" value="{esc(query)}" '
-                f'maxlength="{QUERY_MAX}"></label>'
-                f'<label>{esc(t("catalog_kind"))}<select name="kind"><option value="">{esc(t("catalog_all_kinds"))}'
-                f'</option>{options}</select></label><button type="submit">{esc(t("catalog_button"))}</button></form>\n')
+        if query:
+            title = t("catalog_title_results", query=query, page=number)
+        else:
+            title = t("catalog_title") if number == 1 else t("catalog_title_page", page=number)
+        hidden = f'<input type="hidden" name="kind" value="{esc(kind)}">' if kind else ""
+        form = (f'<search class="find"><form method="get" action="{esc(CATALOG_PATH)}">'
+                f'<label for="catalog-q">{esc(t("catalog_search"))}</label><div class="bigsearch">{icon("search")}'
+                f'<input type="search" id="catalog-q" name="q" value="{esc(query)}" maxlength="{QUERY_MAX}">{hidden}'
+                f'<button class="btn" type="submit">{esc(t("catalog_button"))}</button></div></form></search>\n')
+        base = {"q": query} if query else {}
+        chips = [(t("catalog_all_kinds"), link(CATALOG_PATH, base or None), kind == "")]
+        chips += [(_kind(k, "kinds"), link(CATALOG_PATH, {**base, "kind": k}), kind == k) for k in KINDS]
+        filters = (f'<nav class="filters" aria-label="{esc(t("catalog_kind"))}"><ul>'
+                   + "".join(f'<li><a href="{href}"{" aria-current=\"true\"" if on else ""}>{esc(text)}</a></li>'
+                             for text, href, on in chips) + "</ul></nav>\n")
+        head = pages.pagehead(t("catalog_title"), pages.paragraphs(t("catalog_intro"), cls="lede")) + form + filters
         try:
             if query:
                 if self._search_gate is None:
@@ -784,8 +1165,12 @@ class Portal:
                     await self._search_gate.acquire()
                 if waiting.cancelled_caught:
                     log.info("portal: a search waited %s seconds for its turn; answered 429", SEARCH_WAIT_SECONDS)
-                    return self.html(429, viewer, CATALOG_PATH, title, form + pages.paragraphs(t("catalog_busy")),
-                                     {"Retry-After": "5"})
+                    again = f'<a class="btn" href="{link(CATALOG_PATH, {**base, **({"kind": kind} if kind else {})})}">' \
+                            f'{esc(t("try_again"))}</a>'
+                    return await self.render(request, 429, viewer, CATALOG_PATH, t("catalog_busy_title"),
+                                             head + pages.state("clock", t("catalog_busy_title"), [t("catalog_busy")],
+                                                                again, level=2),
+                                             {"Retry-After": "5"}, search=False)
                 try:
                     found = await self.store("find", query, number * PAGE_SIZE + 1, kinds)
                 finally:
@@ -793,39 +1178,55 @@ class Portal:
             else:
                 found = await self.store("browse", kinds, (number - 1) * PAGE_SIZE, PAGE_SIZE + 1)
         except StoreDown:
-            return self.html(503, viewer, CATALOG_PATH, title, form + pages.paragraphs(t("catalog_unavailable")))
+            still = "".join(f'<li><a href="{esc(p)}">{esc(t(k))}</a></li>'
+                            for p, k in ((GUIDELINES_PATH, "nav_guidelines"), (START_PATH, "nav_start"),
+                                         (FAQ_PATH, "nav_faq")))
+            extra = (f'<h3>{esc(t("catalog_still_work"))}</h3><p>{esc(t("catalog_still_work_text"))}</p>'
+                     f"<ul>{still}</ul>")
+            return await self.render(request, 503, viewer, CATALOG_PATH, t("catalog_unavailable_title"),
+                                     head + pages.state("alert", t("catalog_unavailable_title"),
+                                                        [t("catalog_unavailable")], err=True, level=2, extra=extra),
+                                     search=False)
         hits = list(found)  # type: ignore[call-overload]
+        capped = False
         if query:
             more = len(hits) > number * PAGE_SIZE and number < SEARCH_PAGES
+            capped = len(hits) > number * PAGE_SIZE and number == SEARCH_PAGES
             hits = hits[(number - 1) * PAGE_SIZE: number * PAGE_SIZE]
         else:
             more = len(hits) > PAGE_SIZE and number < BROWSE_PAGES
             hits = hits[:PAGE_SIZE]
-        cards = []
-        for raw in hits:
-            h = results.sanitize_hit(raw)
-            owners = ", ".join(h["owners"]) or t("item_owners_unknown")
-            repo = f'<a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(h["repo"])}</a>' \
-                if h["web_url"] else esc(h["repo"])
-            cards.append(f'<article class="card"><h3><a href="{self.item_link(raw)}">{esc(h["name"])}</a> '
-                         f'<span class="kind">{esc(_kind(h["kind"]))}</span></h3>'
-                         + (f"<p>{esc(h['summary'])}</p>" if h["summary"] else "")
-                         + f'<p class="meta">{esc(t("item_owners"))}: {esc(owners)}. {esc(t("item_repository"))}: {repo}</p>'
-                         "</article>\n")
-        body = [form, f"<h2>{esc(t('catalog_results'))}</h2>\n" if query else ""]
-        body.append("".join(cards) or pages.paragraphs(t("catalog_none")))
+        heading = t("catalog_results_for", query=query) if query else t("catalog_browse")
+        body = [head, f'<h2 class="sec">{esc(heading)}</h2>\n']
+        if hits:
+            tag = "ol" if query else "ul"
+            items = "".join(self.result(raw, best=bool(query) and number == 1 and i == 0) for i, raw in enumerate(hits))
+            body.append(f'<{tag} class="results">{items}</{tag}>\n')
+        elif query and kind:
+            body.append(pages.state("search", t("catalog_none_kind", query=query, kinds=_kind(kind, "kinds")), [],
+                                    f'<a class="btn" href="{link(CATALOG_PATH, base)}">{esc(t("catalog_all_kinds_link"))}</a>',
+                                    level=3))
+        elif query:
+            tips = f'<a class="btn soft" href="{esc(CATALOG_PATH)}">{esc(t("catalog_tip_browse"))}</a>'
+            body.append(pages.state("search", t("catalog_none_query", query=query), [t("catalog_tip_words")], tips,
+                                    level=3))
+        else:
+            body.append(pages.state("inbox", t("catalog_empty_kind") if kind else t("catalog_empty"), [], level=3))
+        if capped:
+            body.append(pages.paragraphs(t("catalog_cap", count=SEARCH_PAGES * PAGE_SIZE), cls="meta"))
         pager = []
         params = {k: v for k, v in (("q", query), ("kind", kind)) if v}
         if number > 1:
-            pager.append(f'<a href="{link(CATALOG_PATH, {**params, "page": number - 1})}" rel="prev">'
+            pager.append(f'<a class="btn soft sm" href="{link(CATALOG_PATH, {**params, "page": number - 1})}" rel="prev">'
                          f'{esc(t("catalog_previous"))}</a>')
+        if pager or more:
+            pager.append(f'<span class="meta" aria-current="page">{esc(t("catalog_page", page=number))}</span>')
         if more:
-            pager.append(f'<a href="{link(CATALOG_PATH, {**params, "page": number + 1})}" rel="next">'
+            pager.append(f'<a class="btn soft sm" href="{link(CATALOG_PATH, {**params, "page": number + 1})}" rel="next">'
                          f'{esc(t("catalog_next"))}</a>')
         if pager:
-            body.append(f'<nav class="pager" aria-label="{esc(t("catalog_pages"))}">{"".join(pager)}'
-                        f'<span class="meta">{esc(t("catalog_page", page=number))}</span></nav>\n')
-        return self.html(200, viewer, CATALOG_PATH, title, "".join(body))
+            body.append(f'<nav class="pager" aria-label="{esc(t("catalog_pages"))}">{"".join(pager)}</nav>\n')
+        return await self.render(request, 200, viewer, CATALOG_PATH, title, "".join(body), search=False)
 
     def shared_key(self) -> str | None:
         """The index key of the shared skills repository (host/owner/name, lower case), or None without sharing."""
@@ -833,62 +1234,101 @@ class Portal:
             return None
         return f"{urllib.parse.urlparse(self.share_target.base_url).netloc}/{self.share_target.repo}".lower()
 
+    async def item_gone(self, request: Request, viewer: Viewer) -> Response:
+        title = t("item_gone_title")
+        back = f'<a class="btn" href="{esc(CATALOG_PATH)}">{esc(t("catalog_title"))}</a>'
+        return await self.render(request, 404, viewer, CATALOG_PATH, title,
+                                 pages.state("search", title, [t("item_gone")], back))
+
     async def item(self, request: Request, viewer: Viewer) -> Response:
-        title = t("catalog_title")
         repo, kind, path = (request.query_params.get(k) or "" for k in ("repo", "kind", "path"))
         if kind not in KINDS or not repo or not path or len(repo) > KEY_MAX or len(path) > KEY_MAX:
-            return self.html(404, viewer, CATALOG_PATH, title, pages.paragraphs(t("item_gone")))
+            return await self.item_gone(request, viewer)
         try:
             row = await self.store("artifact", repo, kind, path)
         except StoreDown:
-            return self.html(503, viewer, CATALOG_PATH, title, pages.paragraphs(t("catalog_unavailable")))
+            return await self.unavailable(request, viewer, CATALOG_PATH, "catalog_unavailable")
         if not isinstance(row, dict):
-            return self.html(404, viewer, CATALOG_PATH, title, pages.paragraphs(t("item_gone")))
+            return await self.item_gone(request, viewer)
         h = results.sanitize_hit(row)
-        rows = [(t("item_kind"), esc(_kind(h["kind"])))]
-        if h["summary"]:
-            rows.append((t("item_summary"), esc(h["summary"])))
-        rows.append((t("item_owners"), esc(", ".join(h["owners"]) or t("item_owners_unknown"))))
-        if h["version"]:
-            rows.append((t("item_version"), esc(h["version"])))
-        rows.append((t("item_repository"), esc(h["repo"])))
-        rows.append((t("item_path"), f"<code>{esc(h['path'])}</code>"))
+        ico = h["kind"] if h["kind"] in KINDS else "doc"
+        owners = ", ".join(h["owners"])
+        self_link = self.item_link(row)
+        parts = [pages.breadcrumb([(t("catalog_title"), esc(CATALOG_PATH)), (h["name"], None)])]
+        if owners:
+            source = t("item_owner_source") if row.get("owner_source") == "codeowners" else t("item_owner_repo")
+            ask = (f'<div class="askowner"><span class="initials" aria-hidden="true">{esc(_initials(h["owners"][0]))}'
+                   f'</span><div><p><strong>{esc(t("item_ask", owners=owners))}</strong> '
+                   f'<span class="meta">({esc(source)})</span></p><p class="meta">{esc(t("item_ask_hint"))}</p></div></div>')
+        else:
+            ask = (f'<div class="askowner"><span class="initials none" aria-hidden="true">?</span><div><p>'
+                   f'{esc(t("item_owners_unknown"))}</p></div></div>')
+        actions = ""
         if h["web_url"]:
-            rows.append(("", f'<a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(t("item_open"))}</a>'))
-        parts = [pages.definition_list(rows)]
+            actions = (f'<a class="btn" href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{icon("external")}'
+                       f'{esc(t("item_open"))}</a>')
+        parts.append(f'<div class="itemhero"><p class="tags">{chip(_kind(h["kind"]), "line", ico)}</p>'
+                     f'<h1>{esc(h["name"] or t("catalog_title"))}</h1>'
+                     + (f'<p class="lede">{esc(h["summary"])}</p>' if h["summary"] else "")
+                     + f'{ask}<div class="actions" data-copy-link="{self_link}" data-copy-label="{esc(t("copy_link"))}">'
+                     f"{actions}</div></div>\n")
+        use = [f'<p>{esc(t("item_use_agent"))} <a href="{esc(CONNECT_PATH)}">{esc(t("item_use_connect"))}</a></p>']
+        if h["web_url"]:
+            use.append(f'<p><a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(t("item_use_repo"))}</a></p>')
+        parts.append(f'<section aria-labelledby="use-h"><h2 id="use-h">{esc(t("item_use"))}</h2>{"".join(use)}</section>\n')
+        facts = [(t("item_owners"), esc(owners or t("item_owners_unknown")))]
+        ago = pages.age(h.get("last_commit"))
+        if ago:
+            facts.append((t("item_last_change_label"), f'{esc(ago)} ({when(h.get("last_commit"), short=True)})'))
+        if h["version"]:
+            facts.append((t("item_version"), esc(h["version"])))
+        facts.append((t("item_repository"), esc(h["repo"])))
+        facts.append((t("item_path"), f'<code class="mono">{esc(h["path"])}</code>'))
+        parts.append(f'<section aria-labelledby="facts-h"><h2 id="facts-h">{esc(t("item_details"))}</h2><dl class="facts">'
+                     + "".join(f"<dt>{esc(k)}</dt><dd>{v}</dd>" for k, v in facts) + "</dl></section>\n")
         if kind in ("skill", "mcp") and self.shared is not None and str(row.get("repo") or "").lower() == self.shared_key():
             parts.append(f"<h2>{esc(t('item_text'))}</h2>\n")
             name = posixpath.basename(str(row.get("path") or "").rstrip("/"))
             found = await run_in_threadpool(self.shared.get, kind, name, str(row.get("commit_sha") or ""))
             if found is None:
-                parts.append(pages.paragraphs(t("item_text_unavailable"), cls="warn"))
+                parts.append(pages.paragraphs(t("item_text_unavailable"), cls="error"))
             else:
                 text, html = found
-                parts.append(pages.paragraphs(t("item_text_note"), cls="meta"))
-                parts.append(f'<div class="md">{html}</div>\n')
-                parts.append(f'<details><summary>{esc(t("item_text_exact"))}</summary>'
-                             f'<pre class="exact">{esc(text)}</pre></details>\n')
-        return self.html(200, viewer, CATALOG_PATH, h["name"] or title, "".join(parts))
+                parts.append(f'<p class="quote-note">{icon("info")}{esc(t("item_text_note"))}</p>\n')
+                parts.append(f'<div class="md card">{html}</div>\n')
+                parts.append(f'<details class="raw"><summary>{esc(t("item_text_exact"))}</summary>'
+                             f'<div class="table-wrap code" role="region" tabindex="0" aria-label="{esc(t("item_text_exact"))}">'
+                             f'<pre class="exact" data-copy="{esc(t("copy_text"))}">{esc(text)}</pre></div></details>\n')
+        return await self.render(request, 200, viewer, CATALOG_PATH, h["name"] or t("catalog_title"), "".join(parts))
 
     # ---------- changes ----------
     def page_refusal(self, request: Request) -> JSONResponse | None:
-        """403 unless the one Origin header is the public URL, 415 unless the body says it is JSON (the admin page's
-        rule): a form or link on another site cannot use the cookie, even where SameSite does not hold."""
-        if _single(request, "origin") != self.cfg.public_url:
+        """403 unless the one Origin header is the public URL and a Sec-Fetch-Site header, if any, says same-origin;
+        415 unless the body says it is JSON or an HTML form. A form or a script on another site cannot use the cookie,
+        even where SameSite does not hold: its Origin is its own site (or "null")."""
+        sites = request.headers.getlist("sec-fetch-site")
+        if _single(request, "origin") != self.cfg.public_url or (sites and sites != ["same-origin"]):
             return JSONResponse({"error": "this request must come from the portal"}, 403, headers=JSON_HEADERS)
-        content_type = (_single(request, "content-type") or "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            return JSONResponse({"error": "Content-Type must be application/json"}, 415, headers=JSON_HEADERS)
+        if _content_type(request) not in (JSON_TYPE, FORM_TYPE):
+            return JSONResponse({"error": "Content-Type must be application/json or a form"}, 415, headers=JSON_HEADERS)
         return None
 
     @staticmethod
-    async def small_json(request: Request) -> object:
-        """The JSON body of at most BODY_MAX bytes, or None."""
+    async def small_body(request: Request) -> object:
+        """The body of at most BODY_MAX bytes as a dict (JSON, or a form with each field once), or None."""
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > BODY_MAX:
                 return None
+        if _content_type(request) == FORM_TYPE:
+            try:
+                fields = urllib.parse.parse_qsl(body.decode("utf-8"), keep_blank_values=True,
+                                                strict_parsing=bool(body), max_num_fields=RETURN_FIELDS_MAX)
+            except (ValueError, UnicodeDecodeError):
+                return None
+            out = dict(fields)
+            return out if len(out) == len(fields) else None
         try:
             return json.loads(body) if body else {}
         except (ValueError, RecursionError):
@@ -898,24 +1338,43 @@ class Portal:
         refusal = self.page_refusal(request)
         if refusal is not None:
             return refusal
-        body = await self.small_json(request)
+        form = _content_type(request) == FORM_TYPE
+        body = await self.small_body(request)
         if not isinstance(body, dict) or set(body) != {"id", "version"} or not all(
                 isinstance(body[k], str) for k in ("id", "version")):
+            if form:
+                title = t("confirm_bad_title")
+                back = f'<a class="btn" href="{esc(GUIDELINES_PATH)}">{esc(t("guidelines_title"))}</a>'
+                return await self.render(request, 400, viewer, GUIDELINES_PATH, title,
+                                         pages.state("alert", title, [t("confirm_bad")], back, err=True))
             return JSONResponse({"error": 'send {"id": ..., "version": ...}'}, 400, headers=JSON_HEADERS)
         try:
             content = await self.content()
         except ContentUnavailable:
+            if form:
+                return await self.unavailable(request, viewer, GUIDELINES_PATH, "content_unavailable")
             return JSONResponse({"error": t("content_unavailable")}, 503, headers=JSON_HEADERS)
         doc = content.guideline(body["id"])
         if doc is None:
+            if form:
+                return await self.guideline_gone(request, viewer)
             return JSONResponse({"error": t("guideline_gone")}, 404, headers=JSON_HEADERS)
         if body["version"] != doc.version:
+            if form:
+                return await self.guideline_page(request, viewer, content, doc, error=t("guideline_changed_now"),
+                                                 status_code=409)
             return JSONResponse({"error": t("guideline_changed_now")}, 409, headers=JSON_HEADERS)
         try:
             at = await self.store("confirm_guideline", self.issuer, viewer.sub, viewer.name, doc.id, doc.version)
         except StoreDown:
+            if form:
+                return await self.guideline_page(request, viewer, content, doc, error=t("confirm_failed"),
+                                                 status_code=503)
             return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
         log.info("portal: guideline confirmed: guideline=%s version=%s", doc.id, doc.version[:12])
+        if form:  # back to the guideline, which now shows the confirmation (Post/Redirect/Get)
+            location = GUIDELINE_PATH + "?" + urllib.parse.urlencode({"id": doc.id, "confirmed": "1"})
+            return RedirectResponse(location, status_code=303, headers=JSON_HEADERS)
         return JSONResponse({"ok": True, "at": at}, headers=JSON_HEADERS)
 
     async def sign_in(self, request: Request, viewer: Viewer) -> Response:
@@ -926,7 +1385,10 @@ class Portal:
             started = await run_in_threadpool(login.start, "portal", back)
         except oidc_mod.OidcError as e:
             log.warning("oidc: sign-in could not start: %s", e)
-            return PlainTextResponse(f"{t('sign_in_failed')}\n", status_code=503, headers=SIGN_IN_HEADERS)
+            again = LOGIN_PATH + ("" if back == HOME_PATH else "?" + urllib.parse.urlencode({NEXT: back}))
+            action = f'<a class="btn" href="{esc(again)}">{esc(t("try_again"))}</a>'
+            return standalone(503, t("sign_in_failed_title"),
+                              pages.state("alert", t("sign_in_failed_title"), [t("sign_in_failed")], action, err=True))
         response = RedirectResponse(started.url, status_code=302, headers=SIGN_IN_HEADERS)
         response.set_cookie(login.login_cookie, started.cookie, max_age=oidc_mod.LOGIN_SECONDS, path="/",
                             secure=login.config.secure, httponly=True, samesite="lax")
@@ -940,29 +1402,126 @@ class Portal:
             return refusal
         if viewer.signed_in:
             log.info("oidc: signed out: %s=%s via=portal", viewer.role, viewer.sub)
-        response = Response(status_code=204, headers=JSON_HEADERS)
+        if _content_type(request) == FORM_TYPE:
+            response: Response = RedirectResponse(SIGNED_OUT_PATH, status_code=303, headers=JSON_HEADERS)
+        else:
+            response = Response(status_code=204, headers=JSON_HEADERS)
         secure = login.config.secure
         response.delete_cookie(login.member_cookie, path="/", secure=secure, httponly=True, samesite="lax")
         response.delete_cookie(login.session_cookie, path="/", secure=secure, httponly=True, samesite="strict")
         return response
 
+    async def signed_out(self, request: Request, viewer: Viewer) -> Response:
+        action = f'<a class="btn" href="{esc(LOGIN_PATH)}">{esc(t("signed_out_again"))}</a>'
+        return standalone(200, t("signed_out_title"),
+                          pages.state("door", t("signed_out_title"), [t("signed_out_body")], action))
+
     # ---------- administrators ----------
+    async def admin(self, request: Request, viewer: Viewer) -> Response:
+        title = t("admin_title")
+        cards = [(CONFIRMATIONS_PATH, "admin_confirmations", "users")]
+        if self.share_target is not None:
+            cards.append((ADMIN_PAGE_PATH, "admin_page", "key"))
+        hub = "".join(f'<li class="card"><span class="ill">{icon(ico)}</span><h2><a href="{esc(path)}">{esc(t(key))}'
+                      f'</a></h2><p>{esc(t(key + "_text"))}</p></li>' for path, key, ico in cards)
+        body = pages.pagehead(title, pages.paragraphs(t("admin_intro"), cls="lede")) + f'<ul class="hub">{hub}</ul>\n'
+        try:
+            content = await self.content()
+        except ContentUnavailable:
+            body += pages.paragraphs(t("content_unavailable"), cls="error")
+        else:
+            read = fmt("content_revision", {"when": when(content.read_at)}, revision=_revision_text(content.revision))
+            body += f'<p class="meta">{read}</p>\n'
+            if content.skipped:
+                body += pages.paragraphs(plural("content_skipped", len(content.skipped)), cls="meta")
+        return await self.render(request, 200, viewer, ADMIN_PATH, title, body)
+
+    async def people(self) -> list[dict] | None:
+        """The people who signed in through this server's identity provider; None when they cannot be read."""
+        try:
+            found = await self.store("list_people")
+        except StoreDown:
+            return None
+        return [p for p in found if isinstance(p, dict) and p.get("issuer") == self.issuer]  # type: ignore[attr-defined]
+
+    @staticmethod
+    def tally(doc: Doc, rows: list[dict], people: list[dict] | None) -> tuple[set[int], set[int], list[dict] | None]:
+        """Who confirmed the current version, who only an older one (person ids), and the people who signed in but
+        have not confirmed the current version (None without the list of people)."""
+        current = {r["person"] for r in rows if r["guideline"] == doc.id and r["version"] == doc.version}
+        older = {r["person"] for r in rows if r["guideline"] == doc.id} - current
+        missing = None if people is None else [p for p in people if p.get("id") not in current]
+        return current, older, missing
+
     async def confirmations(self, request: Request, viewer: Viewer) -> Response:
         title = t("confirmations_title")
         try:
-            rows = await self.store("confirmations", CONFIRMATIONS_MAX)
+            rows = list(await self.store("confirmations", CONFIRMATIONS_MAX))  # type: ignore[call-overload]
         except StoreDown:
-            return self.html(503, viewer, CONFIRMATIONS_PATH, title, pages.paragraphs(t("catalog_unavailable")))
-        body = pages.paragraphs(t("confirmations_intro"))
-        body += f'<p><a href="{esc(EXPORT_PATH)}">{esc(t("confirmations_export"))}</a></p>\n'
-        if not rows:
+            return await self.unavailable(request, viewer, CONFIRMATIONS_PATH, "catalog_unavailable")
+        try:
+            content = await self.content()
+            guidelines = content.guidelines
+        except ContentUnavailable:
+            guidelines = ()
+        by_id = {d.id: d for d in guidelines}
+        people = await self.people()
+        crumbs = pages.breadcrumb([(t("admin_title"), esc(ADMIN_PATH)), (title, None)])
+        missing_id = request.query_params.get("missing") or ""
+        only_id = request.query_params.get("guideline") or ""
+        downloads = (f'<p class="actions"><a class="btn soft sm" href="{esc(EXPORT_PATH)}">{esc(t("confirmations_export"))}</a> '
+                     f'<a class="btn soft sm" href="{esc(CSV_PATH)}">{esc(t("confirmations_export_csv"))}</a></p>')
+        if missing_id in by_id:
+            doc = by_id[missing_id]
+            current, older, missing = self.tally(doc, rows, people)
+            heading = t("confirmations_missing_title", title=doc.title)
+            body = crumbs + pages.pagehead(heading)
+            if missing is None:
+                body += pages.paragraphs(t("confirmations_people_unknown"), cls="error")
+            elif not missing:
+                body += pages.state("check", t("confirmations_missing_none"), [], level=2)
+            else:
+                cells = [(esc(p.get("name") or ""), esc(p.get("email") or ""), esc(p.get("subject") or ""),
+                          when(p.get("last_sign_in")), esc(t("version_older_only") if p.get("id") in older else ""))
+                         for p in missing]
+                body += pages.table([t("col_name"), t("col_email"), t("col_subject"), t("col_last_sign_in"),
+                                     t("col_older")], cells, heading, "missing")
+                body += (f'<p class="actions"><a class="btn soft sm" href="{link(CSV_PATH, {"missing": doc.id})}">'
+                         f'{esc(t("confirmations_export_csv"))}</a></p>')
+            body += f'<p><a href="{esc(CONFIRMATIONS_PATH)}">{esc(t("confirmations_all"))}</a></p>\n'
+            return await self.render(request, 200, viewer, CONFIRMATIONS_PATH, heading, body)
+        body = crumbs + pages.pagehead(title, pages.paragraphs(t("confirmations_intro"), cls="lede"), downloads)
+        if guidelines:
+            summary = []
+            for doc in guidelines:
+                current, older, missing = self.tally(doc, rows, people)
+                count = "—" if missing is None else str(len(missing))
+                missing_cell = (f'<a href="{link(CONFIRMATIONS_PATH, {"missing": doc.id})}">{esc(count)}</a>'
+                                if missing else esc(count))
+                summary.append((f'<a href="{link(CONFIRMATIONS_PATH, {"guideline": doc.id})}">{esc(doc.title)}</a>',
+                                esc(str(len(current))), esc(str(len(older))), missing_cell))
+            body += pages.table([t("col_guideline"), t("col_current"), t("col_older"), t("col_missing")], summary,
+                                t("confirmations_summary"), "summary")
+            if people is None:
+                body += pages.paragraphs(t("confirmations_people_unknown"), cls="meta")
+        shown = [r for r in rows if not only_id or r["guideline"] == only_id]
+        caption = t("confirmations_for", title=by_id[only_id].title) if only_id in by_id else t("confirmations_all_rows")
+        body += f'<h2 class="sec">{esc(caption)}</h2>\n'
+        if only_id:
+            body += f'<p><a href="{esc(CONFIRMATIONS_PATH)}">{esc(t("confirmations_all"))}</a></p>\n'
+        if not shown:
             body += pages.paragraphs(t("confirmations_none"))
         else:
-            cells = [(r["guideline"], r["version"][:12], r["name"], r["subject"], _when(r["at"]))  # type: ignore[index]
-                     for r in rows]  # type: ignore[attr-defined]
+            def version(r: dict) -> str:
+                doc = by_id.get(r["guideline"])
+                if doc is not None and r["version"] == doc.version:
+                    return esc(t("version_current"))
+                return esc(t("version_older", code=r["version"][:12]))
+            cells = [(esc(by_id[r["guideline"]].title if r["guideline"] in by_id else r["guideline"]), version(r),
+                      esc(r["name"]), esc(r["subject"]), when(r["at"])) for r in shown]
             body += pages.table([t("col_guideline"), t("col_version"), t("col_name"), t("col_subject"), t("col_when")],
-                                cells, t("confirmations_title"))
-        return self.html(200, viewer, CONFIRMATIONS_PATH, title, body)
+                                cells, caption, "rows")
+        return await self.render(request, 200, viewer, CONFIRMATIONS_PATH, title, body)
 
     async def export(self, request: Request, viewer: Viewer) -> Response:
         try:
@@ -973,3 +1532,45 @@ class Portal:
         log.info("portal: confirmations exported by %s (%d rows)", who, len(rows))  # type: ignore[arg-type]
         return JSONResponse({"confirmations": rows}, headers={
             **JSON_HEADERS, "Content-Disposition": 'attachment; filename="guideline-confirmations.json"'})
+
+    async def export_csv(self, request: Request, viewer: Viewer) -> Response:
+        """The confirmations as CSV for a spreadsheet; with ?missing=<guideline>, who has not confirmed its current
+        version. Cells that a spreadsheet would run as a formula are defused (_csv_cell)."""
+        try:
+            rows = list(await self.store("confirmations", CONFIRMATIONS_MAX))  # type: ignore[call-overload]
+        except StoreDown:
+            return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
+        try:
+            guidelines = (await self.content()).guidelines
+        except ContentUnavailable:
+            guidelines = ()
+        by_id = {d.id: d for d in guidelines}
+        out = io.StringIO()
+        writer = csv.writer(out)
+        missing_id = request.query_params.get("missing") or ""
+        if missing_id:
+            doc = by_id.get(missing_id)
+            if doc is None:
+                return JSONResponse({"error": t("guideline_gone")}, 404, headers=JSON_HEADERS)
+            people = await self.people()
+            if people is None:
+                return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
+            _, older, missing = self.tally(doc, rows, people)
+            writer.writerow(["guideline", "name", "email", "subject", "last_sign_in", "confirmed_older_version"])
+            for p in missing or []:
+                writer.writerow([_csv_cell(v) for v in (doc.id, p.get("name"), p.get("email"), p.get("subject"),
+                                                        p.get("last_sign_in"), "yes" if p.get("id") in older else "no")])
+            name, count = f"not-confirmed-{doc.id}.csv", len(missing or [])
+        else:
+            writer.writerow(["guideline", "version", "current_version", "name", "email", "subject", "at"])
+            for r in rows:
+                doc = by_id.get(r["guideline"])
+                current = "" if doc is None else ("yes" if r["version"] == doc.version else "no")
+                writer.writerow([_csv_cell(v) for v in (r["guideline"], r["version"], current, r["name"], r["email"],
+                                                        r["subject"], r["at"])])
+            name, count = "guideline-confirmations.csv", len(rows)
+        who = viewer.sub if viewer.role == "admin" else request.scope.get(self.agent_key)
+        log.info("portal: confirmations exported as CSV by %s (%d rows)", who, count)
+        return Response(out.getvalue(), media_type="text/csv; charset=utf-8", headers={
+            **JSON_HEADERS, "Content-Disposition": f'attachment; filename="{name}"'})
+
