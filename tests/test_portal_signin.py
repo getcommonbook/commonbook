@@ -133,6 +133,47 @@ def test_a_sign_in_never_returns_outside_the_portal_pages(folder, idp, hostile):
         assert r.status_code == 303 and r.headers["location"] == portal_app.HOME_PATH
 
 
+def _raw_get(client: TestClient, target: str) -> tuple[int, bytes]:
+    """A GET with exactly this request target, as uvicorn hands it on: the path percent-decoded, dot segments and
+    double slashes left as they are (an HTTP client would clean them up first)."""
+    sent: list[dict] = []
+    host = urllib.parse.urlsplit(PUBLIC).netloc
+
+    async def call() -> None:
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+                 "scheme": "https", "path": urllib.parse.unquote(target), "raw_path": target.encode(),
+                 "root_path": "", "query_string": b"", "headers": [(b"host", host.encode())],
+                 "client": ("127.0.0.1", 50000), "server": (host, 443)}
+
+        async def receive() -> dict:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        await client.app(scope, receive, send)
+
+    client.portal.call(call)  # type: ignore[union-attr]  # the running app's event loop, inside "with client"
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    return start["status"], b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+
+
+ODD_PATHS = {  # request target: what it must get without a token
+    "/portal/../admin/api/tokens": 404, "/portal/..%2fmcp": 404, "/portal/%2e%2e/mcp": 404, "/portal//faq": 404,
+    "/Portal": 401, "/portalx": 401, "//portal": 401,
+}
+
+
+@pytest.mark.parametrize("access", ["signed-in", "network"])
+def test_odd_paths_neither_pass_the_token_check_nor_reach_anything(folder, idp, access):
+    with _app(folder, idp, access, tokens=True) as client:
+        for target, expected in ODD_PATHS.items():
+            status, body = _raw_get(client, target)
+            assert status == expected, (target, status, body[:200])
+            assert body in (b"Not Found", b'{"error":"unauthorized"}'), (target, body[:200])  # no page, no data
+        assert _raw_get(client, portal_app.FAQ_PATH)[0] in (200, 303)  # the helper does reach the portal
+
+
 def test_a_return_target_is_rebuilt_from_its_parts():
     assert portal_app.return_target("/portal/faq?q=a b") == "/portal/faq?q=a+b"
     assert portal_app.return_target("/portal/catalog?q=%0d%0aSet-Cookie:x") == "/portal/catalog?q=%0D%0ASet-Cookie%3Ax"

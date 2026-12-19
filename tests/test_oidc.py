@@ -741,6 +741,11 @@ def test_the_redirect_uri_never_comes_from_the_host_header(gitea, idp):
 
 
 # ---------- the session ----------
+def tampered(mac: str) -> str:
+    """The MAC with its last character replaced by another one: always different from the real one."""
+    return mac[:-1] + ("B" if mac[-1] != "B" else "C")
+
+
 def _signed_in(gitea, idp, **env) -> TestClient:
     client = _client(gitea, idp, **env)
     client.__enter__()
@@ -755,7 +760,7 @@ def test_a_tampered_or_expired_session_cookie(gitea, idp, monkeypatch):
         body, mac = cookie.split(".")
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
         other = base64.urlsafe_b64encode(json.dumps({**payload, "sub": "u-9"}).encode()).decode().rstrip("=")
-        for bad in (f"{other}.{mac}", f"{body}.{mac[:-2]}AA", body, "", "x" * 5000):
+        for bad in (f"{other}.{mac}", f"{body}.{tampered(mac)}", body, "", "x" * 5000):
             client.cookies.set("__Host-commonbook-admin", bad, domain="commonbook.example")
             assert client.get(oidc.ME_PATH).status_code == 401
             assert client.get(srv.ADMIN_API).status_code == 401

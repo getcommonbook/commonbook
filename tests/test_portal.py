@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
-from test_oidc import ADMIN, ALICE, PUBLIC, SECRET, USER, FakeIdP, _env
+from test_oidc import ADMIN, ALICE, PUBLIC, SECRET, USER, FakeIdP, _env, tampered
 from test_share import SKILL, FakeGitea
 
 from commonbook.db.store import ROLES
@@ -424,7 +424,7 @@ def test_a_member_cookie_cannot_be_forged_or_turned_into_an_admin(folder, idp):
         body, mac = cookie.split(".")
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
         forged = base64.urlsafe_b64encode(json.dumps({**payload, "p": "session"}).encode()).decode().rstrip("=")
-        for bad in (f"{forged}.{mac}", f"{body}.{mac[:-2]}AA", body, ""):
+        for bad in (f"{forged}.{mac}", f"{body}.{tampered(mac)}", body, ""):
             client.cookies.set("__Host-commonbook-member", bad, domain="commonbook.example")
             assert _signed_out(client)
 
