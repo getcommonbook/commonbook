@@ -20,14 +20,15 @@ import logging
 import os
 import posixpath
 import threading
+import time
 import urllib.parse
-
-import anyio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -42,7 +43,7 @@ from ..sources import share
 from ..sources.forges import check_url
 from . import pages
 from .content import Content, ContentCache, ContentUnavailable, DirSource, Doc, GiteaSource, Source
-from .markdown import render
+from .markdown import format_doc
 from .pages import Viewer, esc, link
 from .text import t
 
@@ -103,6 +104,13 @@ CONFIRMATIONS_MAX = 10000
 # and behind a reverse proxy every visitor has the proxy's address, so the bound is on the work, not per visitor.
 SEARCHES_AT_ONCE = 2
 SEARCH_WAIT_SECONDS = 5.0
+# The shared SKILL.md and MCP.md texts on the item page: read from the forge and formatted once per name and indexed
+# commit, then kept this long (a failure for SHARED_FAILED_SECONDS), at most SHARED_MAX of them. One read at a time; a
+# request that waits SHARED_WAIT_SECONDS for its turn shows the text as unavailable.
+SHARED_SECONDS = 300.0
+SHARED_FAILED_SECONDS = 30.0
+SHARED_MAX = 128
+SHARED_WAIT_SECONDS = 5.0
 MEMBER_ROLE = "member"  # the role in db.store.ROLES that lets a person into the portal; a test keeps them in step
 
 PAGE_HEADERS = {"Content-Security-Policy": pages.csp(), "X-Content-Type-Options": "nosniff",
@@ -310,6 +318,61 @@ def _single(request: Request, name: str) -> str | None:
     return values[0] if len(values) == 1 else None
 
 
+def _monotonic() -> float:  # a seam for tests
+    return time.monotonic()
+
+
+class SharedTexts:
+    """SHARED_* above. get() runs in a worker thread; it returns (the exact text, its HTML), or None when the text
+    cannot be shown now."""
+
+    def __init__(self, target: share.Target):
+        self.target = target
+        self._entries: OrderedDict[tuple[str, str, str], tuple[float, tuple[str, str] | None]] = OrderedDict()
+        self._entries_lock = threading.Lock()
+        self._reading = threading.Lock()
+
+    def _cached(self, key: tuple[str, str, str]) -> tuple[bool, tuple[str, str] | None]:
+        with self._entries_lock:
+            entry = self._entries.get(key)
+            if entry is None or _monotonic() > entry[0]:
+                return False, None
+            self._entries.move_to_end(key)
+            return True, entry[1]
+
+    def get(self, kind: str, name: str, commit: str) -> tuple[str, str] | None:
+        key = (kind, name, commit)
+        hit, value = self._cached(key)
+        if hit:
+            return value
+        if not self._reading.acquire(timeout=SHARED_WAIT_SECONDS):
+            return None
+        try:
+            hit, value = self._cached(key)  # read by the request this one waited for
+            if hit:
+                return value
+            try:
+                text = share.shared(self.target, kind, name)
+            except (share.ShareError, OSError, ValueError) as e:  # urllib's errors are OSErrors
+                why = str(e) if isinstance(e, share.ShareError) else type(e).__name__  # a ShareError says nothing secret
+                log.info("portal: no shared text for %s %s: %s", kind, name, why)
+                value, seconds = None, SHARED_FAILED_SECONDS
+            else:
+                _, body = _frontmatter(text)
+                html, how = format_doc(body, 3)
+                if how != "markdown":
+                    log.warning("portal: the shared text of %s %s is shown as plain text: %s", kind, name, how)
+                value, seconds = (text, html), SHARED_SECONDS
+            with self._entries_lock:
+                self._entries[key] = (_monotonic() + seconds, value)
+                self._entries.move_to_end(key)
+                while len(self._entries) > SHARED_MAX:
+                    self._entries.popitem(last=False)
+            return value
+        finally:
+            self._reading.release()
+
+
 class Portal:
     """The portal's routes on one server. `agent_key` is where BearerAuth puts a token's name in the ASGI scope."""
 
@@ -317,11 +380,12 @@ class Portal:
                  share_target: share.Target | None, admins: frozenset[str], agent_key: str,
                  accounts: accounts_mod.Accounts | None = None):
         self.cfg = cfg
-        self.cache = ContentCache(cfg.source, cfg.cache_seconds)
+        self.cache = ContentCache(cfg.source, cfg.cache_seconds, self.fill)
         self.get_store = get_store
         self.login = login
         self.issuer = login.config.issuer if login is not None else ""  # confirming needs sign-in, so a login
         self.share_target = share_target
+        self.shared = SharedTexts(share_target) if share_target is not None else None
         self.admins = admins
         self.agent_key = agent_key
         self.accounts = accounts  # checks sessions that rest on the admin role
@@ -449,8 +513,10 @@ class Portal:
         """The connect placeholders: what the server knows about itself, never a token."""
         return body.replace("{{mcp_url}}", self.cfg.mcp_url).replace("{{public_url}}", self.cfg.public_url)
 
-    def md(self, doc: Doc, top: int = 2) -> str:
-        return f'<div class="md">{render(self.fill(doc.body), top)}</div>\n'
+    @staticmethod
+    def md(doc: Doc) -> str:
+        """A text's HTML, made when the content was read (content.parse)."""
+        return f'<div class="md">{doc.html}</div>\n'
 
     async def statuses(self, viewer: Viewer, guidelines: tuple[Doc, ...]) -> dict[str, tuple[str, str]] | None:
         """Per guideline id: (status, when) for a signed-in viewer, status "confirmed", "changed" or "open"; None for
@@ -508,7 +574,7 @@ class Portal:
             return self.unavailable(viewer, START_PATH, title, "content_unavailable")
         if not content.onboarding:
             return self.html(200, viewer, START_PATH, title, pages.paragraphs(t("content_empty")))
-        steps = "".join(f"<li><h2>{esc(d.title)}</h2>\n{self.md(d, 3)}</li>\n" for d in content.onboarding)
+        steps = "".join(f"<li><h2>{esc(d.title)}</h2>\n{self.md(d)}</li>\n" for d in content.onboarding)
         body = pages.paragraphs(t("start_intro")) + f'<ol class="steps">\n{steps}</ol>\n'
         return self.html(200, viewer, START_PATH, title, body)
 
@@ -520,7 +586,7 @@ class Portal:
             return self.unavailable(viewer, CONNECT_PATH, title, "content_unavailable")
         body = [pages.paragraphs(t("connect_intro")),
                 pages.definition_list([(t("connect_server"), f"<code>{esc(self.cfg.mcp_url)}</code>")])]
-        body += [f'<section class="card"><h2>{esc(d.title)}</h2>\n{self.md(d, 3)}</section>\n' for d in content.connect]
+        body += [f'<section class="card"><h2>{esc(d.title)}</h2>\n{self.md(d)}</section>\n' for d in content.connect]
         if not content.connect:
             body.append(pages.paragraphs(t("content_empty")))
         return self.html(200, viewer, CONNECT_PATH, title, "".join(body))
@@ -596,7 +662,7 @@ class Portal:
                 f'<label>{esc(t("faq_search"))}<input type="search" name="q" value="{esc(query)}" maxlength="{QUERY_MAX}">'
                 f'</label><button type="submit">{esc(t("faq_search_button"))}</button></form>\n')
         opened = " open" if terms else ""
-        items = "".join(f"<details{opened} class=\"card\"><summary>{esc(d.title)}</summary>\n{self.md(d, 2)}</details>\n"
+        items = "".join(f"<details{opened} class=\"card\"><summary>{esc(d.title)}</summary>\n{self.md(d)}</details>\n"
                         for d in found)
         return self.html(200, viewer, FAQ_PATH, title, form + (items or pages.paragraphs(t("faq_none"))))
 
@@ -620,7 +686,7 @@ class Portal:
     def news_card(self, entry: dict, short: bool = False) -> str:
         if "post" in entry:
             doc: Doc = entry["post"]
-            text = "" if short else self.md(doc, 4)
+            text = "" if short else self.md(doc)
             return (f'<article class="card"><h3>{esc(doc.title)}</h3><p class="meta">{esc(t("news_post"))}, '
                     f"{esc(doc.date or '')}</p>\n{text}</article>\n")
         row = entry["row"]
@@ -736,19 +802,16 @@ class Portal:
         if h["web_url"]:
             rows.append(("", f'<a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(t("item_open"))}</a>'))
         parts = [pages.definition_list(rows)]
-        if kind in ("skill", "mcp") and str(row.get("repo") or "").lower() == self.shared_key():
+        if kind in ("skill", "mcp") and self.shared is not None and str(row.get("repo") or "").lower() == self.shared_key():
             parts.append(f"<h2>{esc(t('item_text'))}</h2>\n")
             name = posixpath.basename(str(row.get("path") or "").rstrip("/"))
-            try:
-                text = await run_in_threadpool(share.shared, self.share_target, kind, name)
-            except (share.ShareError, OSError, ValueError) as e:  # urllib's errors are OSErrors
-                why = str(e) if isinstance(e, share.ShareError) else type(e).__name__  # a ShareError says nothing secret
-                log.info("portal: no shared text for %s %s: %s", kind, name, why)
+            found = await run_in_threadpool(self.shared.get, kind, name, str(row.get("commit_sha") or ""))
+            if found is None:
                 parts.append(pages.paragraphs(t("item_text_unavailable"), cls="warn"))
             else:
-                _, body = _frontmatter(text)
+                text, html = found
                 parts.append(pages.paragraphs(t("item_text_note"), cls="meta"))
-                parts.append(f'<div class="md">{render(body, 3)}</div>\n')
+                parts.append(f'<div class="md">{html}</div>\n')
                 parts.append(f'<details><summary>{esc(t("item_text_exact"))}</summary>'
                              f'<pre class="exact">{esc(text)}</pre></details>\n')
         return self.html(200, viewer, CATALOG_PATH, h["name"] or title, "".join(parts))

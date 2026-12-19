@@ -123,6 +123,7 @@ TEXT: dict[str, str] = {
     "content_unavailable": "The portal's content could not be read right now. Try again later.",
     "content_empty": "Nothing here yet.",
     "markdown_cut": "(The rest of this text is too long to show here.)",
+    "markdown_plain": "(This text is shown without its formatting: it is too long or too costly to format.)",
 }
 
 

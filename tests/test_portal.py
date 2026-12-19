@@ -569,6 +569,61 @@ def test_a_search_waits_for_its_turn_and_then_gets_a_429(folder, monkeypatch):
         assert client.get(portal_app.CATALOG_PATH, params={"q": "again"}).status_code == 200
 
 
+SLOW = "![" * 15000  # 30,000 characters: formatted, at about 0.4 s to 0.8 s each
+
+
+def test_costly_markdown_is_formatted_once_and_off_the_event_loop(tmp_path, caplog):
+    folder = _content(tmp_path / "c", **{f"faq/slow-{i}.md": f"---\nquestion: Slow {i}\n---\n{SLOW}" for i in range(3)},
+                      **{"faq/huge.md": "---\nquestion: Huge\n---\n" + "![" * 30000})  # 60 KB: over FORMAT_MAX
+    caplog.set_level(logging.WARNING, logger="commonbook.portal")
+    with _client(folder, None, access="network") as client:
+        faq: list[float] = []
+
+        def read_faq():
+            start = time.perf_counter()
+            assert client.get(portal_app.FAQ_PATH).status_code == 200
+            faq.append(time.perf_counter() - start)
+
+        first = threading.Thread(target=read_faq)
+        first.start()
+        time.sleep(0.2)  # the refresh is formatting now
+        slowest = 0.0
+        while first.is_alive():
+            for path in (srv.HEALTH_PATH, portal_app.CATALOG_PATH):
+                start = time.perf_counter()
+                assert client.get(path).status_code == 200
+                slowest = max(slowest, time.perf_counter() - start)
+            time.sleep(0.05)
+        first.join()
+        assert faq[0] > 0.5, "the corpus was meant to be slow to format"
+        assert slowest < 0.5, f"a request waited {slowest:.2f} s while the content was formatted"
+        start = time.perf_counter()
+        page = client.get(portal_app.FAQ_PATH).text  # the same snapshot: nothing is formatted again
+        assert time.perf_counter() - start < 0.5
+        assert "shown without its formatting" in page and page.count("<details") == 4 + len(
+            [p for p in (STARTER / "faq").iterdir() if p.suffix == ".md"])
+    assert "portal: faq/huge.md is shown as plain text: too long" in caplog.text
+
+
+def test_shared_texts_are_kept_per_name_and_commit_within_a_bound(monkeypatch):
+    reads: list[tuple[str, str]] = []
+
+    def shared(target, kind, name):
+        reads.append((kind, name))
+        return f"# {name}\n\ntext"
+
+    monkeypatch.setattr(portal_app.share, "shared", shared)
+    monkeypatch.setattr(portal_app, "SHARED_MAX", 2)
+    texts = portal_app.SharedTexts(object())  # type: ignore[arg-type]  # the fake reads no target
+    assert texts.get("skill", "a", "c1")[1] == "<h3>a</h3>\n<p>text</p>\n"
+    texts.get("skill", "a", "c1")
+    assert reads == [("skill", "a")]  # read once
+    texts.get("skill", "a", "c2")  # a new commit: read again
+    texts.get("skill", "b", "c1")  # three entries: the oldest goes
+    texts.get("skill", "a", "c1")
+    assert reads == [("skill", "a")] * 2 + [("skill", "b"), ("skill", "a")] and len(texts._entries) == 2
+
+
 def test_a_role_that_cannot_be_read_lets_nobody_in(folder, idp):
     store = FakeStore()
     client = _client(folder, idp, store=store, **{portal_app.MEMBER_GROUPS_ENV: "portal-users"})
@@ -879,7 +934,9 @@ def test_the_detail_page_shows_owners_and_the_link_and_escapes(folder, idp):
         assert client.get(portal_app.ITEM_PATH, params={**key, "path": "p" * 2000}).status_code == 404
 
 
-def test_a_shared_skill_shows_its_text_safely(folder, idp):
+def test_a_shared_skill_shows_its_text_safely(folder, idp, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(portal_app, "_monotonic", lambda: now[0])
     gitea = FakeGitea()
     try:
         hostile_skill = SKILL + f"\n{HOSTILE}\n\n[run](javascript:alert(1))\n"
@@ -895,7 +952,11 @@ def test_a_shared_skill_shows_its_text_safely(folder, idp):
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
             gitea.files.clear()
             r = client.get(portal_app.ITEM_PATH, params={"repo": key, "kind": "skill", "path": "skills/water-garden"})
+            assert "Run <code>garden.sh water --zone front</code>" in r.text  # read once, kept SHARED_SECONDS
+            now[0] += portal_app.SHARED_SECONDS + 1
+            r = client.get(portal_app.ITEM_PATH, params={"repo": key, "kind": "skill", "path": "skills/water-garden"})
             assert r.status_code == 200 and "could not be read" in r.text
+            now[0] += portal_app.SHARED_FAILED_SECONDS + 1
             gitea.close()  # the forge is gone: still a page, without the text
             r = client.get(portal_app.ITEM_PATH, params={"repo": key, "kind": "skill", "path": "skills/water-garden"})
             assert r.status_code == 200 and "could not be read" in r.text and "Water Garden" in r.text

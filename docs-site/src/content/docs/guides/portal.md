@@ -119,6 +119,13 @@ COMMONBOOK_PUBLIC_URL: ${COMMONBOOK_PUBLIC_URL}
 | Administrator token (`COMMONBOOK_ADMINS`) | no | no | no | yes, with `Authorization: Bearer` |
 | Any other token | no | no | no | no |
 
+:::caution[`network` access shows everything to everyone on the network]
+With `COMMONBOOK_PORTAL_ACCESS=network`, anyone who can reach the server reads the whole index without signing in:
+every skill, MCP server and tool, with its summary, owners, repository, path and link, the full shared texts of the
+[shared repository](../share-skills/), the news and all the portal's content. Use it only on a network where everyone
+may see all of that, and keep the server off the internet. Signed-in access is the default for that reason.
+:::
+
 The server checks this on every request; the pages hide nothing that the server would allow.
 
 **Signing in.** `/portal/login` sends the browser to your identity provider, through the same client and redirect URI
@@ -193,7 +200,9 @@ Browsing without a search text is not bound: it does not use the model.
 
 An item's page shows its name, kind, summary, owners, version, repository, path and a link to it on the forge. For a
 skill or an MCP server in the [shared repository](../share-skills/), it also shows the shared text, as Markdown and as
-the exact text. The full text of other repositories is not shown: it stays on the forge, behind the forge's own
+the exact text. The text is read from the forge once per name and indexed commit and kept for 5 minutes (a failed read
+for 30 seconds), at most 128 texts; one read runs at a time, and a page that waits more than 5 seconds for its turn
+shows the text as unavailable. The full text of other repositories is not shown: it stays on the forge, behind the forge's own
 access rights.
 
 **News** lists, for the last 30 days, the skills, MCP servers and tools that are new in the index or whose name,
@@ -237,7 +246,12 @@ writes the HTML itself from a short list of allowed elements:
 - an image is shown as its description: the portal loads nothing from elsewhere;
 - a link works only for `https:`, `http:`, `mailto:` and addresses within the site, and opens with
   `rel="nofollow noopener noreferrer"`; any other link is shown as its text;
-- invisible and control characters are removed, and text over 100000 characters is cut.
+- invisible and control characters are removed, and text over 100000 characters is cut;
+- each text is formatted once, when the content is read, in a worker thread: a page request only puts the result on
+  the page. A text over 32000 characters, and every text after 5 seconds of formatting in one refresh, is shown as
+  plain text instead, with a note, and the log says which file (`portal: faq/x.md is shown as plain text: too long`).
+  Some Markdown costs far more to parse than prose (60000 characters of `![` take over a second), so this keeps one
+  file from slowing the server down.
 
 Every page has a strict Content Security Policy: no script or style but the page's own, named by hash, nothing from
 another origin, and no framing (`frame-ancestors 'none'`). Pages also send `X-Content-Type-Options: nosniff`,

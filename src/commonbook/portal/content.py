@@ -18,7 +18,9 @@ Two sources, one shape: a Gitea repository read through its API with a read toke
 redirect rules as sharing), or a folder on disk (DirSource: a git checkout, or the starter pack), read with the
 indexer's read_inside (no symlinks, regular files only). ContentCache keeps one parsed snapshot for
 COMMONBOOK_PORTAL_CACHE_SECONDS; for Gitea a new snapshot is read only when the branch moved, and always at one
-commit. When a refresh fails the last good snapshot stays.
+commit. When a refresh fails the last good snapshot stays. Each snapshot is turned into HTML once, when it is read
+(in a worker thread, never on the event loop), within markdown.FORMAT_MAX and FORMAT_SECONDS: a request only puts
+that HTML on a page.
 """
 from __future__ import annotations
 
@@ -33,13 +35,14 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
 from ..indexer.detect import _frontmatter, clean_line, clean_text, read_inside
 from ..sources import share
+from .markdown import Budget, format_doc
 
 log = logging.getLogger("commonbook.portal")
 
@@ -53,6 +56,9 @@ RETRY_SECONDS = 30  # after a failed refresh with a snapshot in hand
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\.md")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+# The top heading level of each folder's text where the portal shows it, the order they are formatted in (what
+# matters most first, should the budget run out) and what the home page uses ("").
+TOP = {"": 2, "guidelines": 2, "onboarding": 3, "connect": 3, "faq": 2, "news": 4}
 
 
 class ContentUnavailable(Exception):
@@ -67,6 +73,7 @@ class Doc:
     version: str  # sha256 of title and body: a changed guideline asks for a new confirmation
     order: int = ORDER_DEFAULT
     date: str | None = None  # YYYY-MM-DD, news posts only
+    html: str = field(default="", compare=False)  # the body as safe HTML, made once per snapshot (parse)
 
 
 @dataclass(frozen=True)
@@ -131,8 +138,14 @@ def parse_doc(folder: str, name: str, text: str) -> Doc | str:
     return Doc(doc_id, title, body, version_of(title, body), order, date)
 
 
-def parse(files: Mapping[str, str], revision: str) -> Content:
-    """A snapshot from the files of the content repository, keyed by their path ("index.md", "faq/vpn.md")."""
+def _identity(body: str) -> str:
+    return body
+
+
+def parse(files: Mapping[str, str], revision: str, fill: Callable[[str], str] = _identity) -> Content:
+    """A snapshot from the files of the content repository, keyed by their path ("index.md", "faq/vpn.md"), each body
+    filled in (`fill`) and formatted as HTML. A text that is too long or comes after the formatting budget ran out
+    is shown as plain text and logged."""
     found: dict[str, list[Doc]] = {f: [] for f in FOLDERS}
     skipped: list[str] = []
     home = None
@@ -150,7 +163,17 @@ def parse(files: Mapping[str, str], revision: str) -> Content:
             skipped.append(f"{path}: {doc}")
         else:
             found[folder].append(doc)
-    by_order = {f: tuple(sorted(docs, key=lambda d: (d.order, d.id))) for f, docs in found.items()}
+    budget = Budget()
+
+    def formatted(folder: str, doc: Doc) -> Doc:
+        out, how = format_doc(fill(doc.body), TOP[folder], budget)
+        if how != "markdown":
+            log.warning("portal: %s/%s.md is shown as plain text: %s", folder or ".", doc.id, how)
+        return replace(doc, html=out)
+
+    home = formatted("", home) if home is not None else None
+    found = {f: [formatted(f, d) for d in sorted(found[f], key=lambda d: (d.order, d.id))] for f in TOP if f}
+    by_order = {f: tuple(docs) for f, docs in found.items()}
     news = tuple(sorted(found["news"], key=lambda d: (d.date or "", d.id), reverse=True))
     return Content(home, by_order["onboarding"], by_order["guidelines"], by_order["faq"], news, by_order["connect"],
                    revision, tuple(skipped))
@@ -260,9 +283,10 @@ class ContentCache:
     the snapshot in hand. A failed refresh keeps that snapshot and is tried again after RETRY_SECONDS; with no
     snapshot at all, ContentUnavailable."""
 
-    def __init__(self, source: Source, seconds: float):
+    def __init__(self, source: Source, seconds: float, fill: Callable[[str], str] = _identity):
         self.source = source
         self.seconds = seconds
+        self.fill = fill
         self._lock = threading.Lock()
         self._content: Content | None = None
         self._at = 0.0
@@ -283,7 +307,7 @@ class ContentCache:
                 if current is not None and revision is not None and revision == current.revision:
                     self._at = now
                     return current
-                content = parse(self.source.files(revision), revision or "files")
+                content = parse(self.source.files(revision), revision or "files", self.fill)
             except (OSError, ValueError, http.client.HTTPException) as e:
                 # Only the kind and an HTTP status: a forge's error text is not passed on.
                 status = f" (HTTP {e.code})" if isinstance(e, urllib.error.HTTPError) else ""

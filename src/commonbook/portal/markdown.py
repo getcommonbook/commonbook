@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -20,6 +21,12 @@ from ..indexer.detect import clean_text
 from .text import t as text_of
 
 TEXT_MAX = 100_000  # characters of one document that are rendered; the rest is cut with a note
+# markdown-it-py parses in time that grows with the length, but some text costs far more per character than prose:
+# 60,000 characters of "![" take about 1.6 s, 100 times as long as prose. So a document is formatted only up to
+# FORMAT_MAX characters (at most about 0.8 s of that kind of text) and a batch of documents (one refresh of the
+# portal's content) gets FORMAT_SECONDS in all; what is over either is shown as plain text.
+FORMAT_MAX = 32_000
+FORMAT_SECONDS = 5.0
 HREF_MAX = 2000
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
 SCHEMES = frozenset({"http", "https", "mailto"})
@@ -106,6 +113,39 @@ def _inline(tokens: list[Token] | None) -> str:
 
 def _level(token: Token) -> int:
     return int(token.tag[1:]) if token.tag[1:].isdigit() else 6
+
+
+class Budget:
+    """Seconds of formatting left for a batch of documents."""
+
+    def __init__(self, seconds: float = FORMAT_SECONDS):
+        self.left = seconds
+
+
+def plain(text: str) -> str:
+    """A text as escaped paragraphs, without any formatting: for a document too long or too costly to format."""
+    text = clean_text(text if isinstance(text, str) else "")
+    cut = len(text) > TEXT_MAX
+    blocks = [b.strip("\n") for b in re.split(r"\n[ \t]*\n", text[:TEXT_MAX]) if b.strip()]
+    out = [f"<p>{_esc(text_of('markdown_plain'))}</p>\n"]
+    out += [f"<p>{_esc(b).replace(chr(10), '<br>' + chr(10))}</p>\n" for b in blocks]
+    if cut:
+        out.append(f"<p>{_esc(text_of('markdown_cut'))}</p>\n")
+    return "".join(out)
+
+
+def format_doc(text: str, top: int = 2, budget: Budget | None = None) -> tuple[str, str]:
+    """(HTML, how): render() when the text is at most FORMAT_MAX characters and the budget has time left, else
+    plain(); how is "markdown", "too long" or "out of time". The time render() took is taken from the budget."""
+    if len(text) > FORMAT_MAX:
+        return plain(text), "too long"
+    if budget is not None and budget.left <= 0:
+        return plain(text), "out of time"
+    start = time.perf_counter()
+    out = render(text, top)
+    if budget is not None:
+        budget.left -= time.perf_counter() - start
+    return out, "markdown"
 
 
 def render(text: str, top: int = 2) -> str:

@@ -8,7 +8,8 @@ from html.parser import HTMLParser
 
 import pytest
 
-from commonbook.portal.markdown import TEXT_MAX, render, safe_href
+from commonbook.portal.content import FILE_MAX
+from commonbook.portal.markdown import FORMAT_MAX, TEXT_MAX, Budget, format_doc, render, safe_href
 
 ALLOWED_TAGS = {"p", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "table", "thead", "tbody", "tr",
                 "th", "td", "em", "strong", "s", "code", "pre", "hr", "br", "a"}
@@ -156,6 +157,36 @@ def test_very_long_or_deeply_nested_input_renders_quickly(text):
     started = time.monotonic()
     _safe(render(text))
     assert time.monotonic() - started < 10
+
+
+PATHOLOGICAL = ["[", "*", "_a", ">", "- ", "`", "<", "&", "![", "[a](", "x\n", "| a ", "*_", "[a]: "]
+FORMAT_DOC_SECONDS = 1.5  # per document, whatever it holds; about 0.8 s for the worst found, on a laptop
+
+
+@pytest.mark.parametrize("unit", PATHOLOGICAL)
+def test_one_document_formats_within_a_bound_whatever_it_holds(unit):
+    for size in (FORMAT_MAX, FILE_MAX):  # just formatted, and the largest file the portal reads
+        text = (unit * (size // len(unit) + 1))[:size]
+        started = time.perf_counter()
+        out, how = format_doc(text)
+        assert time.perf_counter() - started < FORMAT_DOC_SECONDS, (unit, size)
+        _safe(out)
+        assert how == ("markdown" if size <= FORMAT_MAX else "too long")
+
+
+def test_a_batch_stops_formatting_when_its_budget_is_spent():
+    budget = Budget(0.5)
+    slow = "![" * (FORMAT_MAX // 2)
+    started = time.perf_counter()
+    hows = [format_doc(slow, 2, budget)[1] for _ in range(6)]
+    assert time.perf_counter() - started < 0.5 + 2 * FORMAT_DOC_SECONDS
+    assert hows[0] == "markdown" and hows[-1] == "out of time"
+
+
+def test_plain_text_is_escaped_and_keeps_its_paragraphs():
+    out, how = format_doc("<script>x</script>\n\nsecond\nline" + " " * FORMAT_MAX)
+    _safe(out)
+    assert how == "too long" and "&lt;script&gt;" in out and "<br>" in out and "shown without its formatting" in out
 
 
 def test_text_beyond_the_limit_is_cut_with_a_note():

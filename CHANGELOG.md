@@ -30,7 +30,8 @@
   new `member` role on the admin page) gets a member session in its own cookie, `__Host-commonbook-member`, which
   never reaches the admin API and is checked on each request: removing the person or the role it rests on ends it.
   Portal sign-ins are recorded in `people` like admin sign-ins. At most 2 portal searches run at once (429 after 5
-  seconds of waiting). The account routes now log a failed store call by the kind of error only, not its message. A signed-in person
+  seconds of waiting). Markdown is formatted once per content snapshot in a worker thread, at most 32000 characters
+  per text and 5 seconds per refresh (the rest as plain text); shared texts are cached per name and commit. The account routes now log a failed store call by the kind of error only, not its message. A signed-in person
   confirms a version of a guideline; each confirmation (the person, guideline, version hash, time) is stored in the
   new table `guideline_confirmations` and removed with the person, and a changed guideline asks for a new confirmation. Administrators see them at
   `/portal/admin/confirmations` and export them as JSON (also with an administrator's token). The sync now records
