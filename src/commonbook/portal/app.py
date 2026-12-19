@@ -1491,12 +1491,17 @@ class Portal:
         if self.share_target is not None:  # the admin page exists only with sharing; it links back to this page
             body += (f'<p class="meta"><a href="{esc(ADMIN_PAGE_PATH)}#confirmations-view">'
                      f'{esc(t("confirmations_admin_page"))}</a></p>\n')
-        if guidelines:
+        if guidelines and people is None:
+            # Without the people at this identity provider every row would count, other issuers included, and the
+            # numbers would differ from the admin page's (which answers 503): say so instead of counting.
+            body += pages.state("alert", t("confirmations_cannot_count"), [t("confirmations_people_unknown")],
+                                err=True, level=2)
+        elif guidelines:
             summary = []
             for doc in guidelines:
                 counted = summarize_confirmations(doc, rows, people)
                 current, older, missing = counted.current, counted.older, counted.missing
-                count = "—" if missing is None else str(len(missing))
+                count = str(len(missing or ()))
                 missing_cell = (f'<a href="{link(CONFIRMATIONS_PATH, {"missing": doc.id})}">{esc(count)}</a>'
                                 if missing else esc(count))
                 # The version code lives here, for administrators matching exports; readers see the date only.
@@ -1505,8 +1510,6 @@ class Portal:
                                 esc(str(len(current))), esc(str(len(older))), missing_cell))
             body += pages.table([t("col_guideline"), t("col_current"), t("col_older"), t("col_missing")], summary,
                                 t("confirmations_summary"), "summary")
-            if people is None:
-                body += pages.paragraphs(t("confirmations_people_unknown"), cls="meta")
         shown = [r for r in rows if not only_id or r["guideline"] == only_id]
         caption = t("confirmations_for", title=by_id[only_id].title) if only_id in by_id else t("confirmations_all_rows")
         body += f'<h2 class="sec">{esc(caption)}</h2>\n'
@@ -1527,10 +1530,14 @@ class Portal:
         return await self.render(request, 200, viewer, CONFIRMATIONS_PATH, title, body)
 
     async def export(self, request: Request, viewer: Viewer) -> Response:
+        """Every confirmation as JSON; refused (409) past CONFIRMATIONS_MAX like both CSV exports, because a file
+        without the oldest confirmations would look complete."""
         try:
-            rows = await self.store("confirmations", CONFIRMATIONS_MAX)
+            rows, limited = await self.read_confirmations()
         except StoreDown:
             return JSONResponse({"error": t("catalog_unavailable")}, 503, headers=JSON_HEADERS)
+        if limited:
+            return JSONResponse({"error": t("confirmations_limited", count=CONFIRMATIONS_MAX)}, 409, headers=JSON_HEADERS)
         who = viewer.sub if viewer.role == "admin" else request.scope.get(self.agent_key)
         log.info("portal: confirmations exported by %s (%d rows)", who, len(rows))  # type: ignore[arg-type]
         return JSONResponse({"confirmations": rows}, headers={

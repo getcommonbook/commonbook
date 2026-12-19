@@ -646,6 +646,11 @@ def test_past_the_row_limit_the_page_warns_and_the_csv_is_refused(tmp_path, idp,
         for params in ({}, {"missing": "working-with-ai"}):
             refused = admin.get(portal_app.CSV_PATH, params=params)
             assert refused.status_code == 409 and "1 confirmations" in refused.json()["error"]
+        # the JSON export follows the same rule: a file without the oldest confirmations would look complete
+        refused = admin.get(portal_app.EXPORT_PATH)
+        assert refused.status_code == 409 and "1 confirmations" in refused.json()["error"]
+        monkeypatch.setattr(portal_app, "CONFIRMATIONS_MAX", 2)
+        assert len(admin.get(portal_app.EXPORT_PATH).json()["confirmations"]) == 2  # exactly at the limit: complete
 
 
 def oidc_issuer(store: FakeStore) -> str:
@@ -659,3 +664,20 @@ def test_a_malformed_fragment_cannot_stop_the_script():
     calls = portal_pages.SCRIPT.count("decodeURIComponent(")
     guarded = len(re.findall(r"try \{[^}]*decodeURIComponent\(", portal_pages.SCRIPT))
     assert calls >= 1 and guarded == calls
+
+
+def test_without_the_people_the_page_says_it_cannot_count(tmp_path, idp, monkeypatch):
+    """The admin API answers 503 when the people cannot be read; the portal page then shows no numbers either (they
+    would include other issuers), but says it cannot count right now."""
+    folder = _content(tmp_path / "c")
+    store = FakeStore()
+    _confirm_first(folder, idp, store)
+    store.confirm_guideline("https://other-idp.example", "x-1", "Other Issuer", "working-with-ai", "0" * 64)
+    with _member(folder, idp, ADMIN, store=store) as admin:
+        assert _summary_rows(admin)  # the people can be read: numbers
+        monkeypatch.setattr(store, "list_people", lambda: (_ for _ in ()).throw(RuntimeError("down")))
+        page = admin.get(portal_app.CONFIRMATIONS_PATH)
+        assert page.status_code == 200
+        assert TEXT["confirmations_cannot_count"] in page.text and TEXT["confirmations_people_unknown"] in page.text
+        assert "Per guideline" not in page.text  # no summary table with numbers
+        audit("admin-confirmations-cannot-count", page)
