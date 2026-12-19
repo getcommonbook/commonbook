@@ -5,8 +5,10 @@ The text comes from repositories many people can write to, so it is hostile unti
 (CommonMark, raw HTML off) only parses; the HTML is written here, from an allow-list of token types, with every text
 and attribute value escaped. What is not on the list becomes escaped text, so a token type a later version of the
 library adds cannot slip through. Links keep only http, https, mailto and relative targets (not "//host"); images
-become their alt text, so a page never loads anything from elsewhere. No attribute but href (and start on an ordered
-list) is written: no class, id, style or event handler. The page's Content-Security-Policy is the second layer.
+become their alt text in a span (nothing for an empty one), so a page never loads anything from elsewhere. No
+attribute from the text is written but href (and start on an ordered list): no class, id, style or event handler.
+The only other attributes are constants of this module: a table or a code block sits in a scroll region a keyboard
+can reach (WRAP), named by a text from text.py. The page's Content-Security-Policy is the second layer.
 """
 from __future__ import annotations
 
@@ -34,6 +36,8 @@ SCHEMES = frozenset({"http", "https", "mailto"})
 _TAGS = {"paragraph": "p", "bullet_list": "ul", "ordered_list": "ol", "list_item": "li", "blockquote": "blockquote",
          "table": "table", "thead": "thead", "tbody": "tbody", "tr": "tr", "th": "th", "td": "td",
          "em": "em", "strong": "strong", "s": "s"}
+# Wide tables and code scroll sideways inside a region of their own that takes keyboard focus (WCAG 2.1.1, 1.4.10).
+WRAP = '<div class="table-wrap{cls}" role="region" tabindex="0" aria-label="{label}">'
 
 
 def safe_href(url: object) -> bool:
@@ -99,7 +103,9 @@ def _inline(tokens: list[Token] | None) -> str:
             if links.pop() if links else False:
                 out.append("</a>")
         elif kind == "image":
-            out.append(_esc(_plain(t.children)))
+            alt = _plain(t.children).strip()
+            if alt:
+                out.append(f'<span class="img-alt">[{_esc(text_of("markdown_image"))}: {_esc(alt)}]</span>')
         elif kind.endswith(("_open", "_close")) and kind.rsplit("_", 1)[0] in _TAGS:
             tag = _TAGS[kind.rsplit("_", 1)[0]]
             out.append(f"<{tag}>" if kind.endswith("_open") else f"</{tag}>")
@@ -166,7 +172,11 @@ def render(text: str, top: int = 2) -> str:
             level = max(1, min(_level(t) + shift, 6))
             out.append(f"<h{level}>" if kind == "heading_open" else f"</h{level}>\n")
         elif kind in ("fence", "code_block"):
-            out.append(f"<pre><code>{_esc(t.content)}</code></pre>\n")
+            wrap = WRAP.format(cls=" code", label=_esc(text_of("markdown_code")))
+            out.append(f"{wrap}<pre><code>{_esc(t.content)}</code></pre></div>\n")
+        elif kind in ("table_open", "table_close"):
+            wrap = WRAP.format(cls="", label=_esc(text_of("markdown_table")))
+            out.append(f"{wrap}<table>" if kind == "table_open" else "</table></div>\n")
         elif kind == "hr":
             out.append("<hr>\n")
         elif kind == "ordered_list_open":

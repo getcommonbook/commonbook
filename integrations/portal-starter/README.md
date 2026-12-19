@@ -5,18 +5,29 @@ this folder into a git repository your organisation owns, change the texts, and 
 "The portal" in the documentation for the settings.
 
 ```text
-index.md              the welcome text on the front page
-onboarding/*.md       "Help, I am new": one step per file (title, order)
-guidelines/*.md       one guideline per file (title, order); the file name is the guideline's id
-faq/*.md              one question per file (question, order); the text is the answer
+index.md              the front page: its title and one short paragraph under it
+onboarding/*.md       "Start here": one step per file (title, order, done, check)
+guidelines/*.md       one guideline per file (title, order, summary, updated, change); the file name is its id
+faq/*.md              one question per file (question, order, topic); the text is the answer
 news/*.md             hand-written posts (title, date: YYYY-MM-DD)
 connect/*.md          one assistant per file (title, order); {{mcp_url}} and {{public_url}} are filled in
 ```
 
 File names are lower case letters, digits and dashes, ending in `.md`. This README is not shown in the portal.
 
+The optional fields:
+
+- `done` (onboarding): one sentence after "Done when:", so a newcomer knows when a step is finished.
+- `check: guidelines` (onboarding): the portal marks the step done by itself once the person confirmed every
+  guideline. Other steps are ticked by the person, in their own browser only.
+- `summary` (guidelines): one line under the guideline's title in the list.
+- `updated` (guidelines): the day of this version, shown as "Version of 18 December 2026".
+- `change` (guidelines): what changed in this version, shown to people who confirmed an older one.
+- `topic` (faq): groups the questions in the list at the top of the page once there are more than eight.
+- `lang` (any file): a language tag such as `nl` when the text is not in the portal's language.
+
 Changing the text of a guideline (its title or body) gives it a new version: everyone who confirmed the old version
-is asked to confirm again. Changing only `order` does not.
+is asked to confirm again. Changing only `order`, `summary`, `updated` or `change` does not.
 
 Raw HTML in these files is shown as text, images are shown as their description, and links work only for `https:`,
 `http:`, `mailto:` and links within the portal.
