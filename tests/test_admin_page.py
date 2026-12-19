@@ -144,3 +144,65 @@ def test_signs_in_with_a_token_or_the_identity_provider(parsed: _Tags) -> None:
 
 def test_supports_light_and_dark() -> None:
     assert "prefers-color-scheme: dark" in PAGE
+
+
+# ---------- tokens, people, administrators and the audit ----------
+def test_the_account_parts_are_in_the_one_style_and_script(parsed: _Tags) -> None:
+    from commonbook.mcp import accounts_page
+
+    for marker in ("/*ACCOUNTS_STYLE*/", "<!--ACCOUNTS_SECTIONS-->", "/*ACCOUNTS_SCRIPT*/"):
+        assert marker not in PAGE, marker
+    assert accounts_page.STYLE.strip() in parsed.data["style"][0]
+    assert accounts_page.SCRIPT.strip("\n") in parsed.data["script"][0]
+    assert accounts_page.SECTIONS.strip("\n") in PAGE
+    for text in (accounts_page.STYLE, accounts_page.SECTIONS, accounts_page.SCRIPT):
+        assert "<script" not in text.lower() and "<style" not in text.lower()
+
+
+def test_account_api_paths_present() -> None:
+    for path in ("/admin/api/tokens", "/admin/api/people", "/admin/api/administrators", "/admin/api/audit",
+                 '"/revoke"', '"/grant"', '"/forget"'):
+        assert path in PAGE, path
+
+
+def test_account_sections_have_headings_and_labels(parsed: _Tags) -> None:
+    ids = {attrs.get("id") for _, attrs in parsed.tags}
+    for section in ("tokens-view", "people-view", "admins-view", "audit-view"):
+        attrs = next(a for t, a in parsed.tags if t == "section" and a.get("id") == section)
+        assert "hidden" in attrs and attrs["aria-labelledby"] in ids, section
+    labelled = {attrs.get("for") for tag, attrs in parsed.tags if tag == "label"}
+    for tag, attrs in parsed.tags:
+        if tag == "input":
+            assert attrs.get("id") in labelled, attrs
+    # live regions for what the buttons did, and the status lines can take focus after a change
+    for status in ("tokens-status", "people-status"):
+        attrs = next(a for _, a in parsed.tags if a.get("id") == status)
+        assert attrs["role"] == "status" and attrs["tabindex"] == "-1"
+
+
+def test_a_new_token_is_shown_once_and_never_kept() -> None:
+    from commonbook.mcp import accounts_page
+
+    script = accounts_page.SCRIPT
+    for text in ("It will not be shown again.", "Copy token", "Done, hide it", "field.readOnly = true",
+                 "navigator.clipboard.writeText", "clearNewToken()", "(shown once)"):
+        assert text in script, text
+    for forbidden in ("sessionStorage", "localStorage", "console.", "document.cookie", "innerHTML"):
+        assert forbidden not in script, forbidden
+
+
+def test_changes_ask_for_confirmation() -> None:
+    for text in ("Yes, revoke", "Yes, make administrator", "Yes, take it away", "Yes, remove", "Cancel",
+                 "Read-only: change it in ", "cannot be removed on this page", "Nothing changed yet."):
+        assert text in PAGE, text
+
+
+def test_a_role_granted_in_commonbook_stands_out_and_nobody_is_offered_a_change_to_themselves() -> None:
+    from commonbook.mcp import accounts_page
+
+    script = accounts_page.SCRIPT
+    for text in ('"role granted in Commonbook by "', "People with an administrator role granted in Commonbook",
+                 "stays when the person leaves the group", 'reasons.className = "granted"',
+                 "if (person.me === true) {", "Another administrator can change this."):
+        assert text in script, text
+    assert ".granted { color: var(--warn); font-weight: 700; }" in accounts_page.STYLE

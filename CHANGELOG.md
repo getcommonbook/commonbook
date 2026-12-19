@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Admin page: users and tokens. An administrator can list every agent token (name, where it is defined, created when
+  and by whom, last used, revoked; never the token or its hash), make a token for a named agent (32 random bytes,
+  shown once, stored as its sha256 in the new `agent_tokens` table) and revoke it, effective from the next request
+  without a restart. Tokens in `COMMONBOOK_MCP_TOKENS` and `COMMONBOOK_MCP_TOKEN` work as before, are shown read-only
+  and keep working while the database is down; a name can be in one place only. Each server process keeps a copy of
+  the database tokens that it reads again after 5 seconds, and refuses database tokens when it could not read them for
+  30 seconds; "last used" is written about once a minute. Everyone who signs in with the identity provider is now
+  recorded (`people`: issuer, subject, name, e-mail address, last sign-in), so an administrator can give them the
+  administrator role (`person_roles`) or take it away, which ends a session that rests on it at once. Administrators
+  from the environment (token names, groups, e-mail addresses) cannot be removed on the page, and a signed-in
+  administrator cannot change their own roles or record (409), so nobody gives themselves a role that outlasts their
+  group at the provider. Such a role is the exception to groups: the page and `GET /admin/api/administrators` list
+  people with a role granted in Commonbook apart, with who granted it and when. Every change is written to the audit trail (`admin_audit`), which the page shows. New routes
+  under `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators` and `/admin/api/audit`; see the guide
+  section "Users and tokens". The tables are created by the server and by the sync job. `--hash-token` works as before.
 - Admin page: administrators can sign in with the organisation's OpenID Connect identity provider (any provider that
   follows the standard, for example authentik, Keycloak or Authelia), instead of pasting a token. Optional, off unless
   `COMMONBOOK_OIDC_ISSUER`, `COMMONBOOK_OIDC_CLIENT_ID`, `COMMONBOOK_OIDC_CLIENT_SECRET`, `COMMONBOOK_PUBLIC_URL` and
@@ -10,7 +25,9 @@
   exactly; the ID token's signature (against the provider's published keys; the client secret only for a provider
   that lists no asymmetric algorithm; `COMMONBOOK_OIDC_ID_TOKEN_ALG` pins one) and claims are checked, and claims it
   lacks are read from the user info endpoint (`email` with `email_verified` only as a pair). At most 4 sign-ins are
-  finished at once; a failed callback leaves an existing session alone. Administrator addresses are ASCII only.
+  finished at once, and one account (`sub`) finishes at most 10 within the 10 minutes a started sign-in lasts, so it
+  cannot fill the list of used sign-ins; a failed callback leaves an existing session alone. Administrator addresses
+  are ASCII only.
   An administrator gets a signed `HttpOnly`, `Secure`, `SameSite=Strict` session cookie (8 hours by default,
   `COMMONBOOK_OIDC_SESSION_SECONDS`) that cannot be revoked before it expires except by changing the client secret.
   A request with that cookie that changes something needs an `Origin` equal to `COMMONBOOK_PUBLIC_URL` and a JSON

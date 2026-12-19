@@ -58,13 +58,17 @@ A request with more than one Authorization header is always refused with 401.
 - COMMONBOOK_MCP_TOKEN    one raw token, identity "default".
 Either one is enough; without any token the server listens only on 127.0.0.1, localhost or ::1, the hosts the SDK
 protects against DNS rebinding. COMMONBOOK_MCP_TOKEN must be at least 32 characters.
+With at least one of them set, an administrator can also make and revoke agent tokens on the admin page; those live in
+the database as hashes, and the environment tokens keep working when the database is down (accounts.py).
 The matching token's name is recorded with each outcome. Over stdio the identity is COMMONBOOK_AGENT.
 
 The admin page (/admin, with sharing set up) takes an administrator's bearer token (COMMONBOOK_ADMINS) or, with
 COMMONBOOK_OIDC_* set, a session cookie from the sign-in with the organisation's identity provider (oidc.py). Then
 GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me are open paths that check the sign-in
 or the session themselves, and the admin API takes the session cookie in place of a token; a request with the cookie
-that changes something needs an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON Content-Type.
+that changes something needs an Origin equal to COMMONBOOK_PUBLIC_URL and a JSON Content-Type. The same page lists and
+makes agent tokens, gives people the administrator role and shows the audit, under /admin/api with the same rules
+(accounts.py).
 
 The process keeps one Store, opened on first use, so the database pool and the embedding models load once.
 """
@@ -105,6 +109,7 @@ from ..indexer.detect import clean_line
 from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END
 from ..sources import share
+from . import accounts as accounts_mod
 from . import oidc as oidc_mod
 from .admin_page import PAGE as ADMIN_PAGE
 
@@ -122,7 +127,7 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 # Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
-ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?")
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?|" + accounts_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
 NOT_ADMIN_TOKEN = "this token is not an administrator"
@@ -309,15 +314,19 @@ class OneStore:
 
 
 def open_store() -> Store:
-    """Open the database pool, create the reuse-signal tables if they are missing, and load both embedding models now,
-    while OneStore holds its lock. A failure to create the tables is logged, not fatal: searches still work, and
-    /signal and /metrics answer 503 until the sync job's next cycle creates them."""
+    """Open the database pool, create the reuse-signal and account tables if they are missing, and load both embedding
+    models now, while OneStore holds its lock. A failure to create the tables is logged, not fatal: searches still
+    work, and /signal, /metrics and the account routes answer 503 until the sync job's next cycle creates them."""
     store = Store()
     try:
         try:
             store.ensure_signal_tables()
         except Exception as e:
             log.warning("could not create the reuse-signal tables (the next sync cycle will): %s", e)
+        try:
+            store.ensure_account_tables()
+        except Exception as e:
+            log.warning("could not create the tables of tokens and people (the next sync cycle will): %s", e)
         embed.embed_query("warm up")
     except Exception:
         store.close()
@@ -450,8 +459,11 @@ def _csp(page: str) -> str:
 def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | None = None,
                  min_sim: float | None = None, share_target: object = _FROM_ENV,
                  admins: frozenset[str] | None = None, reviewer: object = _FROM_ENV,
-                 oidc: object = _FROM_ENV) -> MCPServer:
+                 oidc: object = _FROM_ENV, accounts: accounts_mod.Accounts | None = None) -> MCPServer:
     """The MCP server with its tools and the health route.
+
+    `accounts` adds tokens, people, administrators and the audit to the admin page (accounts.py); pass the same object
+    to http_app, which checks database tokens and role sessions with it.
 
     `share_target` is the shared skills repository (a share.Target), None for no sharing; left out, it is read from
     COMMONBOOK_SHARE_* once here. Only with a target is the share_skill tool listed.
@@ -772,7 +784,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         @server.custom_route(ADMIN_CONFIG, methods=["GET"], include_in_schema=False)
         async def admin_config(_: Request) -> JSONResponse:
-            return JSONResponse({"oidc": login is not None, "tokens": bool(admins)}, headers=NO_STORE)
+            offered = {"oidc": login is not None, "tokens": bool(admins)}
+            if accounts is not None:
+                offered["accounts"] = True
+            return JSONResponse(offered, headers=NO_STORE)
 
         @server.custom_route(ADMIN_API + "/{number:int}/approve", methods=["POST"], include_in_schema=False)
         async def admin_approve(request: Request) -> JSONResponse:
@@ -788,8 +803,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         async def admin_reject(request: Request) -> JSONResponse:
             return await admin_do(request, share.reject, request.path_params["number"])
 
+        if accounts is not None:
+            accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)
         if login is not None:
-            _oidc_routes(server, login, admins)
+            _oidc_routes(server, login, admins, accounts)
 
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
@@ -1214,7 +1231,8 @@ NOT_AN_ADMINISTRATOR = ("You are signed in at your identity provider, but your a
                         "administrator group.")
 
 
-def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset[str]) -> None:
+def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset[str],
+                 accounts: accounts_mod.Accounts | None = None) -> None:
     """GET /admin/login, GET /admin/callback, POST /admin/logout and GET /admin/api/me."""
     cfg = login.config
 
@@ -1247,6 +1265,8 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
             if len(params) != len(items):
                 raise oidc_mod.OidcError("the answer repeats a parameter", 400)
             done = await run_in_threadpool(login.finish, params, request.cookies.get(login.login_cookie))
+            if accounts is not None:  # records the person; a role given in Commonbook makes a session
+                done = await run_in_threadpool(accounts.after_sign_in, login, done)
         except oidc_mod.OidcError as e:
             log.info("oidc: sign-in failed: %s", e)
             response = _sign_in_page(e.status, f"Sign-in failed: {e}.")
@@ -1310,11 +1330,13 @@ class HideCallbackQuery(logging.Filter):
 
 class AdminSessions:
     """ASGI wrapper: puts the oidc.Session of a valid session cookie into the scope (ADMIN_SESSION_KEY), for the admin
-    API paths, the sign-out and /admin/api/me only. Any value already under that key is removed first."""
+    API paths, the sign-out and /admin/api/me only. Any value already under that key is removed first. With `accounts`,
+    a session that rests on a role given in Commonbook counts only while the person still has that role."""
 
-    def __init__(self, app: ASGIApp, login: oidc_mod.OidcLogin):
+    def __init__(self, app: ASGIApp, login: oidc_mod.OidcLogin, accounts: accounts_mod.Accounts | None = None):
         self.app = app
         self.login = login
+        self.accounts = accounts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -1322,6 +1344,9 @@ class AdminSessions:
             path = scope["path"]
             if ADMIN_SESSION_PATHS.fullmatch(path) or path in (oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH):
                 session = self.login.read_session(Request(scope).cookies.get(self.login.session_cookie))
+                if session is not None and session.via == "role" and (
+                        self.accounts is None or not await self.accounts.session_holds(session)):
+                    session = None
                 if session is not None:
                     scope[ADMIN_SESSION_KEY] = session
         await self.app(scope, receive, send)
@@ -1414,16 +1439,23 @@ class BearerAuth:
     The presented token is hashed and compared in constant time against every configured hash (no early exit), so
     neither a token, its length nor which entry matched leaks through timing. The matching name goes into the
     ASGI scope under AGENT_SCOPE_KEY.
+
+    With `accounts`, a token the environment does not know is looked up among the database tokens (accounts.py); the
+    environment tokens never wait for the database.
     """
 
-    def __init__(self, app: ASGIApp, tokens: Sequence[AgentToken], open_paths: frozenset[str] = OPEN_PATHS):
+    def __init__(self, app: ASGIApp, tokens: Sequence[AgentToken], open_paths: frozenset[str] = OPEN_PATHS,
+                 accounts: accounts_mod.Accounts | None = None):
         if not tokens:
             raise ValueError("BearerAuth needs at least one token")
         self.app = app
         self.open_paths = open_paths
         self._tokens = tuple(tokens)
+        self.accounts = accounts
 
-    def _identify(self, scope: Scope) -> str | None:
+    @staticmethod
+    def _presented(scope: Scope) -> bytes | None:
+        """The sha256 of the one bearer token in the request, or None."""
         values = [v for name, v in scope.get("headers") or [] if name.lower() == b"authorization"]
         if len(values) > 1:  # two Authorization headers: proxies and apps may read different ones, so trust neither
             return None
@@ -1432,12 +1464,27 @@ class BearerAuth:
         credentials = credentials.strip()
         if scheme.lower() != b"bearer" or not credentials:
             return None
-        presented = hashlib.sha256(credentials).digest()
+        return hashlib.sha256(credentials).digest()
+
+    def _identify(self, scope: Scope) -> str | None:
+        presented = self._presented(scope)
+        if presented is None:
+            return None
         match = None
         for agent, digest in self._tokens:
             if hmac.compare_digest(presented, digest) and match is None:
                 match = agent
         return match
+
+    async def _identify_any(self, scope: Scope) -> str | None:
+        agent = self._identify(scope)
+        if self.accounts is None:
+            return agent
+        if agent is not None:
+            self.accounts.note_use(env=agent)
+            return agent
+        presented = self._presented(scope)
+        return None if presented is None else await self.accounts.token_name(presented)
 
     @staticmethod
     def _duplicated(scope: Scope) -> bool:
@@ -1450,7 +1497,7 @@ class BearerAuth:
             return
         if kind not in ("http", "websocket"):
             raise RuntimeError(f"unsupported ASGI scope type {kind!r}")
-        agent = self._identify(scope)
+        agent = await self._identify_any(scope)
         if agent is not None:
             scope[AGENT_SCOPE_KEY] = agent
             await self.app(scope, receive, send)
@@ -1515,9 +1562,10 @@ def metrics_token_required(raw: str | None = None) -> bool:
 
 
 def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics_needs_token: bool | None = None,
-             oidc: oidc_mod.OidcLogin | None = None) -> ASGIApp:
+             oidc: oidc_mod.OidcLogin | None = None, accounts: accounts_mod.Accounts | None = None) -> ASGIApp:
     """The streamable HTTP app on /mcp, behind BearerAuth when tokens are configured, and behind RouteGuard. With
-    `oidc` (the same object build_server got), the sign-in routes are open and session cookies are read.
+    `oidc` (the same object build_server got), the sign-in routes are open and session cookies are read. With
+    `accounts` (the same object build_server got), database tokens and role sessions count too.
 
     Refuses (ConfigError) to build an app without tokens for any host outside TOKENLESS_HOSTS, and a
     metrics-token requirement (argument, or COMMONBOOK_METRICS_TOKEN_REQUIRED when None) without any token.
@@ -1532,10 +1580,16 @@ def http_app(server: MCPServer, host: str, tokens: Sequence[AgentToken], metrics
     app: ASGIApp = server.streamable_http_app(streamable_http_path=MCP_PATH, host=host)
     open_paths = OPEN_PATHS - {METRICS_PATH} if metrics_needs_token else OPEN_PATHS
     if tokens:
-        app = BearerAuth(app, tokens, open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths)
+        app = BearerAuth(app, tokens, open_paths | OIDC_OPEN_PATHS if oidc is not None else open_paths, accounts)
     if oidc is not None:
-        app = AdminSessions(app, oidc)
+        app = AdminSessions(app, oidc, accounts)
     return RouteGuard(app, host)
+
+
+def token_sources(single: str | None, tokens: Sequence[AgentToken]) -> dict[str, str]:
+    """Each environment token's name and the variable that defines it (load_tokens puts COMMONBOOK_MCP_TOKEN first)."""
+    has_single = bool((single or "").strip())
+    return {name: TOKEN_ENV if has_single and i == 0 else TOKENS_ENV for i, (name, _) in enumerate(tokens)}
 
 
 # ---------- command line ----------
@@ -1593,13 +1647,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             build_server(holder.get, local_agent=local_agent, share_target=target, oidc=None).run("stdio")
             return 0
-        server = build_server(holder.get, share_target=target, oidc=login)
         try:
             tokens = load_tokens(os.environ.get(TOKEN_ENV), os.environ.get(TOKENS_ENV))
             unknown = sorted(admin_names() - {name for name, _ in tokens})
             if unknown:  # a typo would otherwise leave the organisation without an administrator, silently
                 raise ConfigError(f"{ADMINS_ENV} names no token in {TOKENS_ENV}: {', '.join(unknown)}")
-            app = http_app(server, a.host, tokens, oidc=login)
+            accounts = accounts_mod.Accounts(holder.get, token_sources(os.environ.get(TOKEN_ENV), tokens),  # type: ignore[arg-type]
+                                             admin_names(), login.config if login is not None else None,
+                                             check_tokens=bool(tokens))
+            server = build_server(holder.get, share_target=target, oidc=login, accounts=accounts)
+            app = http_app(server, a.host, tokens, oidc=login, accounts=accounts)
         except ConfigError as e:
             print(f"commonbook-mcp: {e}", file=sys.stderr)
             return 2

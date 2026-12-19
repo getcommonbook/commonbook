@@ -26,6 +26,7 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
+        c.execute("DROP TABLE IF EXISTS admin_audit, env_token_usage, agent_tokens, person_roles, people CASCADE")
         c.execute("DROP TABLE IF EXISTS hint_signal_totals, hint_signals, search_totals, searches, events, artifact_terms, "
                   "artifacts, repos, cb_meta CASCADE")
     s.ensure()
@@ -318,3 +319,71 @@ def test_skills_named_is_an_exact_lookup_by_name(store, tmp_path):
     assert isinstance(found[0]["last_commit"], str)
     assert store.skills_named([]) == [] and store.skills_named(["  "]) == []
     assert store.skills_named(["pdf-invoices%"]) == [] and store.skills_named(["pdf_invoices"]) == []  # no wildcards
+
+
+# ---------- tokens, people, roles and the audit (mcp/accounts.py) ----------
+ISSUER = "https://id.example"
+ALICE = {"token": "alice"}
+
+
+def test_tokens_are_hashes_with_one_active_name(store):
+    from commonbook.db.store import TokenLimit
+
+    store.ensure_account_tables()  # idempotent next to ensure()
+    a = store.create_token("ci-bot", b"\x01" * 32, ALICE, 10)
+    assert isinstance(a, int)
+    assert store.create_token("ci-bot", b"\x02" * 32, ALICE, 10) is None  # one active token per name
+    assert store.account_snapshot(None) == ([(a, "ci-bot", b"\x01" * 32)], [])
+    tokens, usage = store.list_tokens()
+    assert [(t["name"], t["created_by"], t["revoked_at"]) for t in tokens] == [("ci-bot", "token alice", None)]
+    assert "digest" not in tokens[0] and usage == {}
+    assert store.revoke_token(a, ALICE) == "ci-bot" and store.revoke_token(a, ALICE) is None
+    assert store.account_snapshot(None) == ([], [])
+    b = store.create_token("ci-bot", b"\x02" * 32, ALICE, 1)  # the name is free again
+    with pytest.raises(TokenLimit):
+        store.create_token("other", b"\x03" * 32, ALICE, 1)
+    store.touch_tokens({b: 2_000_000_000.0}, {"alice": 2_000_000_000.0})
+    store.touch_tokens({b: 1_000_000_000.0}, {"alice": 1_000_000_000.0})  # never back in time
+    tokens, usage = store.list_tokens()
+    assert tokens[0]["name"] == "ci-bot" and tokens[0]["revoked_at"] is None
+    assert tokens[0]["last_used_at"].startswith("2033") and usage["alice"].startswith("2033")
+    assert tokens[1]["revoked_by"] == "token alice"
+    assert [e["action"] for e in store.audit()] == ["token_create", "token_revoke", "token_create"]
+
+
+def test_people_roles_and_removal(store):
+    store.ensure()
+    uma = store.record_sign_in(ISSUER, "u-2", "Uma User", "uma@example.org", True, "")
+    assert store.record_sign_in(ISSUER, "u-2", "Uma U.", None, False, "") == uma  # same person, updated
+    assert store.roles_of(ISSUER, "u-2") == set()
+    assert store.set_role(uma, "admin", True, ALICE) is True
+    assert store.set_role(uma, "admin", True, ALICE) is False
+    assert store.set_role(uma + 100, "admin", True, ALICE) is None
+    with pytest.raises(ValueError):
+        store.set_role(uma, "owner", True, ALICE)
+    assert store.roles_of(ISSUER, "u-2") == {"admin"} and store.account_snapshot(ISSUER)[1] == ["u-2"]
+    assert store.account_snapshot("https://other.example")[1] == []
+    people = store.list_people()
+    assert [(p["name"], p["email"], p["roles"]) for p in people] == [("Uma U.", None, ["admin"])]
+    assert list(people[0]["granted"]) == ["admin"] and people[0]["granted"]["admin"]["by"] == "token alice"
+    assert people[0]["granted"]["admin"]["at"].startswith("20")
+    assert store.person(uma)["subject"] == "u-2"
+    # someone with a session but no row yet makes a change: they get a row
+    ada_actor = {"issuer": ISSUER, "subject": "u-1", "name": "Ada"}
+    made = store.create_token("ada-laptop", b"\x04" * 32, ada_actor, 10)
+    assert store.list_tokens()[0][0]["created_by"] == "Ada"
+    assert store.set_role(uma, "admin", False, ada_actor) is True
+    assert store.forget_person(uma, ALICE) is True and store.forget_person(uma, ALICE) is False
+    ada = next(p["id"] for p in store.list_people() if p["subject"] == "u-1")
+    assert store.forget_person(ada, ALICE) is True
+    entries = store.audit()
+    assert [(e["action"], e["actor"], e["target"], e["role"]) for e in entries] == [
+        ("person_forget", "token alice", "a removed person", None),
+        ("person_forget", "token alice", "a removed person", None),
+        ("role_revoke", "a removed person", "a removed person", "admin"),
+        ("token_create", "a removed person", "token ada-laptop", None),
+        ("role_grant", "token alice", "a removed person", "admin")]
+    assert store.list_tokens()[0][0]["id"] == made and store.list_tokens()[0][0]["created_by"] is None
+    assert len(store.audit(1)) == 1
+    with pytest.raises(ValueError):
+        store.audit(0)

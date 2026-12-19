@@ -206,6 +206,102 @@ def _create_signal_tables(c) -> None:
         PRIMARY KEY (agent, event))""")
 
 
+ROLES = ("admin",)  # roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add
+AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget")
+AUDIT_MAX = 500  # entries one audit() call returns at most
+
+
+class TokenLimit(ValueError):
+    """create_token: the most active tokens there may be are there already."""
+
+
+def _create_account_tables(c) -> None:
+    # People who signed in with the identity provider: who they are there (issuer + subject), the name and e-mail it
+    # gave, and whether its groups or e-mail list made them an administrator at their last sign-in ('group', 'email'
+    # or ''). Remove a person with forget_person; the audit keeps the entry without the name.
+    c.execute("""CREATE TABLE IF NOT EXISTS people (
+        id             bigserial PRIMARY KEY,
+        issuer         text NOT NULL,
+        subject        text NOT NULL,
+        name           text,
+        email          text,
+        email_verified boolean NOT NULL DEFAULT false,
+        idp_admin      text NOT NULL DEFAULT '',
+        first_seen     timestamptz NOT NULL DEFAULT now(),
+        last_sign_in   timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (issuer, subject))""")
+    # Roles given in Commonbook, one row per person and role. Who gave it is a token name or a person.
+    c.execute("""CREATE TABLE IF NOT EXISTS person_roles (
+        person            bigint NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+        role              text NOT NULL,
+        granted_at        timestamptz NOT NULL DEFAULT now(),
+        granted_by_token  text,
+        granted_by_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        PRIMARY KEY (person, role))""")
+    # Agent tokens made on the admin page: only the sha256 of the token. A revoked row stays, for the list and the
+    # audit; its name can then be used again.
+    c.execute("""CREATE TABLE IF NOT EXISTS agent_tokens (
+        id                bigserial PRIMARY KEY,
+        name              text NOT NULL,
+        digest            bytea NOT NULL UNIQUE,
+        created_at        timestamptz NOT NULL DEFAULT now(),
+        created_by_token  text,
+        created_by_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        last_used_at      timestamptz,
+        revoked_at        timestamptz,
+        revoked_by_token  text,
+        revoked_by_person bigint REFERENCES people (id) ON DELETE SET NULL)""")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS agent_tokens_active_name ON agent_tokens (name) WHERE revoked_at IS NULL")
+    # When a token from the environment was last used; the environment itself is never written.
+    c.execute("""CREATE TABLE IF NOT EXISTS env_token_usage (
+        name         text PRIMARY KEY,
+        last_used_at timestamptz NOT NULL)""")
+    # Every change made on the admin page to tokens and roles: who (a token name or a person), what, and to whom.
+    c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
+        id            bigserial PRIMARY KEY,
+        at            timestamptz NOT NULL DEFAULT now(),
+        action        text NOT NULL,
+        actor_token   text,
+        actor_person  bigint REFERENCES people (id) ON DELETE SET NULL,
+        target_token  text,
+        target_person bigint REFERENCES people (id) ON DELETE SET NULL,
+        role          text)""")
+    c.execute("CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit (at)")
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _actor(c, actor: dict) -> tuple[str | None, int | None]:
+    """(token name, person id) of who made a change. A person who has a session but no row (signed in before people
+    were recorded) gets a row with what the session knows."""
+    if actor.get("token"):
+        return _text(actor["token"]), None
+    issuer, subject = actor.get("issuer"), actor.get("subject")
+    if not issuer or not subject:
+        raise ValueError("an actor is a token name or an issuer and a subject")
+    c.execute("INSERT INTO people (issuer, subject, name) VALUES (%s, %s, %s) ON CONFLICT (issuer, subject) DO NOTHING",
+              (issuer, subject, _opt_text(actor.get("name"))))
+    row = c.execute("SELECT id FROM people WHERE issuer = %s AND subject = %s", (issuer, subject)).fetchone()
+    return None, int(row[0])
+
+
+def _audit(c, action: str, actor: tuple[str | None, int | None], target_token: str | None = None,
+           target_person: int | None = None, role: str | None = None) -> None:
+    if action not in AUDIT_ACTIONS:
+        raise ValueError(f"unknown audit action {action!r}")
+    c.execute("""INSERT INTO admin_audit (action, actor_token, actor_person, target_token, target_person, role)
+                 VALUES (%s, %s, %s, %s, %s, %s)""", (action, actor[0], actor[1], target_token, target_person, role))
+
+
+# How a person or token that made a change is shown: the token name, the person's current name (e-mail, subject), or
+# a fixed text once the person is removed.
+_WHO = """CASE WHEN {t} IS NOT NULL THEN 'token ' || {t}
+               WHEN {p} IS NOT NULL THEN coalesce({alias}.name, {alias}.email, {alias}.subject)
+               ELSE NULL END"""
+
+
 class Store:
     def __init__(self, dsn: str = DSN):
         from psycopg_pool import ConnectionPool
@@ -294,12 +390,192 @@ class Store:
                 artifacts int NOT NULL,
                 report    jsonb NOT NULL)""")
             _create_signal_tables(c)
+            _create_account_tables(c)
 
     def ensure_signal_tables(self):
         """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
         work right after an upgrade, before the sync job's next cycle runs ensure()."""
         with self.pool.connection() as c:
             _create_signal_tables(c)
+
+    def ensure_account_tables(self):
+        """Only the tables of tokens, people, roles and the audit, for the same reason as ensure_signal_tables."""
+        with self.pool.connection() as c:
+            _create_account_tables(c)
+
+    # ---------- tokens, people and roles (mcp/accounts.py) ----------
+    def account_snapshot(self, issuer: str | None) -> tuple[list[tuple[int, str, bytes]], list[str]]:
+        """What every request needs: (id, name, sha256 digest) of each token that is not revoked, and the subjects at
+        `issuer` that hold the admin role (none without an issuer)."""
+        with self.pool.connection() as c:
+            tokens = c.execute("SELECT id, name, digest FROM agent_tokens WHERE revoked_at IS NULL ORDER BY id").fetchall()
+            admins = c.execute(
+                """SELECT p.subject FROM people p JOIN person_roles r ON r.person = p.id
+                   WHERE p.issuer = %s AND r.role = 'admin'""", (issuer,)).fetchall() if issuer else []
+        return [(int(i), n, bytes(d)) for i, n, d in tokens], [s for (s,) in admins]
+
+    def touch_tokens(self, database: dict[int, float], environment: dict[str, float]) -> None:
+        """Last-used times (epoch seconds) of database tokens by id and environment tokens by name; never moves a
+        time back."""
+        with self.pool.connection() as c, c.transaction():
+            for token_id, at in database.items():
+                c.execute("UPDATE agent_tokens SET last_used_at = greatest(last_used_at, to_timestamp(%s)) WHERE id = %s",
+                          (float(at), int(token_id)))
+            for name, at in environment.items():
+                c.execute("""INSERT INTO env_token_usage (name, last_used_at) VALUES (%s, to_timestamp(%s))
+                             ON CONFLICT (name) DO UPDATE
+                             SET last_used_at = greatest(env_token_usage.last_used_at, EXCLUDED.last_used_at)""",
+                          (_text(name), float(at)))
+
+    def create_token(self, name: str, digest: bytes, actor: dict, active_max: int) -> int | None:
+        """Store a new token's hash under `name` and audit it. None when a token of that name is active, TokenLimit
+        when `active_max` tokens are active already. The raw token never reaches this method."""
+        with self.pool.connection() as c, c.transaction():
+            c.execute("LOCK TABLE agent_tokens IN SHARE ROW EXCLUSIVE MODE")  # the count and the insert as one step
+            active = c.execute("SELECT count(*) FROM agent_tokens WHERE revoked_at IS NULL").fetchone()[0]
+            if int(active) >= active_max:
+                raise TokenLimit(f"there are {active_max} active tokens already; revoke unused ones first")
+            who = _actor(c, actor)
+            row = c.execute(
+                """INSERT INTO agent_tokens (name, digest, created_by_token, created_by_person) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (name) WHERE revoked_at IS NULL DO NOTHING RETURNING id""",
+                (name, digest, who[0], who[1])).fetchone()
+            if row is None:
+                return None
+            _audit(c, "token_create", who, target_token=name)
+        return int(row[0])
+
+    def revoke_token(self, token_id: int, actor: dict) -> str | None:
+        """Revoke a database token and audit it; its name, or None when there is no such active token."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            row = c.execute(
+                """UPDATE agent_tokens SET revoked_at = now(), revoked_by_token = %s, revoked_by_person = %s
+                   WHERE id = %s AND revoked_at IS NULL RETURNING name""", (who[0], who[1], int(token_id))).fetchone()
+            if row is None:
+                return None
+            _audit(c, "token_revoke", who, target_token=row[0])
+        return row[0]
+
+    def list_tokens(self) -> tuple[list[dict], dict[str, str]]:
+        """Every database token, newest first, without its digest; and when each environment token was last used."""
+        with self.pool.connection() as c:
+            rows = c.execute(
+                f"""SELECT t.id, t.name, t.created_at, {_WHO.format(t='t.created_by_token', p='t.created_by_person', alias='cp')},
+                           t.last_used_at, t.revoked_at,
+                           {_WHO.format(t='t.revoked_by_token', p='t.revoked_by_person', alias='rp')}
+                    FROM agent_tokens t
+                    LEFT JOIN people cp ON cp.id = t.created_by_person
+                    LEFT JOIN people rp ON rp.id = t.revoked_by_person
+                    ORDER BY t.revoked_at IS NOT NULL, t.id DESC""").fetchall()
+            usage = c.execute("SELECT name, last_used_at FROM env_token_usage").fetchall()
+        tokens = [{"id": int(i), "name": n, "created_at": _iso(ca), "created_by": cb, "last_used_at": _iso(lu),
+                   "revoked_at": _iso(ra), "revoked_by": rb} for i, n, ca, cb, lu, ra, rb in rows]
+        return tokens, {n: _iso(at) for n, at in usage}
+
+    def record_sign_in(self, issuer: str, subject: str, name: str | None, email: str | None, email_verified: bool,
+                       idp_admin: str) -> int:
+        """Add or update the person who just signed in; their id."""
+        with self.pool.connection() as c:
+            row = c.execute(
+                """INSERT INTO people (issuer, subject, name, email, email_verified, idp_admin)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (issuer, subject) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email,
+                       email_verified = EXCLUDED.email_verified, idp_admin = EXCLUDED.idp_admin, last_sign_in = now()
+                   RETURNING id""",
+                (issuer, subject, _opt_text(name), _opt_text(email), bool(email_verified), idp_admin)).fetchone()
+        return int(row[0])
+
+    def roles_of(self, issuer: str, subject: str) -> set[str]:
+        with self.pool.connection() as c:
+            rows = c.execute("""SELECT r.role FROM person_roles r JOIN people p ON p.id = r.person
+                                WHERE p.issuer = %s AND p.subject = %s""", (issuer, subject)).fetchall()
+        return {r for (r,) in rows}
+
+    def list_people(self) -> list[dict]:
+        """Everyone who signed in, most recent first, with their roles and, per role, who gave it and when
+        (`granted`: {role: {"by", "at"}}; "by" is None when that person was removed since)."""
+        with self.pool.connection() as c:
+            rows = c.execute(
+                """SELECT p.id, p.issuer, p.subject, p.name, p.email, p.email_verified, p.idp_admin, p.first_seen,
+                          p.last_sign_in, coalesce(array_agg(r.role ORDER BY r.role) FILTER (WHERE r.role IS NOT NULL), '{}')
+                   FROM people p LEFT JOIN person_roles r ON r.person = p.id
+                   GROUP BY p.id ORDER BY p.last_sign_in DESC, p.id DESC""").fetchall()
+            grants = c.execute(
+                f"""SELECT r.person, r.role, r.granted_at,
+                           {_WHO.format(t='r.granted_by_token', p='r.granted_by_person', alias='gp')}
+                    FROM person_roles r LEFT JOIN people gp ON gp.id = r.granted_by_person""").fetchall()
+        granted: dict[int, dict] = {}
+        for pid, role, at, by in grants:
+            granted.setdefault(int(pid), {})[role] = {"by": by, "at": _iso(at)}
+        return [{"id": int(i), "issuer": iss, "subject": sub, "name": n, "email": e, "email_verified": bool(v),
+                 "idp_admin": a, "first_seen": _iso(f), "last_sign_in": _iso(ls), "roles": list(roles),
+                 "granted": granted.get(int(i), {})}
+                for i, iss, sub, n, e, v, a, f, ls, roles in rows]
+
+    def person(self, person_id: int) -> dict | None:
+        """One person as list_people shows them, or None."""
+        with self.pool.connection() as c:
+            row = c.execute("SELECT id, issuer, subject FROM people WHERE id = %s", (int(person_id),)).fetchone()
+            if row is None:
+                return None
+            roles = c.execute("SELECT role FROM person_roles WHERE person = %s", (int(person_id),)).fetchall()
+        return {"id": int(row[0]), "issuer": row[1], "subject": row[2], "roles": [r for (r,) in roles]}
+
+    def set_role(self, person_id: int, role: str, grant: bool, actor: dict) -> bool | None:
+        """Give (grant=True) or take away a role and audit it. True when something changed, False when the person
+        already had (or did not have) it, None when there is no such person."""
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        with self.pool.connection() as c, c.transaction():
+            if c.execute("SELECT 1 FROM people WHERE id = %s FOR UPDATE", (int(person_id),)).fetchone() is None:
+                return None
+            who = _actor(c, actor)
+            if grant:
+                row = c.execute("""INSERT INTO person_roles (person, role, granted_by_token, granted_by_person)
+                                   VALUES (%s, %s, %s, %s) ON CONFLICT (person, role) DO NOTHING RETURNING person""",
+                                (int(person_id), role, who[0], who[1])).fetchone()
+            else:
+                row = c.execute("DELETE FROM person_roles WHERE person = %s AND role = %s RETURNING person",
+                                (int(person_id), role)).fetchone()
+            if row is None:
+                return False
+            _audit(c, "role_grant" if grant else "role_revoke", who, target_person=int(person_id), role=role)
+        return True
+
+    def forget_person(self, person_id: int, actor: dict) -> bool:
+        """Delete a person and their roles. The audit keeps its entries, without the name: they show a removed
+        person. False when there is no such person."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            if who[1] == int(person_id):
+                who = (who[0], None)  # the row is about to go; ON DELETE SET NULL would clear it anyway
+            row = c.execute("DELETE FROM people WHERE id = %s RETURNING id", (int(person_id),)).fetchone()
+            if row is None:
+                return False
+            _audit(c, "person_forget", who)
+        return True
+
+    def audit(self, limit: int = 100) -> list[dict]:
+        """The newest `limit` audit entries (at most AUDIT_MAX)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= AUDIT_MAX:
+            raise ValueError(f"limit must be a whole number from 1 to {AUDIT_MAX}")
+        with self.pool.connection() as c:
+            rows = c.execute(
+                f"""SELECT a.id, a.at, a.action, {_WHO.format(t='a.actor_token', p='a.actor_person', alias='ap')},
+                           a.actor_person IS NULL AND a.actor_token IS NULL,
+                           a.target_token, coalesce(tp.name, tp.email, tp.subject), a.role
+                    FROM admin_audit a
+                    LEFT JOIN people ap ON ap.id = a.actor_person
+                    LEFT JOIN people tp ON tp.id = a.target_person
+                    ORDER BY a.id DESC LIMIT %s""", (limit,)).fetchall()
+        out = []
+        for i, at, action, actor, actor_gone, target_token, target_person, role in rows:
+            # A person target is gone once the person is removed: ON DELETE SET NULL leaves neither id nor name.
+            target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
+            out.append({"id": int(i), "at": _iso(at), "action": action,
+                        "actor": "a removed person" if actor_gone else actor, "target": target, "role": role})
+        return out
 
     # ---------- loading ----------
     def loaded_versions(self) -> dict[str, tuple[str, int | None]]:

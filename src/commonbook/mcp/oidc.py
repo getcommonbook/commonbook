@@ -15,11 +15,13 @@ read from the UserInfo endpoint, whose `sub` must equal the ID token's; email an
 one source. At most FINISH_MAX sign-ins are finished at once, since each may wait for the provider.
 
 An administrator is a member of one of COMMONBOOK_OIDC_ADMIN_GROUPS (read from the claim COMMONBOOK_OIDC_GROUPS_CLAIM),
-or the owner of one of COMMONBOOK_OIDC_ADMIN_EMAILS when the provider says `email_verified` is true. Only an
-administrator gets a session: a cookie signed (HMAC-SHA256) with a key derived from the client secret, holding the
-subject, a display name and the expiry, nothing secret. The server keeps no session list, so a session ends at its
-expiry or when the browser drops the cookie at sign-out; it cannot be revoked earlier, except by changing the client
-secret, which ends every session.
+or the owner of one of COMMONBOOK_OIDC_ADMIN_EMAILS when the provider says `email_verified` is true, or a person given
+the administrator role in Commonbook (accounts.py; the server then calls issue()). Only an administrator gets a
+session: a cookie signed (HMAC-SHA256) with a key derived from the client secret, holding the subject, a display name,
+why they are an administrator (`via`) and the expiry, nothing secret. The server keeps no session list, so a session
+ends at its expiry or when the browser drops the cookie at sign-out; it cannot be revoked earlier, except by changing
+the client secret, which ends every session. A session that came from a Commonbook role is the exception: the server
+checks the role on each request (accounts.py), so taking the role away ends it.
 
 Outbound calls use the standard library, follow no redirects, and have a timeout and a cap on the answer. Errors never
 carry the client secret, a code, a token or what the provider answered.
@@ -88,7 +90,12 @@ COOKIE_MAX = 3800  # bytes; browsers keep at least 4096 per cookie, name and att
 CODE_MAX = 4096
 SPENT_MAX = 10000  # finished sign-ins remembered, so a callback cannot be used twice
 FINISH_MAX = 4  # sign-ins finishing at the same time; each may wait TIMEOUT_SECONDS for the provider
+# Finished sign-ins of one subject kept in the used list at the same time (each for at most LOGIN_SECONDS). One account
+# with scripted sign-ins can then hold at most this many of the SPENT_MAX entries.
+SUBJECT_SIGN_INS_MAX = 10
+TOO_MANY_FOR_SUBJECT = "this account signed in too often in the last minutes; try again in 10 minutes"
 NAME_MAX = 100
+EMAIL_MAX = 254  # RFC 5321 path limit
 SUB_MAX = 255  # OpenID Connect Core 1.0, section 2: sub "MUST NOT exceed 255 ASCII characters"
 
 # Signature algorithms accepted for the ID token, when the provider lists them, with the key type they need. "none" is
@@ -283,11 +290,15 @@ def derive_key(config: OidcConfig, purpose: str) -> bytes:
     return hmac.new(config.client_secret.encode(), label.encode(), hashlib.sha256).digest()
 
 
+SESSION_VIAS = ("group", "email", "role")  # why a session's holder is an administrator; "" in a cookie made before
+
+
 @dataclass(frozen=True)
 class Session:
     sub: str
     name: str
     expires: int
+    via: str = ""
 
 
 # ---------- the provider ----------
@@ -507,7 +518,10 @@ class Finished:
     sub: str  # who signed in, for the log
     session: Session | None  # None: signed in, but not an administrator
     cookie: str | None  # the signed session cookie, for an administrator
-    via: str  # "group", "email" or "" (not an administrator)
+    via: str  # "group", "email", "role" (issue) or "" (not an administrator)
+    name: str = ""  # display_name of the claims
+    email: str | None = None  # the e-mail address the provider gave, cleaned; None when it gave none
+    email_verified: bool = False
 
 
 class OidcLogin:
@@ -519,6 +533,7 @@ class OidcLogin:
         self._login_key = derive_key(config, "login")
         self._session_key = derive_key(config, "session")
         self._spent: dict[str, float] = {}
+        self._by_subject: dict[str, list[tuple[float, str]]] = {}  # subject -> (expiry, state digest) in _spent
         self._spent_lock = threading.Lock()
         self._finishing = threading.BoundedSemaphore(FINISH_MAX)
         prefix = "__Host-" if config.secure else ""
@@ -564,6 +579,26 @@ class OidcLogin:
         with self._spent_lock:
             self._spent.pop(hashlib.sha256(state.encode()).hexdigest(), None)
 
+    def _count_subject(self, sub: str, state: str, expires: float) -> None:
+        """Tie a used sign-in to the subject whose code it was. A subject that has SUBJECT_SIGN_INS_MAX unexpired ones
+        already is refused (OidcError 429), and this sign-in leaves the list: the provider has taken its code, and a
+        provider must refuse a code that is used twice (RFC 6749, section 4.1.2), so the list keeps only the entries
+        that bound one account's share of it."""
+        digest = hashlib.sha256(state.encode()).hexdigest()
+        now = _now()
+        with self._spent_lock:
+            for key in list(self._by_subject):
+                kept = [(exp, d) for exp, d in self._by_subject[key] if exp >= now and d in self._spent]
+                if kept:
+                    self._by_subject[key] = kept
+                else:
+                    del self._by_subject[key]
+            mine = self._by_subject.setdefault(sub, [])
+            if len(mine) >= SUBJECT_SIGN_INS_MAX:
+                self._spent.pop(digest, None)
+                raise OidcError(TOO_MANY_FOR_SUBJECT, 429)
+            mine.append((expires, digest))
+
     def finish(self, params: Mapping[str, str], login_cookie: str | None) -> Finished:
         """Finish a sign-in from the callback's query parameters and the pre-login cookie. OidcError with a status for
         every way it can fail."""
@@ -603,6 +638,7 @@ class OidcLogin:
                 self._unspend(started["state"])
                 raise
             claims = self.validate_id_token(meta, tokens["id_token"], started["nonce"])
+            self._count_subject(claims["sub"], started["state"], started["exp"])
             access = tokens.get("access_token")
             if isinstance(access, str) and access and str(tokens.get("token_type", "")).lower() == "bearer":
                 info = self.provider.userinfo(meta, access, claims["sub"])
@@ -612,13 +648,21 @@ class OidcLogin:
             self._finishing.release()
         via = self.admin_by(claims)
         name = display_name(claims)
+        email = clean_text(claims.get("email"), EMAIL_MAX, fence_safe=False) or None
+        verified = claims.get("email_verified") is True
         if not via:
-            return Finished(claims["sub"], None, None, "")
+            return Finished(claims["sub"], None, None, "", name, email, verified)
+        return self.issue(claims["sub"], name, via, email, verified)
+
+    def issue(self, sub: str, name: str, via: str, email: str | None = None, email_verified: bool = False) -> Finished:
+        """A session and its cookie for someone who is an administrator `via` one of SESSION_VIAS."""
+        if via not in SESSION_VIAS:
+            raise ValueError(f"via must be one of {', '.join(SESSION_VIAS)}")
         now = int(_now())
-        session = Session(claims["sub"], name, now + self.config.session_seconds)
+        session = Session(sub, name, now + self.config.session_seconds, via)
         cookie = seal(self._session_key, {"p": "session", "sub": session.sub, "name": session.name, "iat": now,
-                                          "exp": session.expires})
-        return Finished(session.sub, session, cookie, via)
+                                          "exp": session.expires, "via": via})
+        return Finished(session.sub, session, cookie, via, name, email, email_verified)
 
     def validate_id_token(self, meta: Metadata, token: str, nonce: str) -> dict:
         """The ID token's claims after the checks of OpenID Connect Core 1.0, section 3.1.3.7: signature with the
@@ -695,7 +739,10 @@ class OidcLogin:
         now = _now()
         if exp <= now or iat > now + LEEWAY_SECONDS or exp - iat > self.config.session_seconds:
             return None
-        return Session(sub, name, exp)
+        via = payload.get("via", "")
+        if via != "" and via not in SESSION_VIAS:
+            return None
+        return Session(sub, name, exp, via)
 
 
 def merge_userinfo(claims: Mapping[str, object], info: Mapping[str, object], groups_claim: str) -> dict:

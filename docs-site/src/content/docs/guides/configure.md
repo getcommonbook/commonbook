@@ -115,3 +115,7 @@ COMMONBOOK_MCP_TOKENS=alice:3f9c...,ci-bot:a71e...
 
 Every outcome is then recorded with the name of the token that reported it. All variables are listed in
 [Environment](../../reference/environment/).
+
+With the admin page set up, an administrator can also make and revoke agent tokens there, without changing `.env` or
+restarting: see [Users and tokens](../share-skills/#users-and-tokens). Tokens in `.env` keep working next to those and
+are the ones to use for administrators.
