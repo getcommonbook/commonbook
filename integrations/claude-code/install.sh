@@ -151,10 +151,11 @@ SETTINGS="$CFG/settings.json"
 HOOK_CMD="python3 \"$DST_HOOK\""
 MCP_MARKER="$CFG/commonbook/.mcp-added-by-installer"
 HINT_CONFIG="$CFG/commonbook/hint.json"
-STATE_DIR="$CFG/commonbook/state"  # the hook's per-session list of hits it showed (reuse signals)
+STATE_DIR="$CFG/commonbook/state"  # the hook's per-session list of hits it showed (reuse signals), and the skills it knows
 PRE_MATCHER="Write|Bash|ExitPlanMode"
 POST_MATCHER="Read|Bash|Skill|WebFetch|mcp__.*"
 MCP_JSON_FILE="$CFG/commonbook/mcp-add.json"
+SKIP_FILE="$CFG/commonbook/skills-skip.json"  # skills the user never wants to be asked about (commonbook_skills.py --skip)
 
 # Octal permission bits of a file (GNU stat, then BSD stat).
 file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true; }
@@ -179,6 +180,7 @@ def add(ev; entry): if present(ev) then . else .hooks[ev] = ((.hooks[ev]? // [])
 add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("PreToolUse"; {matcher: $pre, hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("PostToolUse"; {matcher: $post, hooks: [{type: "command", command: $cmd, timeout: 5}]})
+| add("Stop"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 # Upgrade: an entry of ours (only our command in it) from an older install gets the current matcher.
 | .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $pre else . end)
 | .hooks.PostToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $post else . end)
@@ -460,6 +462,10 @@ uninstall_hint_config() {
 }
 
 uninstall_state() {
+  if [ -f "$SKIP_FILE" ]; then
+    if [ "$DRY" -eq 0 ]; then rm -f "$SKIP_FILE"; fi
+    note_change "skip list: $PREFIX remove $SKIP_FILE"
+  fi
   if [ -L "$STATE_DIR" ]; then
     note_info "state: $STATE_DIR is a symlink, left alone"
     return
@@ -526,7 +532,7 @@ else
   install_scan
   install_hint_config
   if apply_settings --arg cmd "$HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
-    note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER) and PostToolUse($POST_MATCHER) hooks in $SETTINGS"
+    note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
   install_mcp
 fi

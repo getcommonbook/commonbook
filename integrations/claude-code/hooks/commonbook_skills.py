@@ -12,6 +12,9 @@ not the body, not other files, not paths. Nothing is uploaded or shared: the scr
 ``--exclude NAME`` (repeatable) keeps a skill out of everything sent: NAME is its frontmatter name or its folder
 name, exact and case-insensitive, no globbing. Excluded skills are listed ("Excluded (N)", ``excluded`` in --json), and
 a NAME that matches nothing gives a warning on stderr.
+``--skip NAME...`` does the same for good: the skill goes on the list in ``skills-skip.json`` next to hint.json, is left
+out of every later run, and the hook no longer asks about it. ``--unskip NAME...`` takes it off again and ``--skipped``
+shows the list; these three send nothing.
 ``--dry-run`` prints what a real run would send and where to, and makes no network call; ``--dry-run --json`` holds
 the exact request bodies (``requests``), built by the same function a real run uses. Everything printed has control
 and invisible characters removed; what is sent does not (the server cleans names itself for its lookup).
@@ -409,6 +412,14 @@ def read_skill(path: str) -> Optional[Dict[str, Any]]:
     return {"name": name, "description": description, "description_cut": cut}
 
 
+def _more_files(folder: str) -> bool:
+    """True when the folder holds more than SKILL.md: share_skill takes one file, so it cannot be shared yet."""
+    try:
+        return any(n != SKILL_FILE and not n.startswith(".") for n in os.listdir(folder))
+    except OSError:
+        return False
+
+
 def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], List[str]]:
     """(skills, skipped, left_out) for the given skills directories, in the order given and, inside one, by folder
     name. A folder without a SKILL.md is no skill and not listed. ``skipped`` holds ``{"path", "reason"}``;
@@ -471,6 +482,7 @@ def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, s
                 continue
             seen_names[key] = skill_path
             skill["source"] = directory
+            skill["more_files"] = _more_files(real_dir)
             folder = _collapse(entry.name)  # a symlinked folder: the entry's name in the skills directory
             skill["dir_name"] = folder  # never sent by itself; --exclude matches on it
             if folder and folder.casefold() != key and len(folder) <= NAME_MAX:
@@ -711,14 +723,17 @@ def render_report(skills: List[Dict[str, Any]], results: List[Dict[str, Any]], s
     lines = ["Compared {} local skill{} with Commonbook ({}).".format(
         len(results), "" if len(results) == 1 else "s", url)]
     lines.append("")
+    more = {s["name"] for s in skills if s.get("more_files")}
+    mark = " [more than one file: cannot be shared yet]"
     lines.append("New, not on Commonbook ({}):".format(len(groups["new"])))
-    lines.extend("  - " + _local(r["name"], 120) for r in groups["new"])
+    lines.extend("  - " + _local(r["name"], 120) + (mark if r["name"] in more else "") for r in groups["new"])
     lines.append("")
     lines.append("Similar to an indexed skill ({}):".format(len(groups["similar"])))
     for r in groups["similar"]:
         match = r["match"]
         sim = "" if match["sim"] is None else " (similarity {:.2f})".format(match["sim"])
-        lines.append("  - {} ~ {}{} {}".format(_local(r["name"], 120), match["name"], sim, _where(match)).rstrip())
+        lines.append("  - {} ~ {}{} {}".format(_local(r["name"], 120), match["name"], sim, _where(match)).rstrip()
+                     + (mark if r["name"] in more else ""))
     lines.append("")
     lines.append("Indexed ({}):".format(len(groups["indexed"])))
     lines.extend("  - {} {}".format(_local(r["name"], 120), _where(r["match"])).rstrip() for r in groups["indexed"])
@@ -782,6 +797,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude", action="append", default=[], metavar="NAME",
                         help="leave a skill out of what is sent (repeatable): NAME is its frontmatter name or its"
                              " folder name, exact, case ignored, no globbing; excluded skills are listed")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--skip", nargs="+", metavar="NAME",
+                        help="never send, list or ask about these local skills again (name or folder name); sends nothing")
+    choice.add_argument("--unskip", nargs="+", metavar="NAME", help="undo --skip for these skills; sends nothing")
+    choice.add_argument("--skipped", action="store_true", help="show the skills you chose to skip; sends nothing")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                         help="seconds to wait per request (default {:g})".format(DEFAULT_TIMEOUT))
     return parser
@@ -803,6 +823,56 @@ def _no_config_text(config: Optional[Dict[str, str]]) -> str:
     return "the url in hint.json does not end in /hint, so the /skills/compare address cannot be derived"
 
 
+def _load_skip() -> Set[str]:
+    skip = _hook().load_skip()
+    if skip is None:
+        raise RunError(EXIT_USAGE, "{} cannot be read as a list of names; fix or delete it. Nothing was sent".format(
+            _local(_hook().skip_file(), 300)))
+    return skip
+
+
+def change_skip(args: argparse.Namespace, skills: List[Dict[str, Any]]) -> int:
+    """--skip, --unskip and --skipped. A skill is kept on the list under its folder name, in lower case. An unknown
+    name changes nothing at all, so a typo cannot pass for a choice."""
+    skip = _load_skip()
+    if args.skipped:
+        names = sorted(skip)
+        print(json.dumps({"skip": names}, indent=2) if args.json else "\n".join(
+            ["Skipped for good ({}):".format(len(names))] + ["  - " + _local(n, 120) for n in names]))
+        return EXIT_OK
+    wanted = [_collapse(n).casefold() for n in (args.skip or args.unskip)]
+    folders: Dict[str, str] = {}
+    for skill in skills:
+        folders.setdefault(skill["name"].casefold(), skill["dir_name"].casefold())
+    folders.update({s["dir_name"].casefold(): s["dir_name"].casefold() for s in skills})
+    # The hook also asks about a skill this scan cannot read or drops as a duplicate name: it must be skippable too.
+    folders.update({_collapse(n).casefold(): n.casefold() for n in (_hook().local_skills() or {})})
+    if args.skip:
+        unknown = [n for n in wanted if n not in folders]
+        changed = {folders[n] for n in wanted if n in folders}
+    else:
+        changed = {n if n in skip else folders.get(n, n) for n in wanted}
+        unknown = sorted(changed - skip)
+    if unknown:
+        return _fail(EXIT_USAGE, "{}: {}. Nothing was changed".format(
+            "no local skill with this name" if args.skip else "not on the skip list",
+            ", ".join(_local(n, 120) for n in unknown)))
+    skip = skip | changed if args.skip else skip - changed
+    _hook().save_skip(skip)
+    print("{}: {}. {} on the skip list.".format(
+        "Skipped for good" if args.skip else "No longer skipped, back in the next scan",
+        ", ".join(_local(n, 120) for n in sorted(changed)), len(skip)))
+    return EXIT_OK
+
+
+def _record_scan(hook: Any) -> None:
+    """Tell the hook that a full comparison was done: the next periodic one counts from now."""
+    try:
+        hook.mark(hook.SCANNED_FILE)
+    except OSError:
+        pass  # the report is what the user asked for; the hook then only asks again sooner
+
+
 def run(args: argparse.Namespace) -> int:
     hook = _hook()
     skills_root = os.path.join(default_config_dir(), "skills")
@@ -812,7 +882,14 @@ def run(args: argparse.Namespace) -> int:
             return _fail(EXIT_USAGE, "--skills-dir {} is not a directory".format(_local(extra, 200)))
         directories.append(extra)
     skills, skipped, left_out = scan(directories)
+    if args.skip or args.unskip or args.skipped:
+        return change_skip(args, skills)
+    skills, skip_hits, _ = apply_excludes(skills, sorted(_load_skip()))
     skills, excluded, unmatched = apply_excludes(skills, args.exclude)
+    unmatched = [n for n in unmatched if not apply_excludes(skip_hits, [n])[1]]
+    skip_note = ("Skipped for good, not sent: {} (list: --skipped, undo: --unskip NAME)".format(len(skip_hits))
+                 if skip_hits else "")
+    in_json = excluded + skip_hits
     for name in unmatched:
         sys.stderr.write("commonbook_skills: warning: --exclude {} matched no skill\n".format(_local(name, 120)))
 
@@ -824,9 +901,11 @@ def run(args: argparse.Namespace) -> int:
         hook._post_json = _no_network  # a dry run cannot send anything, whatever else changes in this file
         if args.json:
             print(json.dumps(json_report(url is not None, True, url, skills, None, skipped, left_out,
-                                         excluded=excluded), indent=2))
+                                         excluded=in_json), indent=2))
         else:
             print(render_dry_run(skills, skipped, left_out, url, len(build_requests(skills)), excluded))
+            if skip_note:
+                print(skip_note)
         if url is None:
             return _fail(EXIT_NO_CONFIG, _no_config_text(config))
         return EXIT_OK
@@ -853,11 +932,13 @@ def run(args: argparse.Namespace) -> int:
     if error is not None:
         if args.json:
             print(json.dumps(json_report(False, False, url, skills, results or None, skipped, left_out, notice, floor,
-                                         error, excluded), indent=2))
+                                         error, in_json), indent=2))
         return _fail(error.code, error.message)
+    if not args.exclude:  # with --exclude it was not a full comparison
+        _record_scan(hook)
     if args.json:
         print(json.dumps(json_report(True, False, url, skills, results, skipped, left_out, notice, floor,
-                                     excluded=excluded), indent=2))
+                                     excluded=in_json), indent=2))
     elif not skills:
         print("No local skills to compare (looked in: {}).".format(
             ", ".join(_local(d, 200) for d in directories) or "no skills folder found"))
@@ -866,6 +947,8 @@ def run(args: argparse.Namespace) -> int:
             print("\n".join(extra))
     else:
         print(render_report(skills, results, skipped, left_out, notice, url or "", excluded))
+    if skip_note and not args.json:
+        print(skip_note)
     return EXIT_OK
 
 

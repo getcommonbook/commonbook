@@ -23,6 +23,14 @@ wait while it runs; on a small index that is seconds. Commonbook's own queries u
 changed defaults in [pgvector 1.0](https://github.com/pgvector/pgvector#10) do not affect them. A new install needs
 none of this.
 
+## Asking about skills to share
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook: it installs the new hook and scan
+script and registers a `Stop` hook. From then on the agent asks about new skills, and at the end of the first turn it
+runs the skills scan and asks which of your skills may be shared. The scan sends the names and descriptions of your
+local skills to your Commonbook server. To keep it from doing so, set `COMMONBOOK_HINT_SCAN_DAYS=0` before you start
+Claude Code. More in [Sharing the skills you make](../../guides/claude-code/#sharing-the-skills-you-make).
+
 ## Reuse signals
 
 Run `integrations/claude-code/install.sh` again on every machine with the hook: it installs the new hook script and

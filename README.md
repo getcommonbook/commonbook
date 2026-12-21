@@ -64,6 +64,7 @@ The hook (`hooks/commonbook_hint.py`, Python 3.9+, stdlib only) never blocks and
 - **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, default `/tmp:/var/tmp:/dev/shm`) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
 - **No server, no answer or no `hint.json`**: a short plain hint, once per session.
 - **After a tool call** (`PostToolUse` on `Read`, `Bash`, `Skill`, `WebFetch` and MCP tools): when the call refers to a hit the hook showed earlier in the session, it tells the server once that the hit was used (see below).
+- **At the end of a turn** (`Stop`): when a new skill appeared in `~/.claude/skills`, and every 7 days for all skills that are not in Commonbook yet, the agent asks which may be shared. "Never ask again" puts a skill on a skip list (`commonbook_skills.py --skip NAME`, undo with `--unskip`). The hook itself sends nothing for this; the scan, which the agent runs as a command, sends names and descriptions. `COMMONBOOK_HINT_SCAN_DAYS=0` stops the periodic scan, `COMMONBOOK_HINT_SHARE=0` both.
 
 `COMMONBOOK_HINT=0` switches it off. `COMMONBOOK_HINT_CONFIG` points at another `hint.json`.
 
@@ -85,7 +86,7 @@ runs it after every change to the index and at least daily, and `GET /metrics` (
 
 ### Which of my skills are not in Commonbook yet
 
-The installer also puts `commonbook_skills.py` next to the hook (`~/.claude/commonbook/hooks/`, Python 3.9+, stdlib only). It is not a hook: you run it yourself.
+The installer also puts `commonbook_skills.py` next to the hook (`~/.claude/commonbook/hooks/`, Python 3.9+, stdlib only). The hook has the agent run it every 7 days, and you can run it yourself.
 
 ```sh
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --dry-run   # shows what would be sent, sends nothing

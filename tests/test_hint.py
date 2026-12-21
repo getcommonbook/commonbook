@@ -152,7 +152,7 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"hashlib", "json", "os", "re", "sys", "time", "typing", "urllib"}
+    assert imported <= {"hashlib", "json", "os", "re", "shlex", "stat", "sys", "time", "typing", "urllib"}
 
 
 # --- end to end ------------------------------------------------------------------------------------------

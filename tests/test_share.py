@@ -313,6 +313,7 @@ async def test_tool_is_listed_only_with_a_target(gitea):
         without = {t.name for t in (await client.list_tools()).tools}
     async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target)) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert "ask them once whether it may be shared" in client.instructions
     assert "share_skill" not in without and "share_skill" in tools
     tool = tools["share_skill"]
     assert "wait for their OK" in tool.description and "no repository, token or git" in tool.description

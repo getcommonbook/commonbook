@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Claude Code hook: remind the agent to ask Commonbook what already exists, before it works by hand or builds.
 
-One stdlib-only script (Python 3.9+) for three hook events, dispatched on ``hook_event_name``:
+One stdlib-only script (Python 3.9+) for four hook events, dispatched on ``hook_event_name``:
 
 - UserPromptSubmit: when the prompt asks to build a new script, tool, skill, MCP server, CLI and the like
   (English or Dutch), add a short hint to call ``find_existing`` first. Any other task prompt gets a task
@@ -13,6 +13,9 @@ One stdlib-only script (Python 3.9+) for three hook events, dispatched on ``hook
   per new file, at most MAX_WRITE_HINTS per session; files under temp folders and scratchpads never count.
 - PostToolUse (matcher ``Read|Bash|Skill|WebFetch|mcp__.*``): when the tool call refers to a hit the hook showed
   earlier in this session, tell the server once per hit per session that the hit was used (see "Reuse signals").
+- Stop: when the user's skills folder holds a skill that was not there before, tell the agent to ask the user
+  whether it may be shared through Commonbook; and every SCAN_DAYS days, tell it to run the skills scan
+  (commonbook_skills.py) and ask which of the missing skills may be shared (see "Sharing skills").
 
 On a prompt the hook also asks the Commonbook server itself (POST /hint, at most HINT_TIMEOUT seconds) and
 puts the closest existing tools, skills, scripts and docs into the agent's context, so the agent knows what
@@ -36,6 +39,13 @@ since the hit was shown go to the server: never the prompt, the tool input or it
 ``state`` next to hint.json (``COMMONBOOK_HINT_STATE_DIR`` overrides it); ``COMMONBOOK_HINT_SIGNALS=0`` switches the
 signals off and keeps the hints.
 
+Sharing skills: ``<config dir>/skills/*/SKILL.md`` is compared with the folder names in ``<state dir>/skills-known``, so it
+does not matter how a skill was made. The first run records what is there and asks nothing. Nothing about a skill is
+sent by the hook: it only adds one instruction to the session, and sharing is up to the user. The scan itself is a
+command the agent runs in the open, under the user's own permission settings. Skills in ``skills-skip.json`` next to
+hint.json (written by ``commonbook_skills.py --skip NAME``, undone with ``--unskip NAME``) are never asked about.
+``COMMONBOOK_HINT_SCAN_DAYS`` sets the interval (0: no periodic scan), ``COMMONBOOK_HINT_SHARE=0`` switches both off.
+
 The hook never blocks, never prints anything on stderr and always exits 0. Anything unexpected (bad JSON,
 missing fields, an unreadable transcript, a failed request, any exception) means the plain hint or no output.
 Set ``COMMONBOOK_HINT=0`` to switch it off.
@@ -44,6 +54,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import stat
 import sys
 import time
 import urllib.parse
@@ -53,6 +65,7 @@ PROMPT_MARKER = "[commonbook]"
 TASK_MARKER = "[commonbook:task]"
 WRITE_MARKER = "[commonbook:write-check]"
 PLAN_MARKER = "[commonbook:plan-check]"
+SHARE_MARKER = "[commonbook:share]"
 
 TASK_HINT = (
     TASK_MARKER + " Before you work this task by hand or build anything for it, call find_existing (commonbook"
@@ -75,6 +88,27 @@ PLAN_HINT = (
     PLAN_MARKER + " This plan builds new tooling, and find_existing has not been called in this session. Before"
     " writing new code, call find_existing (commonbook MCP server) with the intent in one sentence; reuse or"
     " extend a fitting hit with its owner. If commonbook is unreachable, say so in one line and continue."
+)
+SHARE_HINT = (
+    SHARE_MARKER + " New in the user's skills folder: {names}. Commonbook can share a skill with the user's"
+    " organisation. If share_skill (commonbook MCP server) is not among your tools, not even as a deferred one, or the"
+    " skill was only installed from somewhere else, or the user already answered this, do nothing and do not mention"
+    " it. Otherwise end your answer with one short question in the user's language: may this skill be shared through"
+    " Commonbook (yes, not now, or never ask again)? " "{after}"
+)
+SCAN_HINT = (
+    SHARE_MARKER + " The periodic skills scan is due (every {days:g} days). If share_skill (commonbook MCP server) is"
+    " not among your tools, not even as a deferred one, do nothing and do not mention it. Otherwise run"
+    " `{command}`: it sends the name and description of the user's local skills, without the ones they chose to skip,"
+    " to their Commonbook server and prints which are missing there. When none is new or similar, say nothing about it."
+    " Otherwise end your answer, in the user's language, with the missing skills by name (group a long list; leave out"
+    " the ones marked as more than one file, they cannot be shared yet) and ask"
+    " which may be shared, which to never ask about again, and which to leave for the next scan. {after}"
+)
+AFTER_ANSWER = (
+    "Do not call share_skill now. For each skill they want to share: replace what is private in its SKILL.md, show the"
+    " user the exact text, wait for their OK, and only then call share_skill. Never ask again: run"
+    " `{command} --skip NAME...` (undo: --unskip NAME...). Without an answer, leave it."
 )
 # None of the hints asks for report_outcome: the hook measures reuse itself (shown and used signals, see below).
 
@@ -532,11 +566,14 @@ def _post_json(url: str, token: str, body: Dict[str, Any], timeout: float, limit
         return response.read(limit)
 
 
-def _hint_config() -> Optional[Dict[str, str]]:
-    path = os.environ.get("COMMONBOOK_HINT_CONFIG") or os.path.join(
+def _config_path() -> str:
+    return os.environ.get("COMMONBOOK_HINT_CONFIG") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hint.json")
+
+
+def _hint_config() -> Optional[Dict[str, str]]:
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(_config_path(), encoding="utf-8") as handle:
             config = json.load(handle)
         with open(os.path.expanduser(config["token_file"]), encoding="utf-8") as handle:
             token = "".join(handle.read().split())
@@ -799,10 +836,14 @@ def load_state(path: str, now: float) -> List[Dict[str, Any]]:
 
 
 def save_state(path: str, records: List[Dict[str, Any]]) -> None:
-    """Write the newest STATE_HITS_MAX records atomically: a mode-600 temp file next to it, then a rename. The
-    folder is created mode 700. Raises OSError when it cannot write (the callers swallow it)."""
+    """Write the newest STATE_HITS_MAX records."""
+    write_private(path, json.dumps({"v": 1, "hits": records[-STATE_HITS_MAX:]}, separators=(",", ":")).encode("utf-8"))
+
+
+def write_private(path: str, data: bytes) -> None:
+    """Write a state file atomically: a mode-600 temp file next to it, then a rename. The folder is created mode
+    700. Raises OSError when it cannot write (the callers swallow it)."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    data = json.dumps({"v": 1, "hits": records[-STATE_HITS_MAX:]}, separators=(",", ":")).encode("utf-8")
     tmp = "{}.tmp-{}".format(path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600)
     try:
@@ -1059,7 +1100,211 @@ def handle_posttool(event: Dict[str, Any], now: Optional[float] = None) -> None:
     return None
 
 
+# --- new skills: ask once whether they may be shared -------------------------------------------------------
+
+KNOWN_SKILLS_FILE = "skills-known"  # in the state folder; no .json, so prune_state_dir leaves it alone
+KNOWN_SKILLS_MAX = 5000
+OWN_SKILLS = frozenset({"search-before-you-build"})  # placed by Commonbook's installer
+KNOWN_SKILLS_BYTES_MAX = 512 * 1024
+SHARE_ASK_MAX = 5  # more new skills at once is a bulk install, not somebody's own work: recorded, not asked about
+SCAN_DAYS = 7.0
+SCANNED_FILE, SCAN_ASKED_FILE = "skills-scanned", "skills-scan-asked"  # in the state folder; only their mtime counts
+SHARE_OTHER_SESSION_SECONDS = 15 * 60  # a new skill this session did not touch is left to the session that did
+
+
+def share_on() -> bool:
+    """Off with COMMONBOOK_HINT_SHARE=0, and in non-interactive runs (``claude -p``, the SDK, CI): nobody is there to
+    answer, and an extra question would end up in a script's output."""
+    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")
+    ci = any(os.environ.get(name, "").strip().lower() in ("1", "true") for name in ("CI", "GITHUB_ACTIONS"))
+    return (os.environ.get("COMMONBOOK_HINT_SHARE", "").strip() != "0"
+            and not ci and not entry.startswith("sdk") and "action" not in entry)
+
+
+def _skills_dir() -> str:
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "skills")
+
+
+def local_skills() -> Optional[Dict[str, float]]:
+    """Folder name to SKILL.md modification time for every skill in the user's skills folder; None when the folder
+    cannot be read. A symlinked folder is left out: that skill lives somewhere else already."""
+    out: Dict[str, float] = {}
+    try:
+        with os.scandir(_skills_dir()) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        info = os.lstat(os.path.join(entry.path, "SKILL.md"))
+                        if stat.S_ISREG(info.st_mode):
+                            out[entry.name] = info.st_mtime
+                except OSError:
+                    continue
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    return out
+
+
+def load_known_skills() -> Optional[set]:
+    """The recorded folder names, or None when there is no usable record yet."""
+    try:
+        fd = os.open(os.path.join(_state_dir(), KNOWN_SKILLS_FILE), os.O_RDONLY | _NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(KNOWN_SKILLS_BYTES_MAX + 1)
+        names = json.loads(data.decode("utf-8")) if len(data) <= KNOWN_SKILLS_BYTES_MAX else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else None
+
+
+def save_known_skills(names: set) -> None:
+    write_private(os.path.join(_state_dir(), KNOWN_SKILLS_FILE),
+                  json.dumps(sorted(names)[:KNOWN_SKILLS_MAX]).encode("utf-8", "replace"))
+
+
+def skip_file() -> str:
+    """The user's own list of skills never to ask about or send; next to hint.json, not in the state folder."""
+    return os.path.join(os.path.dirname(_config_path()), "skills-skip.json")
+
+
+def load_skip() -> Optional[set]:
+    """The skipped names, lower case. Empty without a file; None when the file is there but cannot be used, so a
+    caller never treats a damaged list as "nothing is skipped"."""
+    try:
+        with open(skip_file(), encoding="utf-8") as handle:
+            names = json.load(handle)
+    except FileNotFoundError:
+        return None if os.path.lexists(skip_file()) else set()  # a link to a missing file is a list we cannot see
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return None
+    return {n.casefold() for n in names}
+
+
+def save_skip(names: set) -> None:
+    write_private(os.path.realpath(skip_file()), (json.dumps(sorted(names), indent=2) + "\n").encode("utf-8", "replace"))
+
+
+def scan_days() -> float:
+    try:
+        days = float(os.environ.get("COMMONBOOK_HINT_SCAN_DAYS", SCAN_DAYS))
+    except ValueError:
+        return SCAN_DAYS
+    return days if 0 <= days < 36500 else SCAN_DAYS
+
+
+def _age(name: str, now: float) -> float:
+    """Seconds since a marker file in the state folder was written; infinite when there is none."""
+    try:
+        return now - os.lstat(os.path.join(_state_dir(), name)).st_mtime
+    except OSError:
+        return float("inf")
+
+
+def mark(name: str) -> None:
+    write_private(os.path.join(_state_dir(), name), b"")
+
+
+def _scan_command() -> Optional[str]:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "commonbook_skills.py")
+    return "python3 " + shlex.quote(path) if os.path.isfile(path) else None
+
+
+def scan_due(now: float) -> bool:
+    days = scan_days()
+    return days > 0 and min(_age(SCANNED_FILE, now), _age(SCAN_ASKED_FILE, now)) >= days * 86400
+
+
+def _stop_output(text: str) -> Dict[str, Any]:
+    return {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": text}}
+
+
+def record_first_skills() -> None:
+    """On the first prompt after the install: what is in the skills folder now is not new. Never raises."""
+    try:
+        if share_on() and load_known_skills() is None and _hint_config() is not None:
+            skills = local_skills()
+            if skills is not None:
+                save_known_skills(set(skills))
+    except Exception:
+        return
+
+
+def _tool_calls(transcript: str) -> List[Tuple[str, str]]:
+    """(tool name, all text of its input) for every tool call in the transcript."""
+    out: List[Tuple[str, str]] = []
+    for line in transcript.splitlines():
+        if '"tool_use"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message") if isinstance(entry, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                texts: List[str] = []
+                _strings(block.get("input"), texts)
+                out.append((str(block.get("name") or ""), "\n".join(texts)))
+    return out
+
+
+def _single_file(name: str) -> bool:
+    """share_skill takes one SKILL.md; a skill with more files in its folder cannot be shared this way yet."""
+    try:
+        return all(n == "SKILL.md" or n.startswith(".") for n in os.listdir(os.path.join(_skills_dir(), name)))
+    except OSError:
+        return False
+
+
+def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Ask for the periodic scan when it is due, or else about skills that appeared since the last look. Recorded
+    before the question goes out, so this question comes once per skill; a skill that is still missing comes back in
+    the next scan until it is shared or skipped. The hook itself sends nothing to the server."""
+    if not share_on() or event.get("stop_hook_active") is True or _hint_config() is None:
+        return None
+    skills, known, skip = local_skills(), load_known_skills(), load_skip()
+    if skills is None or skip is None:
+        return None
+    now = time.time() if now is None else now
+    command = _scan_command()
+    if command and scan_due(now) and any(n.casefold() not in skip and n not in OWN_SKILLS for n in skills):
+        mark(SCAN_ASKED_FILE)
+        save_known_skills((known or set()) | set(skills))  # the scan covers the new ones too
+        return _stop_output(SCAN_HINT.format(days=scan_days(), command=command,
+                                             after=AFTER_ANSWER.format(command=command)))
+    if known is None:
+        save_known_skills(set(skills))
+        return None
+    new = sorted(n for n in set(skills) - known if n.casefold() not in skip and n not in OWN_SKILLS)
+    if not new:
+        return None
+    if len(new) > SHARE_ASK_MAX:
+        save_known_skills(known | set(new))
+        return None
+    calls = _tool_calls(_transcript(event) or "")
+    done, ask = [], []
+    for name in new:
+        mine = any(name in text for _tool, text in calls)
+        if not mine and now - skills[name] < SHARE_OTHER_SESSION_SECONDS:
+            continue  # another session is at work on it; that one asks, or whichever session stops later
+        done.append(name)
+        shared = any(tool.endswith("share_skill") and name in text for tool, text in calls)
+        if not shared and _SKILL_NAME.fullmatch(name) and _single_file(name):
+            ask.append(name)
+    if done:
+        save_known_skills(known | set(done))
+    if not ask:
+        return None
+    return _stop_output(SHARE_HINT.format(
+        names=", ".join(ask), after=AFTER_ANSWER.format(command=command or "commonbook_skills.py")))
+
+
 def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    record_first_skills()
     prompt = event.get("prompt")
     build = isinstance(prompt, str) and build_intent(prompt)
     if not build and not is_task_prompt(prompt):
@@ -1151,6 +1396,8 @@ def decide(raw: str) -> Optional[Dict[str, Any]]:
         return handle_pretool(event)
     if name == "PostToolUse":
         return handle_posttool(event)
+    if name == "Stop":
+        return handle_stop(event)
     return None
 
 

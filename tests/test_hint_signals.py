@@ -413,7 +413,7 @@ def test_signals_can_be_switched_off_and_the_hints_stay(tmp_path, server):
     assert "sensor-get.sh" in out["hookSpecificOutput"]["additionalContext"]
     run_hook(post_event("Read", {"file_path": "/home/user/repos/infra/scripts/sensor-get.sh"}), env)
     assert [s["path"] for s in server["seen"]] == ["/hint"]
-    assert not server["dir"].exists()
+    assert not list(server["dir"].glob("*.json"))  # skills-known may be there: the share question is another switch
 
 
 def test_a_hint_url_without_hint_path_sends_no_signals(tmp_path, server):

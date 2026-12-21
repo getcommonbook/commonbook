@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Claude Code hook: the agent now asks which of your skills may be shared. A new `Stop` hook asks once about a skill
+  that appeared in `~/.claude/skills`, and every 7 days (`COMMONBOOK_HINT_SCAN_DAYS`) has the agent run the skills scan
+  and ask about the ones that are not in Commonbook. "Never ask again" is a skip list: `commonbook_skills.py --skip`,
+  `--unskip` and `--skipped`, also through the `search-before-you-build` skill. A skipped skill is not sent either.
+  `COMMONBOOK_HINT_SHARE=0` switches it off. Run `install.sh` again to get it. For clients without the hook, the MCP
+  server's instructions tell the agent to ask after it wrote a skill.
 - Portal: a new look, the "Front door" design, on every page, in light and dark (the browser's setting, or a choice
   kept in the browser) and from a 320 px phone to a wide screen. The front page has a search field, four doors (I am
   new here, What am I allowed to do, connect my assistant, find a skill or tool), your first week and what you still

@@ -27,7 +27,9 @@ the session id, the tool family and the seconds since the hit was shown. Never t
 output, file contents or the session id itself.
 
 The skills scan (`commonbook_skills.py`, see [Which of my skills are not in Commonbook yet](#which-of-my-skills-are-not-in-commonbook-yet))
-runs only when you start it. It then sends the `name` and `description` from the frontmatter of each local skill to
+runs when you start it, or when the agent runs it because the hook says the [periodic scan](#sharing-the-skills-you-make)
+is due (every 7 days by default). Claude Code asks for permission first unless your settings
+allow the command. It then sends the `name` and `description` from the frontmatter of each local skill to
 `POST /skills/compare`, plus the name of the skill's folder when that differs from the name, and nothing else: not
 the body of a skill, not other files, not full paths. Run it with `--dry-run` first to see exactly what would be
 sent. The server stores no text of that request: it keeps a count per agent and logs the agent name and the number
@@ -44,7 +46,10 @@ the stored prompts (see [What is stored](../production/#what-is-stored)).
 |---|---|
 | No hook at all | `COMMONBOOK_HINT=0` in the environment Claude Code starts with, or `install.sh --uninstall` |
 | No prompt text sent, but the plain hint | install without `--url`, or delete `~/.claude/commonbook/hint.json`: without it the hook calls no server |
-| Hints, but no reuse signals and no state file | `COMMONBOOK_HINT_SIGNALS=0` |
+| Hints, but no reuse signals and no record of the hits shown | `COMMONBOOK_HINT_SIGNALS=0` |
+| No question about sharing skills and no periodic scan | `COMMONBOOK_HINT_SHARE=0` |
+| The question about a new skill, but no periodic scan | `COMMONBOOK_HINT_SCAN_DAYS=0` |
+| One skill never sent or asked about | `commonbook_skills.py --skip NAME` |
 | Shorter retention on the server | `COMMONBOOK_SEARCH_RETENTION_DAYS=1` in `.env`; the sync deletes after each cycle. `0` keeps everything forever |
 
 The hook reads these when it runs, so a change applies from the next prompt.
@@ -83,6 +88,8 @@ The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only
 - **After a `Read`, `Bash`, `Skill`, `WebFetch` or MCP call:** when the call clearly refers to a hit the hook showed
   earlier in this session, it reports that hit as used, once (see below). The installer registers this as a
   `PostToolUse` hook; run it again after an upgrade.
+- **At the end of a turn** (`Stop` hook): a skill that is new in `~/.claude/skills`, or a periodic scan that is due,
+  gives the agent one instruction to ask you about sharing (see [Sharing the skills you make](#sharing-the-skills-you-make)).
 
 The hook sends the first 1000 characters of the prompt to `/hint` (see [What leaves your machine](#what-leaves-your-machine)).
 The endpoint accepts at most 16 KiB of `application/json` and refuses requests that carry an `Origin` header (see
@@ -90,9 +97,48 @@ The endpoint accepts at most 16 KiB of `application/json` and refuses requests t
 
 Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../../reference/environment/).
 
+## Sharing the skills you make
+
+A skill on your machine does not reach Commonbook by itself. The hook makes sure you are asked:
+
+- **A new skill.** At the end of the turn in which it appeared, the agent asks whether it may be shared. It does not
+  matter how the skill was made: the hook compares the folder names in `~/.claude/skills` with the ones it saw before.
+- **Every 7 days** (`COMMONBOOK_HINT_SCAN_DAYS`), and the first time after the install, the agent runs the skills scan
+  below, lists the skills that are not in Commonbook, and asks which may be shared.
+
+For each skill you can say:
+
+| Your answer | What happens |
+|---|---|
+| Share it | the agent replaces what is private, shows you the exact text, waits for your OK and proposes it; an administrator approves it (see [Share skills](../share-skills/)) |
+| Not now, or no answer | nothing; it is in the next scan again |
+| Never ask again | it goes on your skip list: never sent, listed or asked about |
+
+Change your mind by telling the agent ("which skills do I skip?", "ask about `pdf-invoices` again"), or run it yourself:
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --skip pdf-invoices other-skill   # never ask again
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --skipped                         # show the list
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --unskip pdf-invoices             # ask again
+```
+
+These three send nothing. The list is `~/.claude/commonbook/skills-skip.json`; `install.sh --uninstall` removes it.
+
+The question about a new skill is not asked in these cases (the periodic scan does list them):
+
+- more than five skills appeared at once, which is an install and not your own work;
+- the skill has more files than its `SKILL.md`, because `share_skill` takes one file.
+
+The scan marks those with more than one file. A skill you proposed stays in the scan until an administrator approves it.
+
+Neither question comes in non-interactive runs (`claude -p`, the Agent SDK, CI), or when `share_skill` is not set up on the
+server. Only `~/.claude/skills` is watched, not the skills inside a project and not symlinked folders: a scan does list those, but they do not set it off. On a machine with
+only the MCP connection there is no hook: the server tells the agent to ask after it wrote a skill, which depends on the
+agent, and there is no periodic scan and no skip list.
+
 ## Which of my skills are not in Commonbook yet
 
-The installer puts `commonbook_skills.py` next to the hook. It is not a hook: you run it yourself.
+The installer puts `commonbook_skills.py` next to the hook. You can run it yourself at any time.
 
 ```sh
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --dry-run   # shows what would be sent, sends nothing
@@ -144,6 +190,8 @@ costs one uncounted use; a false match would make the numbers lie.
 | Where | What | How long |
 |---|---|---|
 | Your machine: `~/.claude/commonbook/state/<session>.json` (mode 600, folder 700) | per hit shown in the session: repository, kind, path, name, link, when it was shown, whether it was reported | at most 20 hits per session, each for 24 hours; files older than 24 hours are deleted |
+| Your machine: `skills-known`, `skills-scanned` and `skills-scan-asked` in the same folder | the folder names of your skills, and when the last scan was done and asked for | until `install.sh --uninstall` |
+| Your machine: `~/.claude/commonbook/skills-skip.json` (mode 600) | the skills you never want to be asked about | until you take them off |
 | The server: `hint_signals` | `shown` or `used`, the token name, a 16-character sha256 prefix of the session id, repository, kind and path, and for `used` the tool family and the seconds since it was shown | `COMMONBOOK_SEARCH_RETENTION_DAYS` (default 30 days); pruned rows stay counted in `hint_signal_totals` |
 
 The prompt, the tool's input and output, file contents and the session id itself are never sent with a signal; the
