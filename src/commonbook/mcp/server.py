@@ -188,6 +188,11 @@ INSTRUCTIONS = (
     "tool. Reuse what fits, or extend it with its owner. report_outcome is optional. "
     "compare_skills tells a user which of their local skills the index does not have yet."
 )
+# Added when sharing is set up. Clients without the Claude Code hook (which asks by itself) only have this.
+SHARE_INSTRUCTIONS = (
+    " When you have just written a new skill for the user, ask them once whether it may be shared through Commonbook; "
+    "share_skill does it, only after their yes and after they have seen the exact text."
+)
 FIND_EXISTING_DESCRIPTION = (
     "Search this organisation's git for skills, MCP servers, tools, scripts and docs that already do what you "
     "are about to do or build. Call it at the start of a task that touches tooling (investigating, checking, "
@@ -214,8 +219,9 @@ COMPARE_SKILLS_DESCRIPTION = (
 )
 SHARE_SKILL_DESCRIPTION = (
     "Propose one of the user's local skills for this organisation's shared skills, so every agent of the "
-    "organisation can find it. Call it only when the user asks to share a skill. Pass the text of the skill's "
-    "SKILL.md and nothing else. First replace what is private in it (names of people, customers, hosts, addresses, "
+    "organisation can find it. Call it only when the user asks to share a skill, or said yes when you asked. When "
+    "you have just written a new skill for the user, ask them once, in one short question, whether it may be shared; "
+    "after a no, leave it. Pass the text of the skill's SKILL.md and nothing else. First replace what is private in it (names of people, customers, hosts, addresses, "
     "paths, account names) with neutral examples; then show the user the exact text you would send and wait for "
     "their OK. The server refuses a text in which it finds a secret or a private detail and says on which line. "
     "The user needs no repository, token or git: Commonbook keeps the proposal, an administrator approves or "
@@ -485,7 +491,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     `min_sim` is find_existing's similarity floor (None: COMMONBOOK_FIND_MIN_SIM, read once here).
     """
     floor = find_min_sim() if min_sim is None else min_sim
-    server = MCPServer(name="commonbook", title="Commonbook", version=__version__, instructions=INSTRUCTIONS)
+    share_target = share.load_target() if share_target is _FROM_ENV else share_target
+    server = MCPServer(name="commonbook", title="Commonbook", version=__version__,
+                       instructions=INSTRUCTIONS + (SHARE_INSTRUCTIONS if share_target is not None else ""))
 
     @server.tool(
         description=FIND_EXISTING_DESCRIPTION,
@@ -599,7 +607,6 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         return JSONResponse({"recorded": recorded})
 
     similar_floor = skill_similar_min_sim()
-    share_target = share.load_target() if share_target is _FROM_ENV else share_target
     admins = admin_names() if admins is None else admins
     reviewer = review_mod.load_reviewer() if reviewer is _FROM_ENV else reviewer
     login = load_login() if oidc is _FROM_ENV else oidc

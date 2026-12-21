@@ -135,7 +135,7 @@ def test_second_run_is_idempotent(env):
     assert sorted(p.name for p in cfg.glob("settings.json.bak-commonbook-*")) == baks
     assert sorted(str(p.relative_to(cfg)) for p in cfg.rglob("*")) == tree
     assert "nothing to change" in r.stdout
-    assert len(hook_commands(load(cfg))) == 3
+    assert len(hook_commands(load(cfg))) == 4
 
 
 def test_existing_hooks_and_keys_preserved_with_backup(env):
@@ -156,12 +156,13 @@ def test_existing_hooks_and_keys_preserved_with_backup(env):
     s = load(cfg)
     assert s["model"] == "opus"
     assert s["permissions"] == original["permissions"]
-    assert s["hooks"]["Stop"] == original["hooks"]["Stop"]
+    assert s["hooks"]["Stop"][0] == original["hooks"]["Stop"][0]
+    assert len(s["hooks"]["Stop"]) == 2
     assert s["hooks"]["UserPromptSubmit"][0] == original["hooks"]["UserPromptSubmit"][0]
     assert s["hooks"]["PreToolUse"][0] == original["hooks"]["PreToolUse"][0]
     assert len(s["hooks"]["UserPromptSubmit"]) == 2
     assert len(s["hooks"]["PreToolUse"]) == 2
-    assert len(hook_commands(s)) == 3
+    assert len(hook_commands(s)) == 4
 
     baks = list(cfg.glob("settings.json.bak-commonbook-*"))
     assert len(baks) == 1
@@ -361,7 +362,7 @@ def test_hook_path_with_spaces_is_quoted(env, tmp_path):
     env["env"]["CLAUDE_CONFIG_DIR"] = str(spaced)
     assert run(env).returncode == 0
     cmds = hook_commands(load(spaced))
-    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 3
+    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 4
     # the command must survive a shell: python3 receives the path as one argument
     out = subprocess.run(cmds[0].replace("python3", "printf '%s\\n'", 1), shell=True,
                          capture_output=True, text=True)
@@ -378,7 +379,7 @@ def test_settings_symlink_is_written_through(env, tmp_path):
     assert run(env).returncode == 0
     assert (cfg / "settings.json").is_symlink()
     assert json.loads(real.read_text())["model"] == "opus"
-    assert len(hook_commands(json.loads(real.read_text()))) == 3
+    assert len(hook_commands(json.loads(real.read_text()))) == 4
 
     assert run(env, "--uninstall").returncode == 0
     assert (cfg / "settings.json").is_symlink()

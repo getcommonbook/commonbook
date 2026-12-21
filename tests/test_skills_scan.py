@@ -876,3 +876,31 @@ def test_a_busy_second_batch_is_not_reported_as_a_complete_result(server, monkey
 def test_retry_after_is_read_defensively(header, expected):
     headers = {} if header is None else {"Retry-After": header}
     assert scan_mod._retry_after(headers) == expected
+
+
+def test_a_completed_scan_is_recorded_for_the_hook_and_a_failed_one_is_not(server, tmp_path):
+    add_skills(server, ["alpha", "beta"])
+    state = tmp_path / "scan-state"
+    env = {"COMMONBOOK_HINT_STATE_DIR": str(state)}
+    assert run_scan(server, "--dry-run", env_extra=env).returncode == 0
+    assert not (state / "skills-scanned").exists()
+    assert run_scan(server, "--exclude", "alpha", env_extra=env).returncode == 0
+    assert not (state / "skills-scanned").exists()
+    assert run_scan(server, env_extra=env).returncode == 0
+    assert (state / "skills-scanned").exists()
+    assert not (state / "skills-known").exists()  # the question about a new skill is the hook's own
+
+
+def test_a_skill_with_more_files_is_marked(server):
+    add_skills(server, ["alpha", "beta"])
+    (server["skills"] / "alpha" / "run.sh").write_text("echo hi")
+    out = run_scan(server).stdout
+    assert out.count("cannot be shared yet") == 1
+
+
+def test_skipped_skills_are_not_sent(server):
+    add_skills(server, ["alpha", "beta"])
+    assert run_scan(server, "--skip", "alpha").returncode == 0
+    r = run_scan(server)
+    assert r.returncode == 0 and "Skipped for good, not sent: 1" in r.stdout
+    assert [s["name"] for r in server["state"].seen for s in r["body"]["skills"]] == ["beta"]

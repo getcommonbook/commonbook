@@ -21,7 +21,9 @@ are described in the [MCP reference](../../reference/mcp/), the variables in
 
 ## What a user does
 
-The user says to their agent, in their own words, that a skill should be shared. The agent calls the `share_skill`
+The user says to their agent, in their own words, that a skill should be shared, or says yes when the agent asks: with
+the Claude Code hook the agent asks about [each new skill, and every 7 days about the ones that are still
+missing](../claude-code/#sharing-the-skills-you-make). The agent calls the `share_skill`
 tool, and its description tells the agent to do this first:
 
 1. Replace what is private in the `SKILL.md` (names of people, customers, hosts, addresses, paths, account names)

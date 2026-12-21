@@ -1,6 +1,6 @@
 ---
 name: search-before-you-build
-description: At the start of a task that touches tooling, and before writing a new script, skill, MCP server, CLI or tool, ask Commonbook what your organisation already has and who owns it, then reuse or extend what fits with its owner. USE WHEN starting a task you might otherwise do by hand (investigating, checking, operating, automating); about to create a new script, tool, skill, MCP server, CLI, exporter, integration, automation or helper; "write a script that", "build a tool for", "make a skill for"; before adding a dependency-sized piece of code. NOT FOR editing existing files in the current repo, one-line shell commands, or searching notes and documentation (use your notes search).
+description: At the start of a task that touches tooling, and before writing a new script, skill, MCP server, CLI or tool, ask Commonbook what your organisation already has and who owns it, then reuse or extend what fits with its owner. USE WHEN starting a task you might otherwise do by hand (investigating, checking, operating, automating); about to create a new script, tool, skill, MCP server, CLI, exporter, integration, automation or helper; "write a script that", "build a tool for", "make a skill for"; "which of my skills are not in Commonbook", "scan my skills", "never ask about this skill again", "which skills do I skip", "ask about this skill again", "stop skipping"; before adding a dependency-sized piece of code. NOT FOR editing existing files in the current repo, one-line shell commands, or searching notes and documentation (use your notes search).
 ---
 
 # Search before you build
@@ -13,15 +13,29 @@ Commonbook indexes the skills, MCP servers, scripts, CLIs and docs in your organ
 - Before a new script, skill, MCP server, CLI or tool is written, `find_existing` was called with the intent in one plain sentence.
 - When a hit fits, it was used or reused as is, or extended together with its owner, instead of rebuilt or redone by hand.
 - When nothing fits (`find_existing` found nothing, or nothing that matched strongly enough), building your own is fine.
+- After a new skill was written for the user, they were asked once whether it may be shared through Commonbook (only when `share_skill` is available). A `[commonbook:share]` line from the hook is that question, or asks for the periodic scan of all their skills.
+- A skill the user never wants to be asked about is on their skip list, and comes off it when they say so.
 
 ## Anti-criteria
 
 - Never block or delay the user's task because Commonbook is unreachable: say so in one line and continue.
 - Never copy a hit's code into a new place without telling the user who owns it.
+- Never share a skill without the user's yes to the exact text.
 
 ## Tool contract
 
 MCP server `commonbook`, tool `find_existing`. Its `report_outcome` tool is optional: the hook already measures which hits you use, so you do not need to call it. Describe the intent as what it should do, not how: "send an alert to Telegram from a shell script", not "curl telegram api".
+
+The skills scan and the skip list are one script, installed with the hook: `python3 "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commonbook/hooks/commonbook_skills.py"`.
+
+| The user wants | Arguments |
+|---|---|
+| Which local skills are missing in Commonbook | none (sends names and descriptions; `--dry-run` shows them first) |
+| Never be asked about a skill again | `--skip NAME...` |
+| See which skills are skipped | `--skipped` |
+| Be asked again | `--unskip NAME...` |
+
+Without the script (only the MCP server is connected) `compare_skills` does the comparison; there is no skip list then.
 
 ## Output format
 
