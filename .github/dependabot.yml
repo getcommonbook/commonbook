@@ -1,4 +1,5 @@
-# Weekly update PRs. Review them like any other change; the pinned SHAs and digests only move through these PRs.
+# Weekly update PRs. uv and bun patches merge themselves when CI is green (workflows/dependabot-auto-merge.yml);
+# review the others like any other change; the pinned SHAs and digests only move through these PRs.
 version: 2
 updates:
   - package-ecosystem: github-actions

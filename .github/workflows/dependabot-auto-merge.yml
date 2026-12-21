@@ -1,0 +1,28 @@
+# Dependabot patch updates of the Python (uv) and docs/test (bun) packages merge themselves once every required check
+# of the `protect-main` ruleset is green. Everything else waits for a person: minor and major updates, GitHub Actions
+# (they run with write permissions on Pages), container images, and fastembed (it can change search results, and the
+# retrieval evaluation does not run in CI).
+# This job never checks out or runs code from the pull request. It only switches on GitHub's auto-merge.
+name: dependabot-auto-merge
+on: pull_request
+permissions: {}
+jobs:
+  auto-merge:
+    if: github.server_url == 'https://github.com' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with: { github-token: "${{ github.token }}" }
+      - name: Merge when the required checks pass
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-patch' &&
+          contains(fromJSON('["uv", "bun"]'), steps.meta.outputs.package-ecosystem) &&
+          !contains(steps.meta.outputs.dependency-names, 'fastembed')
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
