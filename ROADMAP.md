@@ -9,6 +9,8 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   for Claude Code, the retrieval eval, the skill gate and the documentation site.
 - v0.2.0: sharing skills and MCP servers, the admin page with an AI review, agent tokens, roles and an audit, sign-in
   with an identity provider, and the portal.
+- v0.3.0: new versions of shared skills, fuller search results with a date per item, more accurate reuse numbers, and
+  a sync that carries on when one git source is down.
 
 ## Not built
 
