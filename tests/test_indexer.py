@@ -562,6 +562,75 @@ def test_a_damaged_history_is_fetched_again_and_a_failing_one_costs_only_the_dat
     assert notes == ["git.example/team/tools: no change dates: git fetch failed: no"]
 
 
+def test_a_history_stopped_halfway_is_made_again(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    run = checkoutmod._run
+
+    def stopped(args, *rest):
+        if str(checkoutmod.HISTORY_DEPTH) in args:
+            raise KeyboardInterrupt
+        return run(args, *rest)
+
+    monkeypatch.setattr(checkoutmod, "_run", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        _days(origin, cache)
+    monkeypatch.undo()
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+
+
+def test_a_history_already_left_halfway_is_made_again(tmp_path):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    history.mkdir(parents=True)
+    _git(history, "init", "-q", "--bare")
+    _git(history, "config", "remote.origin.url", f"file://{origin}")
+    _git(history, "fetch", "-q", "--filter=blob:none", "--depth", "1", "origin", "+refs/heads/main:refs/commonbook/head")
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+
+
+@pytest.mark.parametrize("change", ["a rewritten head", "a merge of an old branch"])
+def test_a_forge_without_partial_clones_never_sends_what_came_before_the_first_sync(tmp_path, change):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    _days(origin, cache)
+    if change == "a rewritten head":
+        _git(origin, "reset", "-q", "--soft", "HEAD~1")
+        _commit(origin, "2026-05-01")
+    else:
+        _git(origin, "checkout", "-qb", "work", "HEAD~2")
+        _w(origin, "docs.txt", "text\n")
+        _commit(origin, "2026-05-01")
+        _git(origin, "checkout", "-q", "main")
+        _git(origin, "-c", "user.email=t@t", "-c", "user.name=t", "merge", "-q", "--no-ff", "-m", "m", "work")
+    _days(origin, cache)
+    first = subprocess.run(["git", "rev-list", "--max-parents=0", "main"], cwd=origin, check=True, capture_output=True,
+                           text=True).stdout.strip()
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    assert subprocess.run(["git", "cat-file", "-e", first], cwd=history, capture_output=True,
+                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode != 0
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2027-06-01")
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2027-06-01"}
+
+
+def test_a_failed_fetch_keeps_the_history_we_have(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    _days(origin, cache)
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    _days(origin, cache)
+    run = checkoutmod._run
+
+    def down(args, *rest):
+        if "--filter=blob:none" in args:
+            raise RuntimeError("git fetch failed: no")
+        return run(args, *rest)
+
+    monkeypatch.setattr(checkoutmod, "_run", down)
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": None}
+    monkeypatch.undo()
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2026-05-01"}
+
+
 def test_a_skill_at_the_top_is_dated_by_its_own_files(tmp_path):
     origin = tmp_path / "origin"
     _w(origin, "SKILL.md", "---\nname: top\ndescription: The top skill.\n---\n")

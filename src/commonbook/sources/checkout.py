@@ -68,6 +68,7 @@ HISTORY = ".history"
 HISTORY_DEPTH = 2000  # commits; an item that last changed before them has no date
 HISTORY_TIMEOUT = 120.0  # seconds per git command: a repository whose history takes longer has no dates
 _HISTORY_REF = "refs/commonbook/head"
+_PARTIAL = "commonbook.partial"  # in the copy's git config, set last: whether the forge leaves the file contents out
 _LOG_HEAD = re.compile(r"\x01([0-9a-f]{40,64}) ([0-9]+)")  # from --format in last_changes
 
 
@@ -177,23 +178,59 @@ def symlinks(path: Path) -> frozenset[str]:
     return frozenset(out)
 
 
-def _fetch_history(repo: Repo, dest: Path, env: dict) -> None:
-    """Bring the bare copy of the default branch's commits and folder listings (no file contents) up to date.
+def _new_history(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """A new history copy at dest. It is made beside the one we have, which stays when this fails or is stopped.
 
-    A new copy starts with one commit, to see whether the forge can leave the contents out. When it can, the last
+    It starts with one commit, to see whether the forge can leave the file contents out. When it can, the last
     HISTORY_DEPTH commits follow. When it cannot, they are not fetched, because that would download every version of
     every file; the copy then grows with each later fetch."""
-    fetch = ["fetch", "--no-tags", "--filter=blob:none"]
-    refs = ["origin", f"+refs/heads/{repo.default_branch}:{_HISTORY_REF}"]
-    new = not (dest / "HEAD").exists()
-    if new:
-        dest.mkdir(parents=True, exist_ok=True)
-        _git(["init", "-q", "--bare"], dest, env, HISTORY_TIMEOUT)
-        _git(["config", "gc.autoDetach", "false"], dest, env, HISTORY_TIMEOUT)  # nothing at work in it after the fetch
+    with tempfile.TemporaryDirectory(prefix=".history-", dir=cache) as td:
+        fresh = Path(td) / "repo"
+        fresh.mkdir()
+        _git(["init", "-q", "--bare"], fresh, env, HISTORY_TIMEOUT)
+        _git(["config", "gc.autoDetach", "false"], fresh, env, HISTORY_TIMEOUT)  # nothing at work in it after a fetch
+        _git(["config", "remote.origin.url", repo.clone_url], fresh, env, HISTORY_TIMEOUT)
+        fetch, refs = _history_fetch(repo)
+        said = _run([*fetch, "--depth", "1", *refs], fresh, env, HISTORY_TIMEOUT).stderr
+        partial = "filtering not recognized" not in said
+        if partial:
+            _git([*fetch, "--depth", str(HISTORY_DEPTH), *refs], fresh, env, HISTORY_TIMEOUT)
+        _git(["config", _PARTIAL, "true" if partial else "false"], fresh, env, HISTORY_TIMEOUT)
+        if dest.is_symlink() or dest.exists():
+            _remove_clone(dest, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fresh.rename(dest)
+
+
+def _history_fetch(repo: Repo) -> tuple[list[str], list[str]]:
+    """The git fetch for a history copy, in two parts: options go between them."""
+    return (["fetch", "--no-tags", "--filter=blob:none"],
+            ["origin", f"+refs/heads/{repo.default_branch}:{_HISTORY_REF}"])
+
+
+def _update_history(repo: Repo, dest: Path, env: dict) -> None:
+    """Fetch what is new into the copy at dest. RuntimeError also when the copy has no _PARTIAL: it was left halfway."""
+    partial = _git(["config", "--local", "--get", _PARTIAL], dest, env, HISTORY_TIMEOUT) == "true"
     _git(["config", "remote.origin.url", repo.clone_url], dest, env, HISTORY_TIMEOUT)
-    said = _run([*fetch, *(["--depth", "1"] if new else []), *refs], dest, env, HISTORY_TIMEOUT).stderr
-    if new and "filtering not recognized" not in said:
-        _git([*fetch, "--depth", str(HISTORY_DEPTH), *refs], dest, env, HISTORY_TIMEOUT)
+    since = []
+    if not partial:
+        # A rewritten head, or a merged branch that is older than this copy, would bring in everything before it, with
+        # file contents. So ask for nothing older than the commits this copy starts with.
+        starts = _git(["log", "--max-parents=0", "--format=%ct", _HISTORY_REF], dest, env, HISTORY_TIMEOUT).split()
+        since = [f"--shallow-since=@{min(map(int, starts))}"]
+    fetch, refs = _history_fetch(repo)
+    _git([*fetch, *since, *refs], dest, env, HISTORY_TIMEOUT)
+
+
+def _fetch_history(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """Bring the bare copy of the default branch's commits and folder listings up to date. A copy that is damaged or
+    was left halfway is made again."""
+    if dest.exists():
+        try:
+            return _update_history(repo, dest, env)
+        except (RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+    _new_history(repo, dest, cache, env)
 
 
 def last_changes(repo: Repo, cache: Path, sha: str, paths: Iterable[str]) -> dict[str, str]:
@@ -202,16 +239,8 @@ def last_changes(repo: Repo, cache: Path, sha: str, paths: Iterable[str]) -> dic
     older than the history we have is left out. RuntimeError, OSError or SubprocessError when there is no history."""
     dest = cache / HISTORY / repo.key
     with _credentials(repo) as env:
-        env["LC_ALL"] = "C"  # _fetch_history reads a warning
-        for again in (dest.exists(), False):  # a damaged copy is made again, once
-            try:
-                _fetch_history(repo, dest, env)
-                break
-            except (RuntimeError, subprocess.SubprocessError):
-                if dest.exists():
-                    _remove_clone(dest, cache)
-                if not again:
-                    raise
+        env["LC_ALL"] = "C"  # _new_history reads a warning
+        _fetch_history(repo, dest, cache, env)
     # The oldest commit of a shallow copy looks as if it added every file: it dates nothing.
     shallow = dest / "shallow"
     cut_off = set(shallow.read_text().split()) if shallow.exists() else set()
