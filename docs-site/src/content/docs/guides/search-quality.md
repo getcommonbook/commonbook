@@ -28,10 +28,13 @@ docker compose run --rm --no-deps -v "$PWD/gold.tsv:/app/gold.tsv:ro" sync \
 
 It reports:
 
-- **recall@1 and recall@5**: how often the right work is first, or in the top 5;
+- **recall@1 and recall@5**: how often `find_existing` puts the right work first, or in its 5 results;
 - **MRR@5**: how high it is on average;
-- **shown by hook**: how often it is also similar enough (0.40 or more) for the hook to show it unasked;
-- **false alarms**: prompts that should find nothing but get a hit the hook would show.
+- **shown by hook**: how often the hook shows it unasked, in its 3 results of 0.40 or more;
+- **false alarms**: prompts that should find nothing but get a hit from the hook.
+
+Recall and MRR use the floor of `find_existing`. If you changed `COMMONBOOK_FIND_MIN_SIM` for the server, set the same
+value for the container that runs the eval.
 
 `--min-recall5 0.8` makes it exit with status 1 below that score, so it can gate a deploy. `--json` gives the full
 report.

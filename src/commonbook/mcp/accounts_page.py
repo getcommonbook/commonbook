@@ -174,7 +174,7 @@ SCRIPT: str = r"""
   var AUDIT = "/admin/api/audit";
   var AUDIT_LIMIT = 100;  // what /admin/api/audit answers without a limit (accounts.AUDIT_DEFAULT)
   var NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-  var accountsSerial = 0;
+  var accountsSerial = 0;  // goes up at each sign-out
   var tableSerial = 0;
 
   var acc = {
@@ -258,7 +258,6 @@ SCRIPT: str = r"""
 
   function loadAccounts() {
     if (!config.accounts) { clearAccounts(); return; }
-    accountsSerial++;
     acc.views.forEach(function (view) { view.hidden = false; });
     acc.navItems.forEach(function (item) { item.hidden = false; });
     acc.confView.hidden = !config.portal;
@@ -348,14 +347,17 @@ SCRIPT: str = r"""
     return typeof value === "string" && value ? formatDate(value) : otherwise;
   }
 
-  // GET one account route into `target`; `render(body, target)` fills it. The target is marked busy meanwhile.
+  // GET one account route into `target`; `render(body, target)` fills it. The target is marked busy meanwhile. Only
+  // the last request for a target fills it, and none does after a sign-out (clearAccounts).
   function fetchInto(path, target, render) {
     var serial = accountsSerial;
+    var turn = target.turn = (target.turn || 0) + 1;
+    function late() { return serial !== accountsSerial || turn !== target.turn; }
     target.textContent = "";
     target.setAttribute("aria-busy", "true");
     target.appendChild(make("p", "hint", "Loading..."));
     request("GET", path).then(function (result) {
-      if (serial !== accountsSerial) { return; }
+      if (late()) { return; }
       target.removeAttribute("aria-busy");
       if (handleAuth(result.status, result.body)) { return; }
       target.textContent = "";
@@ -365,7 +367,7 @@ SCRIPT: str = r"""
       }
       render(result.body, target);
     }, function (err) {
-      if (serial !== accountsSerial) { return; }
+      if (late()) { return; }
       target.removeAttribute("aria-busy");
       target.textContent = "";
       target.appendChild(make("p", "error", err.message));
@@ -583,13 +585,18 @@ SCRIPT: str = r"""
     return token.admin === true ? "Active, administrator" : "Active";
   }
 
+  function hookState(hook) {
+    if (hook.current === true) { return "Up to date"; }
+    return hook.id ? "Another version than this server ships" : "An older version, which does not say which it is";
+  }
+
   function renderTokens(body, target) {
     acc.form.hidden = body.can_create !== true;
     if (body.database === false) {
       target.appendChild(make("p", "error", "The database is not reachable: only tokens from the environment are shown."));
     }
     var tokens = Array.isArray(body.tokens) ? body.tokens : [];
-    var t = table("Agent tokens", ["Name", "Defined in", "Created", "Last used", "State", "Action"]);
+    var t = table("Agent tokens", ["Name", "Defined in", "Created", "Last used", "Claude Code hook", "State", "Action"]);
     var active = 0;
     tokens.forEach(function (token) {
       if (!token || typeof token.name !== "string") { return; }
@@ -601,6 +608,8 @@ SCRIPT: str = r"""
       var created = timeCell(row, env ? null : token.created_at, "-");
       if (!env && token.created_by) { created.appendChild(document.createTextNode(" by " + String(token.created_by))); }
       timeCell(row, token.last_used_at, "Never");
+      var hook = cell(row, token.hook ? hookState(token.hook) + ", last seen " : "Not seen");
+      if (token.hook) { hook.appendChild(timeNode(token.hook.seen_at, "-")); }
       cell(row, tokenState(token));
       var action = cell(row, "");
       if (env) {
@@ -678,8 +687,8 @@ SCRIPT: str = r"""
     line.appendChild(field);
     var copied = make("p", "status", "");
     copied.setAttribute("role", "status");
-    var copy = button("Copy token", "btn", "Copy the token for " + name);
-    var done = button("Done, hide it", "btn soft", "Done: hide the token for " + name);
+    var copy = button("Copy token", "btn", "Copy token for " + name);
+    var done = button("Done, hide it", "btn soft", "Done, hide it: the token for " + name);
     copy.addEventListener("click", function () {
       field.focus();
       field.select();
@@ -1019,7 +1028,8 @@ SCRIPT: str = r"""
       row.hidden = !!action && row.action !== action;
       if (!row.hidden) { shown++; }
     });
-    var latest = rows.length >= AUDIT_LIMIT ? "the latest " + rows.length + " changes" : rows.length + " changes";
+    var latest = rows.length >= AUDIT_LIMIT ? "the latest " + rows.length + " changes" :
+      rows.length + (rows.length === 1 ? " change" : " changes");
     acc.auditShown.textContent = action ? "Showing " + shown + " of " + latest + "." : "Showing " + latest + ".";
   }
   acc.auditFilter.addEventListener("change", filterAudit);
@@ -1105,7 +1115,7 @@ SCRIPT: str = r"""
     target.appendChild(t.wrap);
     var file = "guideline-confirmations-" + gid.replace(/[^A-Za-z0-9._-]/g, "-") + "-" + state + ".csv";
     var actions = make("div", "actions");
-    var csv = button("Download as CSV", "btn soft", "Download this list as CSV");
+    var csv = button("Download as CSV", "btn soft", "Download as CSV: this list");
     csv.addEventListener("click", function () {
       download(CONFIRMATIONS + ".csv?guideline=" + encodeURIComponent(gid) + "&state=" + encodeURIComponent(state),
                file, acc.confStatus, csv);

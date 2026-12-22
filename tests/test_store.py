@@ -26,7 +26,8 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
-        c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_tokens, "
+        c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_hooks, "
+                  "agent_tokens, "
                   "person_roles, people CASCADE")
         c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_totals, searches, events, "
                   "artifact_terms, "
@@ -226,6 +227,18 @@ def test_a_kept_repository_keeps_its_rows_and_others_are_dropped(store, tmp_path
     assert store.sync(tmp_path)["dropped"] == 1
 
 
+def test_a_repository_the_index_lost_track_of_keeps_its_rows(store, tmp_path):
+    _index(tmp_path, {"git.example/a/lost": [_row("skill", "skills/l", "l", "Lost.")],
+                      "git.example/a/gone": [_row("skill", "skills/g", "g", "Gone.")]}, version=5)
+    assert store.sync(tmp_path)["loaded"] == 2
+    state = {"_version": 5, "repos": {}, "unknown": {"rows_from": 3, "except": ["git.example/a/gone"]}}
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    stats = store.sync(tmp_path)
+    assert stats["dropped"] == 1 and len(stats["stale"]) == 1
+    with store.pool.connection() as c:
+        assert c.execute("SELECT repo, name FROM artifacts").fetchall() == [("git.example/a/lost", "l")]
+
+
 # ---------- reuse signals from the hook ----------
 SESSION = "0123456789abcdef"
 TOOL = {"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh"}
@@ -277,8 +290,6 @@ def test_every_hit_carries_a_cosine_so_the_find_floor_applies_to_keyword_hits_to
     """find_existing's floor reads `sim`. The store computes it from the artifact's own embedding for every fused hit,
     whichever list (vector, keyword, rescue) brought it in, so a keyword hit is floored on its real cosine and an
     exact name in the intent keeps it (names_exactly)."""
-    pytest.importorskip("mcp")
-    from commonbook.mcp import server as srv
     from commonbook.search import results
 
     rows = [
@@ -296,7 +307,7 @@ def test_every_hit_carries_a_cosine_so_the_find_floor_applies_to_keyword_hits_to
     named = next(g for g in groups if g["name"] == "zqxwv-relay.sh")
     # A floor above every similarity: only the hit the intent names survives.
     floor = min(max(g["sim"] for g in groups) + 0.01, 1.0)
-    kept, best = srv.above_floor(groups, intent, floor)
+    kept, best = results.above_floor(groups, intent, floor)
     assert [g["name"] for g in kept] == ["zqxwv-relay.sh"]
     others = [g["sim"] for g in groups if g is not named]
     assert best == (max(others) if others else None)
@@ -351,6 +362,18 @@ def test_tokens_are_hashes_with_one_active_name(store):
     assert tokens[0]["last_used_at"].startswith("2033") and usage["alice"].startswith("2033")
     assert tokens[1]["revoked_by"] == "token alice"
     assert [e["action"] for e in store.audit()] == ["token_create", "token_revoke", "token_create"]
+
+
+def test_the_latest_hook_of_each_agent_is_kept(store):
+    assert store.hook_versions() == {}
+    store.record_hook_version("alice", "0123456789ab")
+    store.record_hook_version("bob", None)  # a hook from before it sent its version
+    first = store.hook_versions()
+    assert {a: s["hook"] for a, s in first.items()} == {"alice": "0123456789ab", "bob": None}
+    store.record_hook_version("alice", "ba9876543210")
+    later = store.hook_versions()
+    assert later["alice"]["hook"] == "ba9876543210" and later["alice"]["seen_at"] > first["alice"]["seen_at"]
+    assert later["bob"] == first["bob"]
 
 
 def test_review_settings_are_one_row_with_an_audit(store):
@@ -460,6 +483,51 @@ def test_browse_and_artifact(store, tmp_path):
     assert store.artifact("git.example/acme/tools", "skill", "t/a") is None
     with pytest.raises(ValueError):
         store.browse(offset=-1)
+
+
+def test_weak_hits_and_copies_take_no_places_from_good_ones(store, tmp_path, monkeypatch):
+    """The floor and the copies are handled over the whole index, before the cut to k."""
+    import numpy as np
+
+    from commonbook.db import store as store_mod
+    from commonbook.search import embed, results
+
+    dim = embed.dim()
+
+    def vector(sim):
+        return [sim, (1 - sim * sim) ** 0.5] + [0.0] * (dim - 2)
+
+    rows = [_row("tool", f"copies/{i:02d}/skills/pdf", "pdf-tool", "Read PDF files.") for i in range(40)]
+    rows += [_row("tool", f"weak/{i:02d}", f"weak {i:02d}", "invoice") for i in range(20)]  # the only keyword matches
+    rows += [_row("tool", f"good/{i}", f"good {i}", "Something else.") for i in range(3)]
+    rows.append(_row("tool", "far/talk.sh", "talk.sh", "Not like it at all."))
+    sims = [0.8] * 40 + [0.3 + i / 1000 for i in range(20)] + [0.5, 0.45, 0.41] + [0.1]
+    real = embed.embed_passages
+    monkeypatch.setattr(store_mod.embed, "embed_passages", lambda texts: ([vector(s) for s in sims], real(texts)[1]))
+    _load(tmp_path, "a" * 40, rows)
+    assert store.sync(tmp_path)["artifacts"] == len(rows)
+    sparse = embed.embed_query("invoice")[1]
+    monkeypatch.setattr(store_mod.embed, "embed_query", lambda q: (np.array(vector(1.0)), sparse))
+
+    groups, _ = results.find_above(store, "invoice", 4, 0.40)
+    assert [(g["name"], g["copies"]) for g in groups] == [("pdf-tool", 39), ("good 0", 0), ("good 1", 0), ("good 2", 0)]
+    assert groups[0]["path"] == "copies/00/skills/pdf"
+    groups, _ = results.find_above(store, "invoice for talk.sh", 5, 0.40)
+    assert [g["name"] for g in groups][-1] == "talk.sh" and len(groups) == 5
+    assert results.find_above(store, "invoice", 3, 0.9) == ([], 0.8)
+    assert len(results.find(store, "invoice", 30)) == 25  # without a floor: every distinct artifact there is
+
+
+def test_rows_from_before_item_dates_lose_their_date(store, tmp_path):
+    _load(tmp_path, "a" * 40, [_row("tool", "t/a", "alpha", "a")])  # index version 2: the date of the head commit
+    store.sync(tmp_path)
+    store.ensure()
+    assert store.browse()[0]["last_commit"] is None
+    state = json.loads((tmp_path / "state.json").read_text())
+    (tmp_path / "state.json").write_text(json.dumps({**state, "_version": 5}))
+    store.sync(tmp_path)
+    store.ensure()
+    assert store.browse()[0]["last_commit"].startswith("2026-12-01")
 
 
 def test_guideline_confirmations_keep_the_first_time_per_version(store):

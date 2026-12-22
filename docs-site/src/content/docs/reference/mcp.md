@@ -27,9 +27,17 @@ Hits below the floor are not listed, so a weak match is not presented as an answ
 says that explicitly and gives only the best score, for example
 `Nothing in the index matched strongly enough, so building is fine (best similarity 0.371, floor 0.4).`
 Two kinds of hit are kept below the floor: one whose intent names it literally (an identifier-like name such as
-`talk.sh` or `netbox-sync`), and one without a usable score. Fewer than `k` results can therefore come back.
+`talk.sh` or `netbox-sync`), and one without a usable score. The floor works on the whole index, before the cut to `k`:
+fewer than `k` results means that no more items pass.
 An invalid value logs a warning at start and falls back to `0.40`. `COMMONBOOK_FIND_MIN_SIM=0` switches the floor off. See
 [Environment](../environment/).
+
+**Copies.** Copies of one item (same kind, name and summary) are one result, with the others under "also in". The copy
+with an owner in `CODEOWNERS` is shown, then the one in the fewest folders, then the first by repository and path.
+
+**Last change.** The date is that of the last commit that touched the item: its file, or any file in its folder. It says
+"update date unknown" when that commit is too old to know about, see
+[How it works](../../start/how-it-works/#when-an-item-last-changed).
 
 ### `report_outcome`
 
@@ -83,8 +91,7 @@ now. The whole route is described in [Share skills](../../guides/share-skills/).
 What the server does, in this order:
 
 1. It checks `SKILL.md` for the characters no text may hold (see [Path and character rules](#path-and-character-rules))
-   and reads `name` and `description` from its frontmatter. Both are required, and the description needs at least
-   20 characters.
+   and reads `name` and `description` from its [frontmatter](#frontmatter).
 2. It refuses when a skill of that name is already in the index, gives its link and says how to propose a new version.
    With `update` it skips this step.
 3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
@@ -92,8 +99,8 @@ What the server does, in this order:
 4. It checks the other files against the [path and character rules](#path-and-character-rules): how many there are,
    their size, their paths and every text.
 5. It checks every text and every path by pattern for secrets (private keys, access tokens, JSON web tokens,
-   authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`, `token` or
-   `api_key`) and private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the
+   authorization headers and bearer tokens, Slack webhook addresses, a password in a URL, a value after `password`,
+   `secret`, `token` or `api_key`) and private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the
    call. The answer names the file, the line and the kind (`scripts/run.sh line 2: private IP address`), or for a
    path `path of notes/***.md: access token` with the matched part replaced by `***`. It lists at most 20 findings
    and never the value.
@@ -131,11 +138,28 @@ checks above apply to it as to a new skill. The differences:
 - The answer names the changed, added and removed files. Until an administrator approves, agents get the current version.
 - One proposal per skill name can wait, new or not.
 
+#### Frontmatter
+
+`share_skill` and `share_mcp` read the frontmatter with the indexer's own code, so a proposal that is accepted is
+indexed under the name and description the administrator saw. A refusal says what to change. The rules:
+
+- The first line is `---`, and the next line that starts with `---` holds nothing else. A byte order mark before the
+  first line is fine.
+- The block between them is valid YAML without aliases (`*name`). The usual mistake is a colon and a space inside a
+  plain value. Write `description: >` then, and put the text on the next line, indented.
+- `name` and `description` are there once each and are text. A name such as `2024` needs quotes.
+- The name is at most 120 characters, and gives a folder name of 1 to 64 lower case letters, digits and single dashes.
+- The block is at most 8192 characters.
+- The description is at least 20 characters. The index keeps the first 400; `find_existing` shows 200 of them.
+
+The Claude Code hook has no YAML parser. It checks the dashes, the name and the length of the description; only the
+server checks the rest.
+
 #### Path and character rules
 
 This is the full list of rules for the files of a shared skill. `share_skill` refuses a proposal that breaks one of
-them. The Claude Code hook (`commonbook_skills.py --bundle`) checks them on the user's machine, the admin page lists
-only proposals that keep them, and `get_skill` returns only files that keep them.
+them. The Claude Code hook (`commonbook_skills.py --bundle`) checks them on the user's machine, the admin page shows
+and approves only proposals that keep them, and `get_skill` returns only files that keep them.
 
 Sizes:
 
@@ -159,12 +183,23 @@ Paths of the other files:
 Characters, in every text (`SKILL.md` and `MCP.md` included):
 
 - No NUL and no lone surrogate.
-- No invisible, bidi or control characters: zero-width characters and direction marks (U+200B to U+200F), bidi
-  embeddings and overrides (U+202A to U+202E), bidi isolates (U+2066 to U+2069), the line and paragraph separators
-  (U+2028, U+2029), a byte order mark (U+FEFF) anywhere but as the very first character, the C0 controls other than
-  tab, line feed and carriage return, DEL (U+007F) and the C1 controls (U+0080 to U+009F).
+- No control characters: the C0 controls other than tab, line feed and carriage return, DEL (U+007F) and the C1
+  controls (U+0080 to U+009F).
+- No line or paragraph separator (U+2028, U+2029), and a byte order mark (U+FEFF) only as the very first character.
+- No invisible or bidi characters: everything Unicode calls
+  [default ignorable](https://www.unicode.org/reports/tr44/), such as zero-width spaces,
+  direction marks, bidi controls, soft hyphens, word joiners and tag characters, and the interlinear annotation marks
+  (U+FFF9 to U+FFFB). Three of them may stand where ordinary text uses them:
+  - the zero-width non-joiner (U+200C) and joiner (U+200D) right after a letter of a script that joins letters, such
+    as Persian or Hindi;
+  - the joiner between two emoji, as in a family emoji;
+  - the emoji and text selectors (U+FE0F, U+FE0E) right after an emoji or symbol, and in a keycap such as 1️⃣.
 
-A refusal names the path and the line, never the content.
+Direction marks (U+200E, U+200F, U+061C) are refused in Arabic and Hebrew texts too, because they can change the order
+a reader sees. The flags of England, Scotland and Wales are written with tag characters, so they are refused as well.
+The indexer removes the same characters from every text it reads, whoever wrote it.
+
+A refusal names the path, the line and the code of the character (`U+202E`), never the content.
 
 ### `get_skill`
 
@@ -232,7 +267,7 @@ description, never the code. It is listed with `share_skill`, under the same
 |---|---|---|
 | `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
 
-The text (`MCP.md`) starts with a frontmatter block with `name` and `description` (at least 20 characters), followed
+The text (`MCP.md`) starts with a [frontmatter](#frontmatter) block with `name` and `description`, followed
 by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
 where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
 secret, replace private details and show the user the exact text first.
@@ -293,12 +328,17 @@ stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `u
 `[{"path": "...", "text": "..."}]` sorted by path, empty for an MCP server; every text is read at the commit
 `sha`), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
 `<path> line N: kind` for a finding in a text, for example `SKILL.md line 3: e-mail address`, and
-`path of <path>: kind` for a finding in a path, with the matched part replaced by `***`) and `review` (`null`, or
-`verdict`, `summary` and `points`). Approve and reject answer `{"ok": true}`. Any other answer is
+`path of <path>: kind` for a finding in a path, with the matched part replaced by `***`, and first why the index
+could not read the frontmatter, if so) and `review` (`null`, or
+`verdict`, `summary` and `points`). A proposal whose files are not as described below has only `id`, `kind`, `name`,
+`sha`, `created` and `"unreadable": true`. Approve and reject answer `{"ok": true}`. Any other answer is
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.
 
-**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
-of the shared repository itself (not from a fork), goes into its default branch, and only adds new files inside its
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`
+or `share-mcp/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull
+request is not listed, and approving or rejecting it through Commonbook answers 404.
+
+**What can be approved.** A proposal that only adds new files inside its
 own folder: `skills/<name>/SKILL.md` and at most 50 more under `skills/<name>/` for a skill, only `mcps/<name>/MCP.md`
 for an MCP server. Nothing else may be modified, renamed or deleted; every file must be a plain or executable file
 (git mode `100644` or `100755`; no symlink `120000`, no submodule `160000`) and its path must follow the
@@ -310,12 +350,14 @@ parent, the pull request's `merge_base` (`GET /repos/{owner}/{repo}/git/commits/
 the git trees of the two commits (`GET /repos/{owner}/{repo}/git/trees/{sha}`, every page until `truncated` is
 false): the top of the repository may differ only in `skills` (or `mcps`), that folder only in a new entry
 `<name>`, and that new folder is listed recursively. Trees are compared by object id, so unchanged folders are never
-read. Anything else is not listed, and approving or rejecting it through Commonbook answers 404.
+read. A proposal that is anything else, usually because somebody changed its branch on the forge, is listed as
+`unreadable`: approving it answers 404, and rejecting it works, which frees its name.
 
 **Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
 (a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server
 also tells the forge to merge only that commit. A name that is in the shared list in the meantime gives a 409 as well;
-reject that proposal. A body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
+reject that proposal. So does a `SKILL.md` or `MCP.md` whose [frontmatter](#frontmatter) the index could not read. A
+body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
 
 | Status | Meaning |
 |---|---|
@@ -324,10 +366,10 @@ reject that proposal. A body that is missing, is not JSON, has another content t
 | 401 | no token and no valid session, or a token the server does not know |
 | 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
 | 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
-| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
-| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), it is not a proposal in the sense above, or approve: it cannot be approved in the sense above |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, the index could not read its frontmatter, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
-| 503 | the shared skills repository could not be reached |
+| 503 | the shared skills repository could not be reached, or approve: it did not say in time whether it merged the proposal. The server looks 5 times, 2 seconds apart, before it answers this; load the list again to see how it ended |
 
 The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
 server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
@@ -348,7 +390,7 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 
 | Route | What |
 |---|---|
-| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin` and `last_used_at`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false` and `ignored` (the environment has the same name). Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
+| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin`, `last_used_at` and `hook`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false`, `ignored` (the environment has the same name) and `hook`. `hook` is `null`, or `{"id", "seen_at", "current"}`: the hook that last asked for a hint with this token (`id` is `null` when it sent none) and whether it is the one of this release. Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
 | `POST /admin/api/tokens` | body `{"name": "<agent>"}`: makes a token. 201 `{"id", "name", "token", "notice"}`. `token` is the raw token: this is the only answer that holds it |
 | `POST /admin/api/tokens/<id>/revoke` | revokes a database token; `{"ok": true}`. 404 for an id that is not an active database token: environment tokens are revoked in the environment |
 | `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `granted` (per role `{"by", "at"}`: who gave it and when; `by` is `null` when that person was removed since), `me` and `current_issuer` |
@@ -365,12 +407,13 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | 401, 403, 415 | as for the proposal routes |
 | 404 | no such token or person |
 | 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or a signed-in caller changes their own roles or record (grant, revoke or remove; a token administrator has no record) |
-| 503 | the database could not be reached |
+| 503 | the database could not be reached. With `Retry-After` when it is the token or session that cannot be checked |
 
 Database tokens are checked after the environment tokens, against a copy kept in each server process that is read
 again after 5 seconds. A revocation takes effect at once in the process that handled it and within 5 seconds in
-others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
-role) until it can. Environment tokens never wait for the database. Each change is logged as
+others; a process that cannot read the database for 30 seconds answers database tokens (and sessions that rest on a
+role) with 503 and `Retry-After` until it can, on every route that takes a token. The same goes for an unknown token,
+because nobody can tell the two apart then. Environment tokens never wait for the database. Each change is logged as
 `accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
 
 #### AI review settings
@@ -413,9 +456,9 @@ session itself. The answers are not cached and send no `Referer`.
 | Route | What |
 |---|---|
 | `GET /admin/login` | starts a sign-in: a redirect to the provider's authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`, redirect URI `<COMMONBOOK_PUBLIC_URL>/admin/callback`) and a signed, `HttpOnly`, `SameSite=Lax` cookie with those values for 10 minutes. 503 when the provider's discovery document cannot be read or used |
-| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read or 4 sign-ins are already being finished. A failed callback clears only the pre-login cookie, never an existing session |
-| `POST /admin/logout` | clears the session cookie (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
-| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 401 otherwise |
+| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read, 4 sign-ins are already being finished, or the database is down and Commonbook cannot see what the account may do (with `Retry-After`; not counted as a sign-in). A failed callback clears only the pre-login cookie, never an existing session |
+| `POST /admin/logout` | clears the session cookie, and the portal's (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
+| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 503 when a session that rests on a role cannot be checked; 401 otherwise |
 
 The session cookie is `__Host-commonbook-admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, path `/`; without the
 prefix and `Secure` only when `COMMONBOOK_PUBLIC_URL` is plain `http`). It holds the subject, a display name and the
@@ -469,7 +512,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | Path | Token | What |
 |---|---|---|
 | `POST /mcp` | yes | MCP (streamable HTTP) |
-| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
+| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Optional: `min_sim`, and `hook` (12 lower-case hex characters), the version of the hook. Anything else in `hook` is ignored. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
@@ -477,9 +520,9 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin/api/proposals`, `GET /admin/api/proposals/handled`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject`, `GET` and `POST /admin/api/proposals/<id>/review` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
 | `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
-| `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
+| `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |
-| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
+| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable or a query fails |
 
 `POST /hint` and `POST /signal` are meant for the hook, not for browsers, and are strict:
 
@@ -487,6 +530,10 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 - the `Content-Type` must be `application/json` (415 otherwise);
 - a request that carries an `Origin` header is refused (403) unless the server listens on loopback and the origin is
   a loopback one. No browser client uses these routes. `/metrics` gets the same Host and Origin checks.
+
+`POST /hint` also takes `min_sim`, the least cosine similarity a hit needs. The server then returns up to `k` hits that
+pass, with the same exception for a literal name as `find_existing`, and repeats `min_sim` in the answer. Without it
+nothing is dropped, and hits of 0.40 or more come first. Anything but a number is a 400.
 
 The `POST /signal` body has exactly these fields; anything else is a 400:
 

@@ -15,6 +15,11 @@ are refused until a read succeeds. A revocation on this instance takes the token
 another instance stops accepting it within CACHE_SECONDS (STALE_SECONDS at worst, when it cannot reach the database).
 The presented hash is compared in constant time with every hash in the copy.
 
+"Cannot check" is not "not allowed". A yes counts from any copy that may still be used. A no counts only from a copy
+younger than CACHE_SECONDS: what an older one lacks may have been added since. Everything else is CannotCheck, which the
+callers answer with 503 and Retry-After. Nobody gets in on it, but an agent keeps its token and a person is not sent to
+the sign-in, which could not help them.
+
 Last used. A use is noted in memory and written at most every LAST_USED_SECONDS per process, never per request.
 
 People and roles. Everyone who signs in with the identity provider is recorded (table people: issuer, subject, name,
@@ -38,7 +43,7 @@ import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
 
@@ -53,8 +58,9 @@ log = logging.getLogger("commonbook.accounts")
 
 TOKEN_BYTES = 32  # from secrets: 256 bits, written as 64 hex characters, like `openssl rand -hex 32`
 CACHE_SECONDS = 5.0  # a copy of the database tokens and roles older than this is read again before it is used
-STALE_SECONDS = 30.0  # a copy older than this is not used at all: database tokens and role sessions are refused
+STALE_SECONDS = 30.0  # a copy older than this is not used at all: database tokens and role sessions get a 503
 WAIT_SECONDS = 2.0  # the longest a request waits for that read
+RETRY_AFTER = {"Retry-After": "10"}  # seconds, on every 503 for CannotCheck
 LAST_USED_SECONDS = 60.0  # last-used times are written at most this often per process
 ACTIVE_TOKENS_MAX = 500  # active database tokens; each request with an unknown token compares against all of them
 AUDIT_DEFAULT = 100
@@ -62,8 +68,13 @@ BODY_MAX = 1024  # bytes of a JSON body on these routes
 RESERVED_NAMES = frozenset({"default"})  # the name of COMMONBOOK_MCP_TOKEN, also when it is not set
 AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the rule of server._AGENT_NAME; a test keeps them equal
 ADMINS_ENV = "COMMONBOOK_ADMINS"  # server.ADMINS_ENV; a test keeps them equal
+# The Claude Code hook this release comes with, as hook_id() in integrations/claude-code/hooks/commonbook_hint.py gives it.
+# A constant, because the image and the wheel do not hold integrations/; tests/test_hint.py fails when it is out of date.
+SHIPPED_HOOK = "cb7815cede15"
+HOOK_ID = re.compile(r"[0-9a-f]{12}")
 UNAVAILABLE = "the database is unavailable right now; try again later"
 NO_STORE = {"Cache-Control": "no-store"}
+UNCHECKED_KEY = "commonbook.unchecked"  # True in the ASGI scope: nobody can check this request's token or session now
 NEW_TOKEN_NOTICE = ("Copy this token now and give it to its owner through a private channel. Commonbook keeps only its "
                     "hash, so it will not be shown again.")
 # Nobody changes their own roles or removes themselves: a role given to yourself would outlast your group or e-mail
@@ -80,8 +91,29 @@ SESSION_PATHS = (re.escape(API) + r"/(?:tokens(?:/[0-9]+/revoke)?|people(?:/[0-9
                  r"|administrators|audit)")
 
 
+def hook_of(seen: dict | None, since: str | None = None, until: str | None = None) -> dict | None:
+    """The hook last seen for a token name, as the token list shows it: its id (None for a hook from before it sent
+    one), when, and whether it is the one this release comes with. None when there was none, or not while the token was
+    active (`since` to `until`): a name can be used again after a revocation."""
+    if seen is None:
+        return None
+    at = datetime.fromisoformat(seen["seen_at"])
+    if (since and at < datetime.fromisoformat(since)) or (until and at > datetime.fromisoformat(until)):
+        return None
+    return {"id": seen["hook"], "seen_at": seen["seen_at"], "current": seen["hook"] == SHIPPED_HOOK}
+
+
 def _monotonic() -> float:  # a seam for tests
     return time.monotonic()
+
+
+class CannotCheck(Exception):
+    """The database cannot be read, so nobody knows whether this token or person is allowed. Never let them in on it."""
+
+
+def cannot_check() -> JSONResponse:
+    """The answer to CannotCheck for anything but a page."""
+    return JSONResponse({"error": UNAVAILABLE}, status_code=503, headers={**NO_STORE, **RETRY_AFTER})
 
 
 class AccountStore(Protocol):
@@ -98,6 +130,8 @@ class AccountStore(Protocol):
     def revoke_token(self, token_id: int, actor: dict) -> str | None: ...
 
     def list_tokens(self) -> tuple[list[dict], dict[str, str]]: ...
+
+    def hook_versions(self) -> dict[str, dict]: ...
 
     def record_sign_in(self, issuer: str, subject: str, name: str | None, email: str | None, email_verified: bool,
                        idp_admin: str) -> int: ...
@@ -238,9 +272,9 @@ class Accounts:
             self._loading = (loop, future)
             return future
 
-    async def _current(self) -> _Copy | None:
-        """A copy younger than STALE_SECONDS, read again first when it is older than CACHE_SECONDS; None when there
-        is none."""
+    async def _current(self) -> _Copy:
+        """A copy younger than STALE_SECONDS, read again first when it is older than CACHE_SECONDS; CannotCheck when
+        there is none."""
         copy = self._copy
         if copy is None or _monotonic() - copy.at >= CACHE_SECONDS:
             future = self._start_load()
@@ -251,8 +285,15 @@ class Accounts:
                     pass  # the read goes on; this request uses what there is
             copy = self._copy
         if copy is None or _monotonic() - copy.at >= STALE_SECONDS:
-            return None
+            raise CannotCheck()
         return copy
+
+    @staticmethod
+    def _missing(copy: _Copy) -> None:
+        """The copy does not have what was asked for. CannotCheck when it should have been read again: a token or a
+        person added since would be missing from it too."""
+        if _monotonic() - copy.at >= CACHE_SECONDS:
+            raise CannotCheck()
 
     def changed(self, token_id: int | None = None, subject: str | None = None, forgotten: bool = False) -> None:
         """After a change made here: take a revoked token, a role or a removed person out of the copy now, and read it
@@ -269,18 +310,17 @@ class Accounts:
 
     # ---------- the request path ----------
     async def token_name(self, presented: bytes) -> str | None:
-        """The name of the active database token whose sha256 is `presented`, or None. Every hash in the copy is
-        compared, in constant time, with no early exit."""
+        """The name of the active database token whose sha256 is `presented`, or None; CannotCheck when nobody can
+        tell. Every hash in the copy is compared, in constant time, with no early exit."""
         if not self.check_tokens:
             return None
         copy = await self._current()
-        if copy is None:
-            return None
         match = None
         for token_id, name, digest in copy.tokens:
             if hmac.compare_digest(presented, digest) and match is None:
                 match = (token_id, name)
         if match is None:
+            self._missing(copy)
             return None
         self.note_use(db=match[0])
         return match[1]
@@ -301,35 +341,43 @@ class Accounts:
                 pass  # no event loop in this thread: the next request's read writes them
 
     async def session_holds(self, session: oidc_mod.Session) -> bool:
-        """False for a session that rests on a role the person no longer has (or when that cannot be checked)."""
+        """False for a session that rests on a role the person no longer has; CannotCheck when nobody can tell."""
         if session.via != "role":
             return True
         copy = await self._current()
-        return copy is not None and session.sub in copy.admins
+        if session.sub in copy.admins:
+            return True
+        self._missing(copy)
+        return False
 
-    async def person_state(self, sub: str) -> tuple[bool, bool, bool] | None:
-        """For the portal's member sessions: whether the person at the configured issuer is recorded in people, holds
-        the member role, and holds the admin role; None when that cannot be checked."""
+    async def person_allowed(self, sub: str, allowed: Callable[[bool, bool], bool]) -> bool:
+        """For the portal's member sessions: whether the person at the configured issuer is recorded in people and
+        `allowed` says yes to (holds the member role, holds the admin role). CannotCheck when nobody can tell."""
         copy = await self._current()
-        if copy is None:
-            return None
-        return sub in copy.people, sub in copy.members, sub in copy.admins
+        if sub in copy.people and allowed(sub in copy.members, sub in copy.admins):
+            return True
+        self._missing(copy)
+        return False
 
     # ---------- sign-in ----------
     def after_sign_in(self, login: oidc_mod.OidcLogin, done: oidc_mod.Finished) -> oidc_mod.Finished:
         """Record who signed in, and give a session to someone whose admin role is in Commonbook. Runs in a worker
-        thread. A failure to record is logged and changes nothing; a role that cannot be read gives no session."""
+        thread. A failure to record is logged and noted in the result (`recorded`), for the portal. CannotCheck when
+        the roles of someone who is not an administrator otherwise cannot be read."""
         issuer = login.config.issuer
         try:
             store = self._get_store()
         except Exception as e:
             _failed("could not record a sign-in", e)
-            return done
+            if done.session is None:
+                raise CannotCheck() from None
+            return replace(done, recorded=False)
         try:
             store.record_sign_in(issuer, done.sub, done.name or None, done.email, done.email_verified,
                                  done.via if done.session is not None else "")
         except Exception as e:
             _failed("could not record a sign-in", e)
+            done = replace(done, recorded=False)
         else:
             if self.portal:
                 self.changed()  # the next request reads the people again, so a new member's session holds at once
@@ -339,11 +387,12 @@ class Accounts:
             roles = store.roles_of(issuer, done.sub)
         except Exception as e:
             _failed("could not read the roles of a person who signed in", e)
-            return done
+            raise CannotCheck() from None
         if "admin" not in roles:
             return done
-        return login.issue(done.sub, done.name, "role", done.email, done.email_verified, done.groups, done.to,
+        made = login.issue(done.sub, done.name, "role", done.email, done.email_verified, done.groups, done.to,
                            done.back)
+        return replace(made, recorded=done.recorded)
 
     # ---------- what the page shows ----------
     def store(self) -> AccountStore:
@@ -422,19 +471,21 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         pending = accounts.pending_env_use()
         try:
             database, usage = await in_store(lambda: accounts.store().list_tokens())  # type: ignore[misc]
+            hooks: dict = await in_store(lambda: accounts.store().hook_versions())  # type: ignore[assignment]
             available = True
         except Exception as e:
             _failed("could not list the database tokens", e)
-            database, usage, available = [], {}, False
+            database, usage, hooks, available = [], {}, {}, False
         rows = []
         for name, variable in accounts.env_tokens.items():
             times = [datetime.fromisoformat(usage[name])] if usage.get(name) else []
             if name in pending:
                 times.append(datetime.fromtimestamp(pending[name], UTC))
             rows.append({"name": name, "source": "environment", "defined_in": variable, "admin": name in accounts.admins,
-                         "last_used_at": max(times).isoformat() if times else None})
+                         "last_used_at": max(times).isoformat() if times else None, "hook": hook_of(hooks.get(name))})
         for token in database:
             rows.append({**token, "source": "database", "admin": False,
+                         "hook": hook_of(hooks.get(token["name"]), token["created_at"], token["revoked_at"]),
                          "ignored": token["revoked_at"] is None and token["name"] in accounts.env_tokens})
         answer: dict[str, object] = {"tokens": rows, "can_create": accounts.check_tokens, "database": available}
         if not available:

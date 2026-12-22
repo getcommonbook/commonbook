@@ -11,13 +11,19 @@ GitHub Actions or Gitea Actions on every pull request that changes a skill.
    dashes) and a `description` of 20 to 1024 characters, and has instructions after it.
 2. **Security.** No secrets, no `curl … | sh`, no decoded payload piped into a shell, no `rm -rf /` or `~`, no
    `chmod 777`, no reads of credential files, no hidden unicode (bidi controls, zero-width characters) and no
-   prompt-injection text. Scripts that come with the skill are scanned too. A skill that fails here is never sent to
-   a model.
+   prompt-injection text. Every file of the skill is scanned, whatever its extension, and a command that goes on after
+   a backslash or a pipe is read as one line. In `.ini`, `.cfg`, `.conf`, `.properties` and `.env` files a password
+   without quotes counts too. A text file over 512 KiB fails; of a larger binary the first 512 KiB are scanned. A skill
+   that fails here is never sent to a model.
 3. **Eval.** Every case in `evals/<name>.json` runs twice: with the skill as system prompt, and without it. The
    skill passes when it reaches `min_pass` (80% by default) **and** does better than no skill at all. A skill that
    adds nothing fails, however well it scores.
 
 Structure and security need nothing and always block. The eval needs one secret, see below.
+
+A changed file under `skills/` that belongs to no skill fails the gate as well: one outside a folder
+`skills/<name>/` with a `SKILL.md` in it, such as a skill nested one folder deeper, or scripts that stay behind when the
+`SKILL.md` is removed. Removing a skill as a whole is fine.
 
 :::caution
 The gate is a lint, not a security boundary. It catches mistakes and the obvious tricks, and it cannot prove a skill

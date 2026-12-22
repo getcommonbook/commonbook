@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Shape raw search hits into something an agent can act on.
 
-find()        the one search path of find_existing, the hook and the eval: overfetch, then group().
+find_above()  the one search path of find_existing, the hook and the eval: at most k distinct artifacts that pass a
+              similarity floor (above_floor).
+find()        the same search without a floor, for the portal and the command line.
 group()       merges copies of the same artifact found in several repositories.
 present()     adds age and owner and the advice about reuse, extend or build.
 to_markdown() renders the presented result as compact Markdown for an agent; a result with "below_floor" (set by
@@ -11,11 +13,15 @@ sanitize_hit() one hit with every indexed field cleaned and capped; present(), t
 """
 from __future__ import annotations
 
+import logging
 import math
+import os
 import posixpath
 import re
 import unicodedata
 from datetime import datetime, timezone
+
+log = logging.getLogger("commonbook.search")
 
 SUMMARY_MAX = 200
 NAME_MAX = 120
@@ -44,13 +50,109 @@ _INVISIBLE = frozenset(
 _DASH_RUN = re.compile(r"-{3,}")
 _QUOTE_WORDS = re.compile(r"\b(begin|end)(\s+)quoted\b", re.I)
 ALSO_IN_MAX = 3
-OVERFETCH = 3  # fetch k*3 hits so grouping copies of one artifact still leaves k distinct results
+FIND_MIN_SIM_ENV = "COMMONBOOK_FIND_MIN_SIM"
+# Cosine similarity of a hit to the intent, the same `sim` the hook filters on (its DEFAULT_MIN_SIM, evals.MIN_SIM).
+FIND_MIN_SIM_DEFAULT = 0.40
+
+
+def find_above(store, intent: str, k: int, min_sim: float,
+               kinds: list[str] | None = None) -> tuple[list[dict], float | None]:
+    """(groups, best_below): at most k distinct artifacts that pass the floor `min_sim`, best first, and the best
+    similarity among the ones left out. The store puts what passes first and then the closest of the rest, so when
+    `groups` is empty nothing in the whole index passes, and best_below is the best score there is."""
+    hits = store.search(intent, k, kinds, min_sim=min_sim, names=names_in(intent))
+    kept, best_below = above_floor(group(hits, len(hits)), intent, min_sim)
+    return kept[:k], best_below
 
 
 def find(store, intent: str, k: int, kinds: list[str] | None = None) -> list[dict]:
-    """At most k distinct artifacts for an intent. find_existing, /hint and the eval all search through here,
-    so the eval measures exactly what agents get."""
-    return group(store.search(intent, k * OVERFETCH, kinds), k)
+    """At most k distinct artifacts for an intent, however weak the match."""
+    return group(store.search(intent, k, kinds), k)
+
+
+def find_min_sim(raw: str | None = None) -> float:
+    """COMMONBOOK_FIND_MIN_SIM (or `raw`): the lowest cosine similarity a find_existing hit needs. Unset or blank is
+    FIND_MIN_SIM_DEFAULT; 0 turns the floor off. Anything but a number from 0 to 1 is logged as a warning and the
+    default is used, so a typo cannot take the server down or let every weak hit through."""
+    value = os.environ.get(FIND_MIN_SIM_ENV) if raw is None else raw
+    text = (value or "").strip()
+    if not text:
+        return FIND_MIN_SIM_DEFAULT
+    try:
+        floor = float(text)
+    except ValueError:
+        floor = math.nan
+    if not (math.isfinite(floor) and 0 <= floor <= 1):
+        log.warning("%s must be a number from 0 to 1 (0 turns the floor off), not %r; using %s",
+                    FIND_MIN_SIM_ENV, text[:40], FIND_MIN_SIM_DEFAULT)
+        return FIND_MIN_SIM_DEFAULT
+    return floor
+
+
+def similarity(hit: dict) -> float | None:
+    """The hit's cosine similarity, or None when it has none (missing, not a number, NaN or infinite)."""
+    sim = hit.get("sim")
+    if isinstance(sim, bool) or not isinstance(sim, (int, float)):
+        return None
+    try:
+        return float(sim) if math.isfinite(sim) else None
+    except OverflowError:  # a whole number too large for a float
+        return None
+
+
+# An identifier-like name: no whitespace, and at least one '-', '_', '.' or digit ("talk.sh", "netbox-sync",
+# "pdf_tools", "s3sync"). A plain word ("backup", "Usage") or a title ("Getting started") is too common to count.
+_IDENTIFIER_NAME = re.compile(r"[\w.-]*[-_.\d][\w.-]*")
+_NAME_END = re.compile(r"\Z|\.(?!\w)")  # where a name may end inside a run of name characters
+
+
+def names_exactly(hit: dict, intent: str) -> bool:
+    """True when the intent contains the hit's identifier-like name as a whole term ("is there a talk.sh?" names
+    talk.sh, "my-talk.sh" and "talk.shell" do not). Such a hit is the one the agent asked about, however low its
+    cosine similarity; dropping it would tell the agent to build what it just named."""
+    name = hit.get("name")
+    if not isinstance(name, str):
+        return False
+    name = name.strip().casefold()
+    if len(name) < 3 or not _IDENTIFIER_NAME.fullmatch(name):
+        return False
+    # Before the name: no word character, '-' or '.'; after it: no word character or '-', and no '.' that goes on
+    # with a word character (a sentence may end right after the name).
+    term = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)")
+    return term.search(intent.casefold()) is not None
+
+
+def names_in(intent: str) -> list[str]:
+    """The names, in lower case, that names_exactly accepts for this intent, so the store can look them up."""
+    found = set()
+    for text in {intent.lower(), intent.casefold()}:
+        for run in re.findall(r"[\w.-]+", text):
+            for end in range(2, min(len(run), NAME_MAX) + 1):
+                if (_NAME_END.match(run, end) and _IDENTIFIER_NAME.fullmatch(run, 0, end)
+                        and len(run[:end].casefold()) >= 3):
+                    found.add(run[:end])
+    return sorted(found)
+
+
+def above_floor(groups: list[dict], intent: str, min_sim: float) -> tuple[list[dict], float | None]:
+    """(kept, best_below): the groups at or above `min_sim` in their order, and the best similarity among the ones
+    left out (None when none was left out).
+
+    The floor reads the same `sim` as the hook: the cosine similarity between the intent and the artifact, which the
+    store computes for every hit, also for one that only the keyword list found or that the rescue lifted. Two
+    exceptions keep a hit: one without a usable `sim` (the hook counts that as close too) and one whose name the
+    intent contains exactly (names_exactly). A floor of 0 or less keeps everything."""
+    if min_sim <= 0:
+        return list(groups), None
+    kept: list[dict] = []
+    best_below: float | None = None
+    for g in groups:
+        sim = similarity(g)
+        if sim is None or sim >= min_sim or names_exactly(g, intent):
+            kept.append(g)
+        else:
+            best_below = sim if best_below is None else max(best_below, sim)
+    return kept, best_below
 
 
 def _norm_name(hit: dict) -> str:
@@ -65,31 +167,39 @@ def _basename(hit: dict) -> str:
     return posixpath.basename((hit.get("path") or "").rstrip("/")).casefold()
 
 
-def _same_artifact(a: dict, b: dict) -> bool:
-    if a.get("kind") != b.get("kind") or _norm_name(a) != _norm_name(b):
-        return False
-    sa, sb = _norm_summary(a), _norm_summary(b)
-    if sa or sb:
-        return sa == sb
-    # Two empty summaries say nothing; the same name plus the same file name is the best signal left.
-    return _basename(a) == _basename(b)
+def _artifact_key(hit: dict) -> tuple:
+    """Hits with the same key are copies of one artifact. Store.search groups by the same rule in SQL."""
+    summary = _norm_summary(hit)
+    # An empty summary says nothing; the same name plus the same file name is the best signal left.
+    return hit.get("kind"), _norm_name(hit), summary, "" if summary else _basename(hit)
+
+
+def _copy_order(hit: dict) -> tuple:
+    """Which copy is shown: one with an owner from CODEOWNERS first, then the one in the fewest folders (skills/x
+    before vendor/tools/skills/x), then by repository and path. The search and the moment a repository was loaded play
+    no part, so the same copy is shown every time."""
+    path = (hit.get("path") or "").strip("/")
+    return hit.get("owner_source") != "codeowners", path.count("/"), hit.get("repo") or "", path
 
 
 def group(hits: list[dict], k: int) -> list[dict]:
-    """Merge copies, keep the best-scored hit as primary, return at most k groups in the incoming order."""
-    groups: list[dict] = []
+    """Merge copies and return at most k groups in the incoming order. The first copy by _copy_order is shown, the
+    others go to `also_in`. `score` and `sim` are the best of all copies: they say how well the artifact fits."""
+    found: dict[tuple, list[dict]] = {}
     for hit in hits:
-        for g in groups:
-            if _same_artifact(g, hit):
-                g["also_in"].append(
-                    {"repo": hit.get("repo"), "path": hit.get("path"), "web_url": hit.get("web_url"),
-                     "owners": list(hit.get("owners") or [])}
-                )
-                g["copies"] = len(g["also_in"])
-                break
-        else:
-            groups.append({**hit, "also_in": [], "copies": 0})
-    return groups[: max(k, 0)]
+        found.setdefault(_artifact_key(hit), []).append(hit)
+    groups = []
+    for copies in list(found.values())[: max(k, 0)]:
+        first, *others = sorted(copies, key=_copy_order)
+        g = {**first, "copies": len(others),
+             "also_in": [{"repo": c.get("repo"), "path": c.get("path"), "web_url": c.get("web_url"),
+                          "owners": list(c.get("owners") or [])} for c in others]}
+        for field in ("score", "sim"):
+            best = [c[field] for c in copies if similarity({"sim": c.get(field)}) is not None]
+            if best:
+                g[field] = max(best)
+        groups.append(g)
+    return groups
 
 
 def clean_text(value, limit: int, *, fence_safe: bool = True) -> str:

@@ -21,7 +21,7 @@ FAKE_CLAUDE = """#!/usr/bin/env bash
 echo "$@" >> "$FAKE_CLAUDE_LOG"
 state="$FAKE_CLAUDE_STATE"
 case "$1 $2" in
-  "mcp get")    [ -f "$state" ] && exit 0 || exit 1 ;;
+  "mcp get")    [ -f "$state" ] || exit 1; echo "commonbook:"; echo "  URL: $FAKE_CLAUDE_URL"; exit 0 ;;
   "mcp add-json") cat > "$FAKE_CLAUDE_STDIN"; touch "$state"; echo "Added"; exit 0 ;;
   "mcp remove") rm -f "$state"; exit 0 ;;
 esac
@@ -52,13 +52,14 @@ def env(tmp_path):
     token_file.write_text(SECRET + "\n")
     token_file.chmod(0o600)
 
-    e = dict(os.environ)
+    e = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}  # also when Claude Code runs the tests
     e.update(
         CLAUDE_CONFIG_DIR=str(cfg),
         PATH=f"{bindir}{os.pathsep}{e['PATH']}",
         FAKE_CLAUDE_LOG=str(tmp_path / "claude.log"),
         FAKE_CLAUDE_STATE=str(tmp_path / "claude.state"),
         FAKE_CLAUDE_STDIN=str(tmp_path / "claude.stdin"),
+        FAKE_CLAUDE_URL="https://cb.example/mcp",
     )
     return {
         "script": proj / "install.sh",
@@ -107,7 +108,7 @@ def test_fresh_install(env):
     assert "commonbook_skills" not in (cfg / "settings.json").read_text(), "the scan is run by hand, not a hook"
 
     s = load(cfg)
-    cmd = f'python3 "{hook}"'
+    cmd = f'[ ! -r "{hook}" ] || python3 "{hook}"'
     assert s["hooks"]["UserPromptSubmit"] == [
         {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
     ]
@@ -115,7 +116,7 @@ def test_fresh_install(env):
         {"matcher": "Write|Bash|ExitPlanMode", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
     ]
     assert s["hooks"]["PostToolUse"] == [
-        {"matcher": "Read|Bash|Skill|WebFetch|mcp__.*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+        {"matcher": POST, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
     ]
     assert not list(cfg.glob("settings.json.bak-commonbook-*")), "no backup when there was no settings.json"
     assert not list(cfg.glob(".settings.json.commonbook.*")), "temp file left behind"
@@ -362,7 +363,8 @@ def test_hook_path_with_spaces_is_quoted(env, tmp_path):
     env["env"]["CLAUDE_CONFIG_DIR"] = str(spaced)
     assert run(env).returncode == 0
     cmds = hook_commands(load(spaced))
-    assert cmds == [f'python3 "{spaced}/commonbook/hooks/commonbook_hint.py"'] * 4
+    path = f"{spaced}/commonbook/hooks/commonbook_hint.py"
+    assert cmds == [f'[ ! -r "{path}" ] || python3 "{path}"'] * 4
     # the command must survive a shell: python3 receives the path as one argument
     out = subprocess.run(cmds[0].replace("python3", "printf '%s\\n'", 1), shell=True,
                          capture_output=True, text=True)
@@ -621,7 +623,7 @@ def test_clean_loopback_urls_are_accepted_over_http(env, url):
 
 # --- PostToolUse (reuse signals) and the hook's state folder --------------------------------------------------------
 
-POST = "Read|Bash|Skill|WebFetch|mcp__.*"
+POST = "Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Glob|Bash|Skill|WebFetch|mcp__.*"
 
 
 def test_upgrade_adds_post_tool_use_and_fixes_an_old_matcher(env):
@@ -638,9 +640,177 @@ def test_upgrade_adds_post_tool_use_and_fixes_an_old_matcher(env):
     assert s["hooks"]["PreToolUse"][0]["matcher"] == "Write|Bash|ExitPlanMode"
     assert s["hooks"]["PostToolUse"] == [
         {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]},
-        {"matcher": POST, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]},
+        {"matcher": POST, "hooks": [{"type": "command", "command": f'[ ! -r "{hook}" ] || {cmd}', "timeout": 5}]},
     ]
+    assert hook_commands(s) == [f'[ ! -r "{hook}" ] || {cmd}'] * 4  # the entries that were there too
     assert "PostToolUse(" in r.stdout
+
+
+def test_an_entry_whose_hook_file_is_gone_does_not_block_the_prompt(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    hook = cfg / "commonbook" / "hooks" / "commonbook_hint.py"
+    hook.write_text("print('a hint')\n")
+    command = hook_commands(load(cfg))[0]
+    assert subprocess.run(command, shell=True, capture_output=True, text=True).stdout == "a hint\n"
+    hook.unlink()
+    r = subprocess.run(command, shell=True, capture_output=True, text=True)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")  # python3 itself would exit with 2, which blocks a prompt
+
+
+def test_a_command_the_user_changed_is_left_as_it_is(env):
+    cfg = env["cfg"]
+    mine = f'COMMONBOOK_HINT_MIN_SIM=0.5 python3 "{cfg}/commonbook/hooks/commonbook_hint.py"'
+    (cfg / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": mine}]}]}}))
+    assert run(env).returncode == 0
+    assert load(cfg)["hooks"]["Stop"] == [{"hooks": [{"type": "command", "command": mine}]}]
+
+
+@pytest.mark.parametrize("name", ["settings.json", "settings.local.json"])
+def test_uninstall_stops_at_invalid_json_with_everything_still_there(env, name):
+    cfg = env["cfg"]
+    assert run(env, "--url", URL, "--token-file", str(env["token_file"])).returncode == 0
+    good = (cfg / "settings.json").read_text()
+    (cfg / name).write_text(good[:-3])
+    before = {p: p.read_bytes() for p in cfg.rglob("*") if p.is_file()}
+    for extra in ((), ("--dry-run",)):
+        r = run(env, "--uninstall", *extra)
+        assert r.returncode == 1 and f"{name} is not a JSON object" in r.stderr and "Nothing was changed" in r.stderr
+        assert {p: p.read_bytes() for p in cfg.rglob("*") if p.is_file()} == before and env["state"].exists()
+
+
+def test_uninstall_also_cleans_settings_local_json(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    local = cfg / "settings.local.json"
+    local.write_text(json.dumps({"model": "opus", **load(cfg)}))
+    r = run(env, "--uninstall")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(local.read_text()) == {"model": "opus"} and load(cfg) == {}
+
+
+def test_a_second_install_does_not_double_entries_in_settings_local_json(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    current = load(cfg)
+    old = json.loads(json.dumps(current))
+    old["hooks"]["PostToolUse"][0]["matcher"] = "Read"
+    old["hooks"]["Stop"][0]["hooks"][0]["command"] = f'python3 "{cfg}/commonbook/hooks/commonbook_hint.py"'
+    local = cfg / "settings.local.json"
+    local.write_text(json.dumps({"model": "opus", **old}))
+    (cfg / "settings.json").write_text("{}")
+    assert "settings.local.json" in run(env, "--dry-run").stdout
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    assert load(cfg) == {} and json.loads(local.read_text()) == {"model": "opus", **current}
+    assert "nothing to change" in run(env).stdout
+
+
+def test_an_install_adds_only_the_entries_that_neither_settings_file_has(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    s = load(cfg)
+    local = cfg / "settings.local.json"
+    local.write_text(json.dumps({"hooks": {"Stop": s["hooks"].pop("Stop")}}))
+    before = local.read_text()
+    del s["hooks"]["PreToolUse"]
+    (cfg / "settings.json").write_text(json.dumps(s))
+    assert run(env).returncode == 0
+    assert set(load(cfg)["hooks"]) == {"UserPromptSubmit", "PreToolUse", "PostToolUse"} and local.read_text() == before
+
+
+def test_an_install_stops_at_an_invalid_settings_local_json(env):
+    (env["cfg"] / "settings.local.json").write_text("{")
+    r = run(env)
+    assert r.returncode == 1 and "settings.local.json is not a JSON object" in r.stderr
+    assert [p.name for p in env["cfg"].iterdir()] == ["settings.local.json"]
+
+
+def test_uninstall_finds_its_entries_next_to_odd_ones(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    s = load(cfg)
+    s["hooks"]["Notification"] = ["odd", {"hooks": "odd"}]
+    (cfg / "settings.json").write_text(json.dumps(s))
+    assert run(env, "--uninstall").returncode == 0
+    assert load(cfg) == {"hooks": {"Notification": ["odd", {"hooks": "odd"}]}}
+
+
+def test_uninstall_keeps_the_hook_when_the_settings_cannot_be_written(env, tmp_path):
+    cfg = env["cfg"]
+    real = tmp_path / "read-only.json"
+    real.write_text("{}")
+    (cfg / "settings.json").symlink_to(real)
+    assert run(env).returncode == 0
+    real.chmod(0o400)
+    if os.access(real, os.W_OK):
+        pytest.skip("this user can write any file")
+    r = run(env, "--uninstall")
+    assert r.returncode == 1 and "could not write" in r.stderr
+    assert (cfg / "commonbook" / "hooks" / "commonbook_hint.py").is_file()
+
+
+# --- a second run with another server ----------------------------------------------------------------------------
+
+NEW_URL = "https://new.example/mcp"
+
+
+def _adds(env):
+    return [ln for ln in env["log"].read_text().splitlines() if ln.startswith(("mcp add", "mcp remove"))]
+
+
+def test_another_url_moves_the_mcp_server_too(env):
+    token = ("--token-file", str(env["token_file"]))
+    assert run(env, "--url", URL, *token).returncode == 0
+    r = run(env, "--url", NEW_URL, *token, "--dry-run")
+    assert r.returncode == 0 and f"would register 'commonbook' again, now with {NEW_URL}" in r.stdout
+    assert json.loads(env["stdin"].read_text())["url"] == URL
+    r = run(env, "--url", NEW_URL, *token)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(env["stdin"].read_text())["url"] == NEW_URL
+    assert json.loads((env["cfg"] / "commonbook" / "hint.json").read_text())["url"] == "https://new.example/hint"
+    assert _adds(env) == ["mcp add-json --scope user commonbook -", "mcp remove --scope user commonbook",
+                          "mcp add-json --scope user commonbook -"]
+    assert run(env, "--url", NEW_URL, *token).returncode == 0 and len(_adds(env)) == 3  # and then nothing more
+
+
+def test_an_install_from_before_the_marker_held_the_url(env):
+    token = ("--token-file", str(env["token_file"]))
+    assert run(env, "--url", URL, *token).returncode == 0
+    marker = env["cfg"] / "commonbook" / ".mcp-added-by-installer"
+    marker.write_text("")
+    other = env["token_file"].with_name("other-token")
+    shutil.copy(env["token_file"], other)
+    moved = ("--url", URL, "--token-file", str(other))  # the same URL: only the token file is another one
+    assert "would register 'commonbook' again" in run(env, *moved, "--dry-run").stdout
+    r = run({**env, "env": {**env["env"], "CLAUDECODE": "1"}}, *moved)
+    assert r.returncode == 1 and "from a normal terminal" in r.stderr and len(_adds(env)) == 1
+    assert run(env, *moved).returncode == 0 and len(_adds(env)) == 3
+    assert str(other) in env["stdin"].read_text() and SECRET not in marker.read_text()
+    assert run(env, *moved).returncode == 0 and len(_adds(env)) == 3  # and then nothing more
+
+
+def test_another_url_inside_a_claude_code_session_removes_nothing(env):
+    token = ("--token-file", str(env["token_file"]))
+    assert run(env, "--url", URL, *token).returncode == 0
+    env["env"]["CLAUDECODE"] = "1"
+    r = run(env, "--url", NEW_URL, *token)
+    assert r.returncode == 1 and "from a normal terminal" in r.stderr
+    assert env["state"].exists() and len(_adds(env)) == 1
+
+
+def test_another_url_leaves_a_server_somebody_else_added(env):
+    env["state"].touch()
+    r = run(env, "--url", NEW_URL, "--token-file", str(env["token_file"]))
+    assert r.returncode == 0 and "not by this installer: left alone" in r.stdout and _adds(env) == []
+
+
+def test_another_url_without_claude_on_path_says_to_remove_the_old_one(env, tmp_path):
+    tools = str(_tools_dir(tmp_path, with_python=True))
+    token = ("--token-file", str(env["token_file"]))
+    assert "mcp remove" not in run(env, "--url", URL, *token, path=tools).stdout
+    assert "mcp remove" not in run(env, "--url", URL, *token, path=tools).stdout
+    assert "claude mcp remove --scope user commonbook" in run(env, "--url", NEW_URL, *token, path=tools).stdout
 
 
 def test_an_old_post_tool_use_entry_of_ours_gets_the_current_matcher(env):

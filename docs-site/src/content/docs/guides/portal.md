@@ -48,8 +48,9 @@ order: 1
 ```
 
 - **File names** are lower case letters, digits and dashes, ending in `.md`, at most 64 characters before `.md`.
-  Other files, subfolders and symbolic links are left out, and so is a file over 64 KiB. At most 200 files are read.
-  The server log names each file it leaves out, with the reason.
+  Other files in these folders, subfolders and symbolic links are left out, and so is a file over 64 KiB. At most 200
+  files per folder are read. `/portal/admin` lists each file that is left out, with the reason, and the server log has
+  the same. Names that start with a dot, such as `.gitkeep`, are not mentioned.
 - **`title`** (`question` in `faq/`) is the heading. Without one the first `# ` heading of the text is used, and
   without that the file name.
 - **`order`** sorts the files of a folder, lowest first, then by file name; a file without it counts as 1000.
@@ -168,7 +169,9 @@ too, set the groups, or limit the client at the provider.
 client secret, like the admin session), `HttpOnly`, `Secure`, `SameSite=Lax`, and as long as
 `COMMONBOOK_OIDC_SESSION_SECONDS`. It is never accepted where an administrator is needed: a member cannot reach the
 admin page's API, whatever they send. It is `Lax` so a link to the portal from mail or chat opens it signed in.
-Administrators who sign in through the portal get both cookies.
+Administrators who sign in through the portal get both cookies. The administrator's cookie is `Strict`, so the browser
+leaves it off when a link on another site opens `/portal/admin`. That page then says it is only for administrators, with
+the button **Open this page again**, which does send the cookie. Signing out, here or on `/admin`, clears both.
 
 **Each request checks the member session** against the same copy of the database that checks an administrator's
 role (read again when it is older than 5 seconds; another server process sees a change within that time, the one that
@@ -180,7 +183,9 @@ made it at once). A member session ends when:
   otherwise);
 - the server now has member groups and they got in without them, or the other way round.
 
-When the database cannot be read for 30 seconds, member sessions are refused until it can, as role sessions are.
+When the database cannot be read for 30 seconds, nobody can check a member session. The portal then answers with a page
+that says it is unavailable (503), until the database is back: see
+[When the database is down](../production/#when-the-database-is-down).
 **Group membership is only known at sign-in**: someone taken out of a member group (or out of an administrator group,
 for an administrator's member cookie) keeps reading the portal until the cookie expires, at most
 `COMMONBOOK_OIDC_SESSION_SECONDS` (8 hours by default), as an administrator by group keeps the admin page. Keep that
@@ -242,7 +247,8 @@ page keeps the portal's menu and light or dark choice.
 
 **Skills and tools** uses the same hybrid search as the agents' `find_existing`, with a filter by kind and pages of
 20 results, at most five pages for a search. Without a search text it lists everything indexed by name. The search
-texts people type are not stored or logged, unlike the agents' searches. The portal does not apply the
+texts people type are not stored or logged by Commonbook, unlike the agents' searches. A reverse proxy in front of it does
+log them unless you [tell it not to](#behind-a-reverse-proxy). The portal does not apply the
 `COMMONBOOK_FIND_MIN_SIM` floor: a person sees the ranking and judges it. At most 2 portal searches run at once; a
 search that waits 5 seconds for its turn gets a page that says to try again (429). The bound is on the work rather
 than per visitor, because behind a reverse proxy every visitor has the proxy's address; it keeps the agents' searches,
@@ -334,3 +340,6 @@ Proxy `/portal` and everything under `/portal/` to port 8080, next to the paths 
 provider sends the browser back. Pass the `Host` and `Origin` headers through unchanged, and set
 `COMMONBOOK_PUBLIC_URL` to the URL browsers use. The portal is only at `/portal`; to open it at `/`, redirect `/` to
 `/portal` in the proxy.
+
+A proxy's own access log holds the query of each request, and so what people search for. Leave the query out for
+`/portal`: see [Running it for a team](../production/).

@@ -3,11 +3,12 @@
 
 A gold set is a TSV file: id, intent, expected. Expected is a |-separated list of "repo:path-prefix" (repo is the
 last part of the repo URL); any match counts, also on a copy of the artifact in another repository. An empty
-expected means the intent has nothing to find: a hit at or above the hook's similarity threshold is then a false
-alarm. Lines starting with # are comments.
+expected means the intent has nothing to find: any hit the hook shows is then a false alarm. Lines starting with #
+are comments.
 
-The search goes through results.find(), the same path as find_existing and the hook, and nothing is written to
-the searches log.
+Every task is searched twice through results.find_above(), the path of find_existing and the hook: once with
+find_existing's floor and default number of results (recall, MRR), once with the hook's (shown by hook, false alarms).
+Nothing is written to the searches log.
 """
 from __future__ import annotations
 
@@ -16,8 +17,10 @@ from pathlib import Path
 
 from .search import results
 
-K = 5
+K = 5  # find_existing's default number of results
+HOOK_K = 3  # the hook's HINT_K: how many results it asks for
 MIN_SIM = 0.40  # the hook's default COMMONBOOK_HINT_MIN_SIM: below it the agent does not see the hit
+Hits = dict[str, list[dict]]  # per gold id
 METRICS = ("recall_at_1", "recall_at_5", "mrr_at_5", "shown_by_hook", "false_alarms")
 
 
@@ -48,14 +51,16 @@ def _short(repo: str | None) -> str:
     return (repo or "").rstrip("/").rsplit("/", 1)[-1]
 
 
-def query(store, gold: list[tuple[str, str, list[str]]], k: int = K) -> dict[str, list[dict]]:
-    """Per gold id the hits an agent would get: repo, path, similarity and the copies merged into it."""
-    out = {}
-    for qid, intent, _ in gold:
-        out[qid] = [{"repo": _short(g.get("repo")), "path": g.get("path"), "sim": g.get("sim"),
-                     "also": [f"{_short(a.get('repo'))}:{a.get('path')}" for a in g.get("also_in") or []]}
-                    for g in results.find(store, intent, k)]
-    return out
+def query(store, gold: list[tuple[str, str, list[str]]], find_floor: float, hook_floor: float) -> tuple[Hits, Hits]:
+    """What an agent gets for each gold id: from find_existing (its default of K results), and from the hook (HOOK_K
+    results). Per hit: repo, path, similarity and the copies merged into it."""
+    def ask(intent: str, k: int, floor: float) -> list[dict]:
+        return [{"repo": _short(g.get("repo")), "path": g.get("path"), "sim": g.get("sim"),
+                 "also": [f"{_short(a.get('repo'))}:{a.get('path')}" for a in g.get("also_in") or []]}
+                for g in results.find_above(store, intent, k, floor)[0]]
+
+    return ({qid: ask(intent, K, find_floor) for qid, intent, _ in gold},
+            {qid: ask(intent, HOOK_K, hook_floor) for qid, intent, _ in gold})
 
 
 def _matches(hit: dict, expected: list[str]) -> bool:
@@ -63,45 +68,45 @@ def _matches(hit: dict, expected: list[str]) -> bool:
     return any(key.startswith(e) for key in keys for e in expected)
 
 
-def score(gold: list[tuple[str, str, list[str]]], hits: dict[str, list[dict]], min_sim: float = MIN_SIM) -> dict:
-    """Recall@1/@5, MRR@5, the share the hook shows (found and sim >= min_sim) and false alarms, plus the cases."""
+def score(gold: list[tuple[str, str, list[str]]], found: Hits, shown: Hits) -> dict:
+    """Recall@1/@5 and MRR@5 over what find_existing returned (`found`), the share of tasks and the false alarms over
+    what the hook showed (`shown`), plus the cases."""
     pos = [g for g in gold if g[2]]
     neg = [g for g in gold if not g[2]]
-    at1 = at5 = shown = 0
+    at1 = at5 = by_hook = 0
     mrr = 0.0
     misses, hidden, alarms = [], [], []
     for qid, intent, exp in pos:
-        found = hits.get(qid, [])
-        rank = next((n for n, h in enumerate(found, 1) if _matches(h, exp)), None)
+        hits = found.get(qid, [])
+        in_hook = any(_matches(h, exp) for h in shown.get(qid, []))
+        by_hook += in_hook
+        rank = next((n for n, h in enumerate(hits, 1) if _matches(h, exp)), None)
         if rank is None:
-            top = found[0] if found else {}
+            top = hits[0] if hits else {}
             misses.append({"id": qid, "intent": intent, "top": f"{top.get('repo')}:{top.get('path')}" if top else None})
             continue
         at5 += 1
         at1 += rank == 1
         mrr += 1 / rank
-        sim = found[rank - 1].get("sim") or 0.0
-        if sim >= min_sim:
-            shown += 1
-        else:
-            hidden.append({"id": qid, "intent": intent, "rank": rank, "sim": sim})
+        if not in_hook:
+            hidden.append({"id": qid, "intent": intent, "rank": rank, "sim": hits[rank - 1].get("sim") or 0.0})
     for qid, intent, _ in neg:
-        top = max((h.get("sim") or 0.0 for h in hits.get(qid, [])), default=0.0)
-        if top >= min_sim:
-            alarms.append({"id": qid, "intent": intent, "sim": top})
+        if shown.get(qid):
+            alarms.append({"id": qid, "intent": intent, "sim": max(h.get("sim") or 0.0 for h in shown[qid])})
     n = len(pos)
     return {
         "positives": n, "negatives": len(neg),
         "recall_at_1": round(at1 / n, 4), "recall_at_5": round(at5 / n, 4), "mrr_at_5": round(mrr / n, 4),
-        "shown_by_hook": round(shown / n, 4), "false_alarms": len(alarms),
-        "misses": misses, "below_threshold": hidden, "false_alarm_list": alarms,
+        "shown_by_hook": round(by_hook / n, 4), "false_alarms": len(alarms),
+        "misses": misses, "hidden_by_hook": hidden, "false_alarm_list": alarms,
     }
 
 
 def run(store, path: Path, min_sim: float = MIN_SIM) -> dict:
-    """Read the gold set, search it and score it. The report carries the gold set's hash."""
+    """Read the gold set, search it and score it; `min_sim` is the hook's floor, find_existing's comes from
+    COMMONBOOK_FIND_MIN_SIM as in the server. The report carries the gold set's hash."""
     text = Path(path).read_text(encoding="utf-8")
     gold = read_gold(text)
-    report = score(gold, query(store, gold), min_sim)
+    report = score(gold, *query(store, gold, results.find_min_sim(), min_sim))
     report["gold_sha"] = gold_sha(text)
     return report

@@ -11,7 +11,7 @@ Misses and weak spots:
 
 - **r06** "review the open dependency-update pull requests": `dep-review/` is not in the top 5. Generic pull-request
   skills fill the list. A real gap: the tool's summary never says "dependency update".
-- **r01** (`reboot-check`, sim 0.33) is found but stays below the hook's 0.40, so the agent does not see it.
+- **r01** (`reboot-check`, sim 0.43) comes fourth: `find_existing` returns it, but the hook shows three hits.
 - **n08** "explain what a monad is in functional programming" gets the `notes-search` skill at 0.49: its trigger text
   ("what do we know about...") matches any explain-question.
 

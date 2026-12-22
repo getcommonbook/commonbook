@@ -548,6 +548,9 @@ dialog .actions{margin-block-start:var(--s5)}
   // is shown where the request was made.
   function handleAuth(status, body) {
     var viaToken = mode === "token";
+    // The page asks for several lists at once. The first refusal brought the sign-in back and said why; the others
+    // must not replace that.
+    if (!mode && (status === 401 || status === 403)) { return true; }
     if (status === 401) {
       setToken("");
       showSignIn(viaToken ? "This token was not accepted." : "Your session has ended. Sign in again.");
@@ -746,6 +749,28 @@ dialog .actions{margin-block-start:var(--s5)}
     });
   }
 
+  // A proposal whose text the server could not read as one: there is nothing to approve, and it holds its name until
+  // somebody rejects it.
+  function renderUnreadable(card, proposal, name, isMcp) {
+    var line = make("p", "summary");
+    line.appendChild(make("span", "chip", isMcp ? "MCP server" : "Skill"));
+    line.appendChild(make("span", "chip sun", "Cannot be shown"));
+    line.appendChild(make("span", "hint", "id " + String(proposal.id)));
+    card.appendChild(line);
+    card.appendChild(make("p", "", "This proposal cannot be shown or approved: its files are not what Commonbook " +
+      "proposes. Usually somebody changed it in the storage repository. While it is open, nobody can propose this name " +
+      "again. You can reject it here, or repair it in the repository."));
+    var actions = make("div", "actions");
+    var reject = actionButton("Reject", "btn danger", name);
+    reject.addEventListener("click", function () {
+      askConfirm(reject, "Reject " + name + "?", "The proposal is closed and its branch is removed.",
+        "Yes, reject", true, function () { perform(reject, [reject], proposal, name, card, "reject"); });
+    });
+    actions.appendChild(reject);
+    card.appendChild(actions);
+    return card;
+  }
+
   function renderProposal(proposal) {
     var name = String(proposal.name);
     var card = make("article", "proposal");
@@ -755,6 +780,7 @@ dialog .actions{margin-block-start:var(--s5)}
     heading.id = headingId;
     card.appendChild(heading);
     var isMcp = proposal.kind === "mcp";
+    if (proposal.unreadable === true) { return renderUnreadable(card, proposal, name, isMcp); }
     card.appendChild(summaryLine(proposal, isMcp));
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
     card.appendChild(reviewBox(proposal, name, card));
@@ -853,7 +879,7 @@ dialog .actions{margin-block-start:var(--s5)}
       status.appendChild(make("p", "hint", "This can take a few minutes. You can go on or leave this page: the answer is kept."));
       showElapsed(box, elapsed, Date.now() - 1000 * (Number(state.seconds) || 0));
     } else if (state.state === "failed") {
-      status.appendChild(make("p", "error", "The AI review failed: " + String(state.error || "unknown reason").replace(/\\.$/, "") + "."));
+      status.appendChild(make("p", "error", "The AI review failed: " + String(state.error || "unknown reason").replace(/\.$/, "") + "."));
     }
     box.appendChild(status);
     var label = running ? "AI is reading..." : state.state === "failed" ? "Try the AI review again" :
@@ -1006,8 +1032,9 @@ dialog .actions{margin-block-start:var(--s5)}
 
   // A proposal this page can show in full; one with a malformed file list is left out, never shown in part.
   function validProposal(item) {
-    return item && typeof item === "object" && item.id !== undefined && item.id !== null &&
-      typeof item.name === "string" && typeof item.skill_md === "string" &&
+    if (!item || typeof item !== "object" || item.id === undefined || item.id === null ||
+      typeof item.name !== "string") { return false; }
+    return item.unreadable === true || typeof item.skill_md === "string" &&
       (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile))) &&
       (item.update === undefined || item.update === null || validUpdate(item));
   }
@@ -1124,7 +1151,7 @@ dialog .actions{margin-block-start:var(--s5)}
           scheduleSession(me.body.expires);
           return;
         }
-        showSignIn("");
+        showSignIn(me.status === 401 ? "" : errorText(me.status, me.body));  // 401: nobody is signed in yet
       });
     }).then(null, function (err) {
       config.tokens = true;

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from .db.store import KINDS, Store
+from .search import results
 
 
 def load(argv: list[str] | None = None) -> int:
@@ -39,7 +40,7 @@ def search(argv: list[str] | None = None) -> int:
     st = Store()
     try:
         t0 = time.time()
-        hits = st.search(a.query, a.k, a.kind)
+        hits = results.find(st, a.query, a.k, a.kind)
         ms = round((time.time() - t0) * 1000)
     finally:
         st.close()
@@ -91,7 +92,7 @@ def eval_(argv: list[str] | None = None) -> int:
               f"{report['positives']} tasks)")
         for m in report["misses"]:
             print(f"  miss   {m['id']}: {m['intent']}  (top: {m['top']})")
-        for h in report["below_threshold"]:
+        for h in report["hidden_by_hook"]:
             print(f"  hidden {h['id']}: rank {h['rank']}, sim {h['sim']:.2f}: {h['intent']}")
         for f in report["false_alarm_list"]:
             print(f"  alarm  {f['id']}: sim {f['sim']:.2f}: {f['intent']}")

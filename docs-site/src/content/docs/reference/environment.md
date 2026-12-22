@@ -28,7 +28,7 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_EMBED_BATCH` | `16` | texts per embedding batch |
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |
 | `COMMONBOOK_RESCUE_SIM` | `0.50` | a meaning match at least this close stays near the top |
-| `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off |
+| `COMMONBOOK_FIND_MIN_SIM` | `0.40` | the least cosine similarity a hit needs to be returned by `find_existing`; the same measure as `COMMONBOOK_HINT_MIN_SIM`. Hits below it are left out, and when nothing passes the answer says so with the best score. `0` switches the floor off. The retrieval eval reads it too; `compose.yaml` gives `mcp` and `sync` the value from `.env` |
 | `COMMONBOOK_SHARE_URL` | unset | base URL of the Gitea server that holds the shared skills repository, for example `https://git.example`. With `COMMONBOOK_SHARE_REPO` and `COMMONBOOK_SHARE_TOKEN` it switches the [`share_skill`](../mcp/#share_skill) and [`get_skill`](../mcp/#get_skill) tools on, and [`share_mcp`](../mcp/#share_mcp) and [`get_mcp`](../mcp/#get_mcp) for MCP servers; set all three or none (a partial setup stops the server at start). See [Share skills](../../guides/share-skills/) |
 | `COMMONBOOK_SHARE_REPO` | unset | `owner/name` of the shared skills repository. Add it to the indexed sources too, or approved skills are not found by `find_existing` |
 | `COMMONBOOK_SHARE_TOKEN` | unset | a token of a bot account that has write access to that one repository and is allowed to merge there, because approving a proposal merges it. Give it to an account that can do this and nothing else |
@@ -69,7 +69,7 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_HINT` | on | `0` switches the hook off, hints and signals both. It is the way to stop prompt text leaving the machine (see [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine)) |
 | `COMMONBOOK_HINT_CONFIG` | `~/.claude/commonbook/hint.json` | where the hook reads the hint URL and token file |
 | `COMMONBOOK_HINT_MIN_SIM` | `0.40` | the least similarity a hit needs to be shown |
-| `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp:/var/tmp:/dev/shm` | folders where new files never get a reminder |
+| `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR` and the macOS ones (`/private/tmp`, `/private/var/tmp`, `/var/folders`, `/private/var/folders`) | folders where new files never get a reminder, separated by colons. What you set replaces the whole list |
 | `COMMONBOOK_HINT_SIGNALS` | on | `0` stops the reuse signals and the record of the hits shown; the hints stay |
 | `COMMONBOOK_HINT_SHARE` | on | `0` stops the questions about sharing skills, the periodic scan included (see [Sharing the skills you make](../../guides/claude-code/#sharing-the-skills-you-make)) |
 | `COMMONBOOK_HINT_SCAN_DAYS` | `7` | days between two periodic skills scans; `0` for none. The question about a new skill stays |

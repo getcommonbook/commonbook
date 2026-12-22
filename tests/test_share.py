@@ -65,6 +65,8 @@ class FakeGitea:
         self.deleted: list[str] = []
         self.merge_status = 200
         self.change_status = 0  # answer of the change-files call instead of making the commit
+        self.pull_status = 0  # answer of making the pull request, instead of making it
+        self.merge_answer = 200  # answer after a merge that was made; 0 closes the connection without one
         self.page_size = 50
         self.tree_page = 1000
         self.cut_recursive = False  # every recursive listing says "truncated", as when Gitea hits its own limit
@@ -152,7 +154,8 @@ class FakeGitea:
                         fake.files[(branch, f["path"])] = f["content"]
                         if fake.types.get(("main", f["path"])) == "exec":  # Gitea keeps the mode of an updated file
                             fake.types[(branch, f["path"])] = "exec"
-                    return self._answer(201, {"files": [], "commit": {}})
+                    # Gitea repeats every file in its answer
+                    return self._answer(201, {"files": [{"content": f.get("content")} for f in body["files"]], "commit": {}})
                 if rest.startswith("/git/commits/") and self.command == "GET":
                     sha = rest[len("/git/commits/"):]
                     pull = fake.pull_at(sha)
@@ -167,6 +170,8 @@ class FakeGitea:
                 if rest.startswith("/contents/") and self.command == "GET":
                     return self._contents(rest[len("/contents/"):], query)
                 if rest == "/pulls" and self.command == "POST":
+                    if fake.pull_status:
+                        return self._answer(fake.pull_status, {"message": "refused"})
                     number = 7 + len(fake.pulls)
                     changed = [f for (branch, f) in fake.files if branch == body["head"]]
                     fake.pulls[number] = {"number": number, "state": "open", "merged": False, "body": body["body"],
@@ -184,7 +189,10 @@ class FakeGitea:
                               for n, p in sorted(fake.pulls.items(), reverse=True) if p["state"] == "closed"]
                     return self._answer(200, closed[(page - 1) * size:page * size])
                 if rest == "/pulls":
-                    return self._answer(200, [p for p in fake.pulls.values() if p["state"] == "open"])
+                    asked = urllib.parse.parse_qs(query)
+                    size, page = int(asked["limit"][0]), int(asked.get("page", ["1"])[0])
+                    waiting = [p for p in fake.pulls.values() if p["state"] == "open"]
+                    return self._answer(200, waiting[(page - 1) * size:page * size])
                 if rest.startswith("/branches/") and self.command == "GET":
                     return self._answer(200, {"name": "main", "commit": {"id": fake.snapshot()}})
                 if rest.startswith("/branches/"):
@@ -215,7 +223,7 @@ class FakeGitea:
                     for (branch, f), content in list(fake.files.items()):
                         if branch == pull["head"]["ref"]:
                             fake.files[("main", f)] = content
-                    return self._answer(200, {})
+                    return self._answer(fake.merge_answer, {}) if fake.merge_answer else None
                 if self.command == "PATCH":
                     pull.update(body, **({"closed_at": "2026-12-21T10:00:00Z"} if body.get("state") == "closed" else {}))
                 return self._answer(200, pull)
@@ -359,6 +367,50 @@ def test_frontmatter_must_be_usable(text):
         share.frontmatter(text)
 
 
+@pytest.mark.parametrize("fields,why", [
+    ("name: a\ndescription: Use when: the user asks for a report", "line 3"),  # a second colon: not valid YAML
+    ("name: a\ndescription: 'Use when the user asks for a report", "is not YAML"),  # a quote that is not closed
+    ("name: a\ndescription: long enough to be a description\nx: &b 1\ny: *b", "is not YAML"),  # an alias
+    ("name: 2024\ndescription: long enough to be a description", "name in the frontmatter of SKILL.md is not read as text"),
+    ("name: a\ndescription: [Use when the user, asks for a report]", "description in the frontmatter of SKILL.md is not"),
+    ("name: a\nname: b\ndescription: long enough to be a description", "more than one name"),
+    (f"name: {'a' * 121}\ndescription: long enough to be a description", "longer than 120"),
+])
+def test_frontmatter_the_index_would_read_differently_is_refused_with_what_to_change(gitea, fields, why):
+    with pytest.raises(share.ShareError) as e:
+        share.propose(gitea.target, f"---\n{fields}\n---\n# A\n")
+    assert why in str(e.value) and "asks for" not in str(e.value) and gitea.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    SKILL, "\ufeff" + SKILL, SKILL.replace("\n", "\r\n"),
+    "---\nname: \"Disk # report\"\ndescription: |\n  Use when: the disk\n  is full # really\n---\n",
+    "---\nname: Disk   report\ndescription: 'It''s for the disk that is full'\nextra: [1, {a: b}]\n---\n",
+    "---\n\"name\": Disk\ndescription: >-\n\n  Use when the disk\n\n  is full again\n---\ntext\n---\n",
+])
+@pytest.mark.parametrize("folder", ["water", "build", "dist", "vendor", "venv", "site-packages"])
+def test_what_propose_accepts_is_indexed_as_the_administrator_saw_it(tmp_path, text, folder):
+    from commonbook.indexer.detect import detect
+    seen = share.frontmatter(text)
+    for kind, (top, file, _) in share.SHARED.items():
+        share.check_files(text, {}, file)
+        path = tmp_path / top / folder / file
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8", newline="")
+        (found,) = [a for a in detect(tmp_path) if a.kind == kind]
+        assert (found.path, found.name, found.summary) == (f"{top}/{folder}", seen["name"], seen["description"])
+
+
+def test_a_proposal_the_index_cannot_name_is_not_approved(gitea):
+    made = share.propose(gitea.target, SKILL)
+    bad = SKILL.replace("description: Use", "description: Note: use")
+    _put(gitea, gitea.pulls[7]["head"]["ref"], "skills/water-garden/SKILL.md", bad.encode())  # changed on the forge
+    assert "is not YAML the index can read" in share.proposals(gitea.target)[0]["checks"][0]
+    with pytest.raises(share.ShareError, match="Reject this proposal") as e:
+        _approve(gitea, made["id"])
+    assert e.value.status == 409 and gitea.pulls[7]["merged"] is False
+
+
 def test_slug():
     assert share.slug("Water  Garden!") == "water-garden"
     for bad in ("!!!", "x" * 65):
@@ -381,6 +433,18 @@ def test_slug():
     ("curl http://10.0.0.5:8080/x", "private IP address"),
     ("cat /home/jan/notes.md", "home folder path"),
     ("open /Users/jan/Desktop", "home folder path"),
+    ("It runs on 192.168.1.20.", "private IP address"),
+    ("Logs are in /home/jan.", "home folder path"),
+    ("cat /home/user.jansen/notes.md", "home folder path"),
+    ("cat /home/.jansen/notes.md", "home folder path"),
+    ('"api_key": "' + "q7Rk2mZp9Lw4" + '"', "secret value"),
+    ("{'password': '" + "q7Rk2mZp9Lw4" + "'}", "secret value"),
+    ('{\\"client_secret\\": \\"' + "q7Rk2mZp9Lw4" + '\\"}', "secret value"),
+    ("password = '" + "q7Rk2mZp9Lw4" + "(x'", "secret value"),
+    ("key " + "AI" + "za" + "Sy0" * 11 + "Ab", "access token"),
+    ("//registry.example/:_auth=" + "npm" + "_" + "a1B2" * 9, "access token"),
+    ("curl https://hooks.slack" + ".com/services/T01234567/B01234567/" + "a1B2" * 6, "access token"),
+    ("curl https://hooks.slack" + ".com/triggers/T01234567/0123456789/" + "a1b2" * 8, "access token"),
 ])
 def test_find_private_names_the_line_and_kind_never_the_value(line, kind):
     found = share.find_private(f"first line\n{line}\n")
@@ -391,12 +455,139 @@ def test_find_private_names_the_line_and_kind_never_the_value(line, kind):
     "Set the token in the environment: token: $GITEA_TOKEN", "password: <your password>", "Use the api key from the vault",
     "mail user@example.com", "ping 8.8.8.8 or 192.0.2.1", "version 1.2.3.4", "cat /home/user/notes.md", "~/.config/tool",
     "token: the value from your admin",
+    'token = os.environ["GITEA_TOKEN_V2"]', '"password": "<your password>"', '{"api_key": "${API_KEY_2}"}',
+    "token = base64.b64encode(raw)", "secret=hashlib.sha256(data).hexdigest()", "const token = process.env.GITEA_TOKEN;",
+    "'token': 'your-token-123456'", "token_url: https://id.example/oauth2/token",
+    '"max_tokens": 4096, "temperature": 0', "password: ********", "Files are in /home/user.", "/home/your-name/x",
+    "See section 10.2.3 and version 10.2.3.4.5.", "Names that start with npm_ or AIza are keys",
+    "curl https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X" * 24,
 ])
 def test_find_private_leaves_ordinary_text(line):
     assert share.find_private(line) == []
 
 
+# What origin/main looked for before names in quotes and code were told apart: a real secret it caught stays caught.
+_FIRST_SECRET_VALUE = re.compile(
+    r"(?i)(?:password|passwd|secret|token|api[_-]?key)\w{0,40}\s{0,5}[:=]\s{0,5}['\"]?(?P<value>[^\s'\"<>{}$()\[\]`]{12,})")
+_R = "Kx93hfLq8" + "wZtR7b"  # what a random secret looks like
+SECRET_LINES = [
+    "DB_PASSWORD=Kx93hfLq8" + "wZtR(7b", "DB_PASSWORD=Kx93hfLq8" + "wZtR(7b)", "DB_PASSWORD=Kx93hfLq8" + "wZtR[7b]x",
+    f"DB_PASSWORD={_R}", f"export API_KEY='{_R}'", f'password: "{_R}"', f"  client_secret: {_R}", f"api-key = {_R};",
+    f'{{"api_key": "{_R}"}}', f'"password": {_R}', f"{{'token': '{_R}'}}", f'const apiKey = "{_R}";', f"token={_R},",
+    f'{{"token_endpoint": "{_R}"}}', f"tokenizer_key: {_R}", f"password_hasher: {_R}", f"SECRET_NAME={_R}",
+    f"WEBHOOK_SECRET_URL=https://hooks.example/in/{_R}", f"token: https://git.example/?access={_R}",
+    f"token_url: https://id.example/?user=ann&password=Summer" + "2024xy", f"token: your-{_R}", f"password=/{_R}/x",
+    f"password=~/{_R}", f"api_key=settings.{_R}", f"api_key=sk.live.{_R}", f"secret={_R}.{_R}.{_R}",
+    "password: Summer" + "2024Pass", "password=correct-horse-" + "battery-42", '"password": "correct-horse-' + 'battery-42"',
+    "PASSWORD_PROD=correct-horse-" + "battery-42", "password: correct.horse." + "battery42", "password=hunter2" + "hunter2",
+    "password=Summer" + "2024Pass(x", "password=letmein" + "_please_42", "secret: 3f2a9c1e-77b0-4d1e-9a55-" + "0c1d2e3f4a5b",
+    'api_key = base64.b64decode("' + _R + _R + '")', f'token = settings.openai_v1_key or "{_R}"',
+    f'token_url: https://id.example/oauth2/token secret "{_R}"',
+    # readable ones that look a little like code, a path, a placeholder or the value of another kind of name
+    "DB_PASSWORD=welkom2024" + "thuis(1)", "password=summer2024" + "pass[1]", "DB_PASSWORD=local." + "admin2024",
+    "password = config.Summer" + "2024Pass", "password=Summer_2024" + "x(now)", "SERVICE_PASSWORD_ACCOUNT=Summer" + "2024Pass",
+    "PASSWORD_PER_ENV=Winter" + "2025Pass", "PASSWORD_PROFILE=Summer" + "2024Pass", "SECRET_NAME=correct-horse-" + "battery-42",
+    "API_KEY_HEADER=Summer" + "2024Pass", "token_endpoint: Summer" + "2024Pass", "PASSWORD_FILE=Summer" + "2024Pass",
+    "password=/Summer/" + "2024Pass", "password=~/Summer/" + "2024Pass", "token=your_Summer" + "2024Pass",
+    "password=https://Summer" + "2024Pass", '"password": summer_2024' + "_pass", '"token": "your_Summer' + '2024Pass"',
+    "DB_PASSWORD=welkom_thuis_v2(nu)", "DB_PASSWORD: welkom_thuis_v2(nu)", "password: welkom_thuis_v2(1)", '"password": "/Summer/' + '2024Pass"', '"token_url": "x/password:Summer' + '2024Pass"',
+    # refused since the first version, and the sender can write them differently
+    "token: your-token-123456", "PASSWORD_HASHER=pbkdf2_sha256", "tokenizer: bert-base-uncased-v2", "secretName: web-tls-v2-cert",
+    "const token = decodeBase64Url(raw);", "TOKEN_EXPIRES=2026-12-22T10:00:00+01:00",
+    f"password=hashlib.sha256('{_R}')", f"AWS_SECRET_ACCESS_KEY={_R}/{_R}+{_R}", f"token = {_R}  # rotate in 2027",
+]
+
+
+@pytest.mark.parametrize("line", SECRET_LINES)
+def test_a_real_looking_secret_is_found_in_every_notation(line):
+    assert share.find_private(line) == ["line 1: secret value"]
+
+
+ORDINARY_LINES = [
+    # JSON
+    '{"token_endpoint": "/oauth2/v1/token"}', '"password_hasher": "pbkdf2_sha256"', '{"token_url": "https://id.example/oauth2/v1/token"}',
+    '"token_endpoint_auth_method": "client_secret_basic_v2",', '"tokenizer": "cl100k_base_v2"', '"tokenizer_class": "LlamaTokenizerFast2",',
+    '"requested_token_type": "urn:ietf:params:oauth:token-type:saml2"', '"token_expires_at": "2026-12-22T10:00:00Z"',
+    '"passwordFile": "/run/secrets/db_password_v2"', '"secretName": "web-tls-v2-cert"',
+    '{\\"token_endpoint\\": \\"/oauth2/v1/token\\"}',
+    # Python
+    '{"api_key": settings.openai_v1_key}', "client = Client(api_key=settings.openai_v1_key, timeout=5)", '{"token": oauth2_access_token}',
+    "token = self.oauth2_session.token_v2",
+    'token = os.environ["GITEA_TOKEN_V2"]', "secret = hashlib.sha256(data).hexdigest()", "password = decode_base64_text(",
+    'api_key = config.lookup_v2("openai_key_2")', "token = oauth2_client.fetch_token(code)", "def login(password: str, token: str = None):",
+    # TypeScript
+    "const token = process.env.GITEA_TOKEN_V2;", "const apiKey = import.meta.env.VITE_API_KEY_V2;", "  apiKey: config.openaiV1Key,",
+    "  secret: this.config.webhookV2Secret,",
+    # YAML
+    "tokenUrl: https://id.example/oauth2/token", "token_endpoint: /oauth2/v1/token",
+    "password_file: ./secrets/db1/password.txt", "token: ${{ secrets.DEPLOY_TOKEN_V2 }}", 'password: "{{ vault_db1_password }}"',
+    # env files and shell
+    "DB_PASSWORD_FILE=/run/secrets/db1-password", "PASSWORD_FILE=./secrets/password-v2.txt",
+    'TOKEN="$(cat /run/secrets/token1)"', "API_KEY=${OPENAI_API_KEY_V2}", "TOKEN_PATH=~/.config/app1/token.txt", "API_KEY=<your-key-123456>",
+    # docs
+    "API key: https://console.example/settings/v1/keys", "| token_endpoint | /oauth2/v1/token |",
+    "Passwords: at least 12 characters, one digit", "secret: /run/secrets/db1_password",
+]
+
+
+@pytest.mark.parametrize("line", ORDINARY_LINES)
+def test_an_ordinary_line_about_a_secret_is_left_alone(line):
+    assert share.find_private(line) == []
+
+
+def test_a_readable_password_the_first_pattern_found_is_still_found_in_every_notation():
+    names = ("PASSWORD", "DB_PASSWORD", "password", "db_password", "SERVICE_PASSWORD_ACCOUNT", "PASSWORD_PER_ENV", "PASSWORD_PROFILE",
+             "PASSWORD_FILE", "token", "token_url", "tokenEndpoint", "secretName", "API_KEY_HEADER", "client-secret", "apiKeyType")
+    words = ("summer2024pass", "Summer2024Pass", "Summer_2024_pass", "summer.2024.pass", "summer-2024-pass", "welkomthuis24", "local.admin2024",
+             "config.admin2024", "self.Summer2024Pass", "your_Summer2024Pass", "/Summer/2024Pass", "~/Summer/2024Pass", "./summer2024pass",
+             "/etc/summer2024pass", "https://summer2024pass", "https://id.example/summer2024", "correct-horse-battery-42", "Winter25Winter")
+    tails = ("", "(1)", "[1]", "(x", "(now)", ";", ",", "!", ")", " # note")
+    shapes = ("{}={}{}", "export {}={}{}", "{}='{}{}'", '{}="{}{}"', "{}: {}{}", '  {}: "{}{}"', "{} = {}{}", "const {} = '{}{}';",
+              "f({}={}{})", "- {}: {}{}", "--{}={}{}", "{{{}: '{}{}'}}")
+    lines = [shape.format(n, w, tail) for n in names for w in words for tail in tails for shape in shapes]
+    found = [line for line in lines if any(re.search(r"\d", m["value"]) and re.search(r"[A-Za-z]", m["value"])
+                                           for m in _FIRST_SECRET_VALUE.finditer(line))]
+    assert len(found) > 20_000 and [line for line in found if not share.find_private(line)] == []
+
+
+@pytest.mark.parametrize("names, most", [
+    (("PASSWORD", "db_password", "api-key", "apikey", "client_secret", "TOKEN", "secret_v2"), 0),
+    (("token_url", "secretName", "passwd_file"), 0),
+])
+def test_a_random_secret_the_first_pattern_found_is_still_found(names, most):
+    import random
+    import string
+    rng = random.Random(20261222)
+    missed = []
+    for _ in range(4000):
+        signs = string.ascii_letters + string.digits + rng.choice(("", "-_", "./+=", "!#%&*(),.:;?@[]^_|~"))
+        value = "".join(rng.choice(signs) for _ in range(rng.randint(16, 48)))
+        line = rng.choice(names) + rng.choice(("=", ": ", " = ", "='", ': "')) + value
+        first = any(any(c.isdigit() for c in m["value"]) and any(c.isalpha() for c in m["value"])
+                    for m in _FIRST_SECRET_VALUE.finditer(line))
+        if first and not share.find_private(line):
+            missed.append(line)
+    assert len(missed) <= most
+
+
+def test_find_private_sees_no_secret_in_the_skills_and_docs_of_this_repository():
+    """Real texts about tokens, keys and passwords. What it does find there is an example address or path."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    texts = [p for top in ("integrations", "docs-site/src") for p in (root / top).rglob("*.md")
+             if not {"node_modules", "state"} & set(p.parts)]
+    assert len(texts) > 10
+    found = {str(p.relative_to(root)): share.find_private(p.read_text(encoding="utf-8")) for p in texts}
+    secret = {p: [f for f in lines if not f.endswith(("address", "path"))] for p, lines in found.items()}
+    # The one it does find is an example of COMMONBOOK_MCP_TOKENS with the tokens cut short, and that is what one looks like.
+    (path, lines), = [(p, lines) for p, lines in secret.items() if lines]
+    assert path.endswith("configure.md") and len(lines) == 1
+
+
 @pytest.mark.parametrize("line", ["a" * 65536, "a." * 32768, "token" * 13000, "a:" * 32768, "eyJ" * 21000, "1." * 32768,
+                                  "AIza" * 16384, "npm_" * 16384, "hooks.slack" + ".com/services/a/" * 4000, '"token":"' * 7000,
+                                  "secret=" * 9000, "token=a.b2_cccccccc('" * 3200, "token_url=/a/" + "aB" * 32000 + "1", "secret=" + "a-" * 32000 + "1!",
+                                  "secret=config." + "key" * 21000 + "1-", "secret=config." + "a." * 32000 + "v1",
                                   "-eyJ" * 16384, ".eyJaaaaaaaaaaa" * 4000, "sk-" * 21000, "a@" * 32768, "x://a:" * 10000])
 def test_find_private_is_fast_on_a_long_hostile_line(line):
     started = time.monotonic()
@@ -407,6 +598,23 @@ def test_find_private_is_fast_on_a_long_hostile_line(line):
 def test_frontmatter_ignores_a_comment_and_stops_at_the_closing_quote():
     text = '---\nname: "foo" # the name\ndescription: Use when the user asks for foo things # note\n---\n'
     assert share.frontmatter(text) == {"name": "foo", "description": "Use when the user asks for foo things"}
+
+
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon"])
+def test_frontmatter_with_a_value_yaml_cannot_build_is_refused_with_a_reason(line):
+    with pytest.raises(share.ShareError, match="is not YAML the index can read"):
+        share.frontmatter(SKILL.replace("---\n\n", f"{line}\n---\n\n"))
+
+
+def test_frontmatter_has_a_limit_that_keeps_reading_it_cheap():
+    room = share.FRONTMATTER_MAX - len(SKILL.split("\n---\n")[0]) - len("\nx: []")
+    full = SKILL.replace("sensors.\n", "sensors.\nx: [" + ("a," * room)[:room] + "]\n")
+    started = time.monotonic()
+    assert share.frontmatter(full)["name"] == "Water Garden"
+    assert time.monotonic() - started < 1
+    with pytest.raises(share.ShareError) as e:
+        share.frontmatter(full.replace("x: [", "xy: ["), "MCP.md")
+    assert str(e.value) == f"the frontmatter of MCP.md is longer than {share.FRONTMATTER_MAX} characters; move text to the body"
 
 
 # ---------- the proposal ----------
@@ -611,6 +819,108 @@ def test_a_merge_the_forge_refuses_is_a_conflict(gitea, status):
     with pytest.raises(share.ShareError) as e:
         _approve(gitea, made["id"])
     assert e.value.status == 409 and gitea.pulls[7]["state"] == "open"
+
+
+@pytest.mark.parametrize("answer", [0, 502])
+def test_a_merge_whose_answer_got_lost_counts_as_approved(gitea, monkeypatch, answer):
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0, raising=False)
+    made = share.propose(gitea.target, SKILL)
+    gitea.merge_answer = answer
+    assert _approve(gitea, made["id"]) == "water-garden" and gitea.pulls[7]["merged"] is True
+
+
+def test_a_merge_that_did_not_happen_is_no_approval(gitea, monkeypatch):
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0, raising=False)
+    made = share.propose(gitea.target, SKILL)
+    gitea.merge_status = 502
+    with pytest.raises(share.ShareError, match="HTTP 502"):
+        _approve(gitea, made["id"])
+    looks = [c for c in gitea.calls if c[:2] == ("GET", "/api/v1/repos/acme/skills/pulls/7")]
+    assert gitea.pulls[7]["merged"] is False and len(looks) == 1 + share.MERGE_LOOKS
+
+
+def test_no_branch_stays_behind_when_the_pull_request_cannot_be_made(gitea):
+    gitea.pull_status = 500
+    with pytest.raises(share.ShareError, match="HTTP 500"):
+        share.propose(gitea.target, SKILL)
+    assert len(gitea.deleted) == 1 and gitea.deleted[0].startswith("share/water-garden-")
+
+
+def test_a_big_proposal_is_not_lost_on_the_answer_that_repeats_it(gitea):
+    files = {f"part{i}.md": "\u6c34" * 21_000 + "\n" for i in range(8)}  # 504 KB, more than 1 MiB once in an answer
+    gitea.page_size = 50
+    before = share.ANSWER_MAX
+    share.ANSWER_MAX = 600_000
+    try:
+        assert share.propose(gitea.target, SKILL, files=files)["id"] == 7
+    finally:
+        share.ANSWER_MAX = before
+
+
+def test_a_long_review_in_another_script_is_kept(gitea):
+    made = share.propose(gitea.target, SKILL)
+    review = {"verdict": "doubt", "summary": "\u6c34" * 600, "points": ["\u571f" * 200] * 8}
+    share.attach_review(gitea.target, made["id"], review, made["sha"])
+    assert share.proposals(gitea.target)[0]["review"] == review
+
+
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon"])
+def test_a_proposal_with_yaml_that_cannot_be_built_is_listed_with_the_reason(gitea, line):
+    share.propose(gitea.target, SKILL)
+    share.propose(gitea.target, _named(2))
+    _put(gitea, gitea.pulls[7]["head"]["ref"], "skills/water-garden/SKILL.md",
+         SKILL.replace("---\n\n", f"{line}\n---\n\n").encode())
+    odd, fine = share.proposals(gitea.target)
+    assert "is not YAML the index can read" in odd["checks"][0] and fine["checks"] == []
+
+
+@pytest.mark.parametrize("part", ["_proposal_texts", "_unusable", "findings", "_review_of"])
+def test_whatever_is_wrong_with_one_proposal_the_others_are_listed(gitea, monkeypatch, part):
+    for i in (1, 2, 3):
+        share.propose(gitea.target, _named(i))
+    real, calls = getattr(share, part), []
+
+    def fails_once(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyError("odd")
+        return real(*args)
+    monkeypatch.setattr(share, part, fails_once)
+    listed = share.proposals(gitea.target)
+    assert [(p["id"], p.get("unreadable", False)) for p in listed] == [(7, False), (8, True), (9, False)]
+    assert set(listed[1]) == {"id", "kind", "name", "sha", "created", "unreadable"}
+
+
+def test_a_forge_that_cannot_be_reached_is_no_unreadable_proposal(gitea, monkeypatch):
+    share.propose(gitea.target, SKILL)
+
+    def down(*args):
+        raise TimeoutError
+    monkeypatch.setattr(share, "_proposal_texts", down)
+    with pytest.raises(share.ShareError) as e:
+        share.proposals(gitea.target)
+    assert e.value.status == 503
+
+
+def test_a_huge_foreign_pull_request_does_not_hide_the_proposals(gitea):
+    share.propose(gitea.target, SKILL)
+    gitea.pulls[8] = {"number": 8, "state": "open", "merged": False, "body": "x" * share.ANSWER_MAX,
+                      "head": {"ref": "feature/x"}, "base": {"ref": "main"}}
+    share.propose(gitea.target, _named(2))
+    assert [p["id"] for p in share.proposals(gitea.target)] == [7, 9]
+    with pytest.raises(share.ShareError, match="already waiting"):
+        share.propose(gitea.target, SKILL)
+    share.reject(gitea.target, 7)
+    gitea.pulls[8]["state"] = "closed"
+    assert [p["id"] for p in share.handled(gitea.target)] == [7]
+
+
+def test_a_name_beyond_the_first_page_of_proposals_is_still_taken(gitea):
+    for i in range(27):
+        share.propose(gitea.target, _named(i))
+    assert len(share.proposals(gitea.target)) == 27
+    with pytest.raises(share.ShareError, match="already waiting"):
+        share.propose(gitea.target, _named(26))
 
 
 def test_review_is_kept_with_the_proposal_and_read_back(gitea):
@@ -877,16 +1187,26 @@ async def test_the_mcp_tools(gitea):
 
 
 # ---------- approve is bound to what the administrator saw ----------
+def _only_unreadable(gitea) -> bool:
+    """Whether pull request 7 is the only one listed, as a proposal that cannot be shown: no text, nothing to approve."""
+    (entry,) = share.proposals(gitea.target)
+    return entry["id"] == 7 and entry["unreadable"] is True and set(entry) == {
+        "id", "kind", "name", "sha", "created", "unreadable"}
+
+
 def test_a_pull_request_with_more_than_its_one_file_is_not_a_proposal(gitea):
     made = share.propose(gitea.target, SKILL)
     _put(gitea, gitea.pulls[7]["head"]["ref"], ".gitea/workflows/run.yml", b"on: push\n")
     gitea.pulls[7]["files"].append(".gitea/workflows/run.yml")
-    assert share.proposals(gitea.target) == []
-    for call in (lambda: _approve(gitea, made["id"]), lambda: share.reject(gitea.target, made["id"])):
-        with pytest.raises(share.ShareError) as e:
-            call()
-        assert e.value.status == 404
-    assert gitea.pulls[7]["state"] == "open"
+    assert _only_unreadable(gitea)
+    with pytest.raises(share.ShareError) as e:
+        _approve(gitea, made["id"])
+    assert e.value.status == 404 and gitea.pulls[7]["state"] == "open"
+    with pytest.raises(share.ShareError, match="already waiting"):  # it still holds its name
+        share.propose(gitea.target, SKILL)
+    assert share.reject(gitea.target, made["id"]) == "water-garden"  # so it can be cleared away
+    assert gitea.pulls[7]["state"] == "closed" and gitea.pulls[7]["merged"] is False and len(gitea.deleted) == 1
+    assert share.propose(gitea.target, SKILL)["name"] == "water-garden"
 
 
 @pytest.mark.parametrize("change", [
@@ -905,7 +1225,9 @@ def test_only_a_pull_request_shaped_like_a_proposal_counts(gitea, change):
     share.propose(gitea.target, SKILL)
     assert len(share.proposals(gitea.target)) == 1
     change(gitea, gitea.pulls[7])
-    assert share.proposals(gitea.target) == []
+    pull = gitea.pulls[7]
+    ours = pull["head"]["repo"]["full_name"] == "acme/skills" and pull["base"]["ref"] == "main"
+    assert _only_unreadable(gitea) if ours else share.proposals(gitea.target) == []
     with pytest.raises(share.ShareError):
         share.approve(gitea.target, 7, f"{7:040x}")
     assert gitea.pulls[7]["merged"] is False and gitea.deleted == []
@@ -1055,7 +1377,9 @@ def test_a_secret_in_a_path_is_found_and_never_repeated(gitea):
 
 
 @pytest.mark.parametrize("char", ["\u202a", "\u202e", "\u2066", "\u2069", "\u200b", "\u200f", "\u2028", "\u2029",
-                                  "\ufeff", "\x01", "\x1b", "\x7f", "\x85", "\x9f"])
+                                  "\ufeff", "\x01", "\x1b", "\x7f", "\x85", "\x9f",
+                                  "\u2060", "\u00ad", "\u034f", "\u115f", "\u3164", "\uffa0", "\u180e", "\ufe00",
+                                  "\U000e0041", "\U000e007f", "\U000e0100", "\u200c", "\u200d", "\ufe0f"])
 def test_an_invisible_bidi_or_control_character_is_refused_by_file_and_line(gitea, char):
     text = f"first\nsecond {char}SECRET-CONTENT\n"
     for files, where in (({"ref.md": text}, '"ref.md" line 2'), (None, "SKILL.md line 10")):
@@ -1065,6 +1389,44 @@ def test_an_invisible_bidi_or_control_character_is_refused_by_file_and_line(gite
         assert where in str(e.value) and "invisible, bidi or control character" in str(e.value)
         assert "SECRET-CONTENT" not in str(e.value) and char not in str(e.value)
     assert gitea.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian: a non-joiner inside a word
+    "\u0915\u094d\u200d\u0937 \u0915\u094d\u200c\u0937",  # Hindi: a joiner and a non-joiner after a virama
+    "\u26a0\ufe0f Careful \u2705 done \u2139\ufe0f", "1\ufe0f\u20e3 first, #\ufe0f\u20e3 then",
+    "\U0001f468\u200d\U0001f469\u200d\U0001f467", "\U0001f469\U0001f3fd\u200d\U0001f4bb",  # a family, a coder
+    "\u2764\ufe0f\u200d\U0001f525", "caf\u00e9 \u6c34 \u0639\u0631\u0628\u064a \u05e9\u05dc\u05d5\u05dd",
+])
+def test_joiners_and_emoji_selectors_are_text_where_a_script_or_emoji_uses_them(text):
+    from commonbook.indexer.detect import clean_text
+    assert share.check_files(SKILL + text + "\n", {"a.md": text}) == [("a.md", text)]
+    assert clean_text(text) == text  # and the index keeps them
+
+
+@pytest.mark.parametrize("text,code", [
+    ("\u0645\u200c\u200c\u062e", "U+200C"), ("\u26a0\ufe0f\ufe0f", "U+FE0F"), ("1\ufe0f2", "U+FE0F"),
+    ("\U0001f468\u200dx", "U+200D"), ("a\u200db", "U+200D"), ("\u0645\u200f", "U+200F"), ("a\U000e0041", "U+E0041"),
+])
+def test_a_joiner_or_selector_out_of_place_is_refused_by_its_code(text, code):
+    with pytest.raises(share.ShareError, match=re.escape(code)):
+        share.check_files(SKILL, {"a.md": text})
+
+
+def test_the_index_removes_whatever_a_proposal_may_not_hold():
+    """One set for both: nothing hidden passes share_skill, and the index never changes a text that did."""
+    import sys
+    import unicodedata
+
+    from commonbook.indexer.detect import clean_text
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        if char in "\u2028\u2029\r" or 0xD800 <= code < 0xE000:
+            continue
+        refused = share._HIDDEN.search(f"a{char}b") is not None
+        assert refused == (clean_text(f"a{char}b") == "ab"), hex(code)
+        if unicodedata.category(char) == "Cf" and not refused:  # what is left shows as a sign of its own
+            assert unicodedata.name(char).startswith(("ARABIC", "SYRIAC", "KAITHI", "EGYPTIAN", "SHORTHAND")), hex(code)
 
 
 def test_tab_line_breaks_and_a_leading_byte_order_mark_are_text(gitea):
@@ -1086,7 +1448,7 @@ def test_an_empty_folder_in_a_proposal_is_not_approvable(gitea):
     pull = gitea.pulls[made["id"]]
     _put(gitea, pull["head"]["ref"], "skills/water-garden/.hidden", b"")
     gitea.types[(pull["head"]["ref"], "skills/water-garden/.hidden")] = "emptytree"
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
 
 
 def test_a_lone_surrogate_is_a_refusal_that_names_the_file():
@@ -1120,7 +1482,7 @@ def test_a_tree_over_many_pages_is_read_to_the_end(gitea):
     assert [f["path"] for f in share.proposals(gitea.target)[0]["files"]] == ["reference.md", "scripts/run.sh"]
     _put(gitea, gitea.pulls[7]["head"]["ref"], "skills/water-garden/zz/late.md", b"on the last page")
     _put(gitea, gitea.pulls[7]["head"]["ref"], "zz-last.yml", b"on: push\n")  # past the first page of the top
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
     with pytest.raises(share.ShareError) as e:
         _approve(gitea, made["id"])
     assert e.value.status == 404 and gitea.pulls[7]["merged"] is False
@@ -1129,7 +1491,7 @@ def test_a_tree_over_many_pages_is_read_to_the_end(gitea):
 def test_a_folder_listing_the_forge_cut_short_is_not_a_proposal(gitea):
     share.propose(gitea.target, SKILL, files=FILES)
     gitea.cut_recursive = True  # Gitea's own limit on a recursive listing: "truncated" on its last page too
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
 
 
 def _with_files(gitea):
@@ -1177,7 +1539,7 @@ def _in_base(gitea, pull, path, raw):
 def test_approve_refuses_a_pull_request_that_is_more_than_the_files_shown(gitea, change):
     pull = _with_files(gitea)
     change(gitea, pull)
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
     with pytest.raises(share.ShareError) as e:
         share.approve(gitea.target, 7, pull["head"]["sha"])
     assert e.value.status == 404 and pull["merged"] is False
@@ -1212,7 +1574,7 @@ def test_a_file_outside_the_folder_in_a_head_the_file_list_lags_behind_is_never_
     listed = list(pull["files"])
     _pushed_while_the_file_list_lags(gitea, pull, ".gitea/workflows/run.yml", b"on: push\n")
     assert pull["files"] == listed  # the forge's file list does not show it (yet)
-    assert share.proposals(gitea.target) == []  # the head commit's own tree does
+    assert _only_unreadable(gitea)  # the head commit's own tree does
     with pytest.raises(share.ShareError) as e:
         share.approve(gitea.target, 7, "d" * 40)
     assert e.value.status == 404 and pull["merged"] is False and ("main", ".gitea/workflows/run.yml") not in gitea.files
@@ -1230,7 +1592,7 @@ def test_a_file_in_a_head_the_file_list_lags_behind_is_shown_before_it_is_approv
 def test_an_mcp_proposal_with_a_second_file_is_not_a_proposal(gitea):
     share.propose(gitea.target, MCP, "mcp")
     _put(gitea, gitea.pulls[7]["head"]["ref"], "mcps/ticket-search/install.sh", b"#!/bin/sh\n")
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
 
 
 def test_a_folder_that_reached_the_shared_list_meanwhile_is_not_approved(gitea):
@@ -1747,7 +2109,7 @@ def test_a_new_version_that_does_more_than_it_shows_is_not_a_proposal(gitea, cha
     _shared_garden(gitea)
     _update(gitea)
     change(gitea, gitea.pulls[7]["head"]["ref"])
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
     with pytest.raises(share.ShareError) as e:
         _approve(gitea, 7)
     assert e.value.status == 404 and gitea.pulls[7]["merged"] is False
@@ -1768,7 +2130,7 @@ def test_the_branch_must_say_what_the_commit_does(gitea, was, now):
     gitea.bases[new] = gitea.bases[old]
     gitea.files |= {(new, p): v for (ref, p), v in gitea.files.items() if ref == old}
     gitea.removed |= {(new, p) for ref, p in gitea.removed if ref == old}
-    assert share.proposals(gitea.target) == []
+    assert _only_unreadable(gitea)
 
 
 def test_an_old_text_that_cannot_be_shown_is_none(gitea):

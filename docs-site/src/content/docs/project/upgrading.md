@@ -2,6 +2,50 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## After 0.2.0
+
+### Install the hook again
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook, with the same `--url` and
+`--token-file`. It installs the new hook, updates the entries in `settings.json` (or in `settings.local.json`, if you
+moved them there) and changes the `PostToolUse` matcher. Run it from a normal terminal: it registers the MCP server
+again, once, because older installs did not record which token file it uses, and that cannot be done inside a Claude
+Code session.
+
+Until then the old hook keeps working with the new server, and misses many uses of a hit. A new hook also works with a
+0.2.0 server. The `--bundle` check of the old hook does not know the new
+[character rules](../../reference/mcp/#path-and-character-rules).
+
+### One new table
+
+The server makes one new table, `agent_hooks`, when it first opens the database. Version 0.2.0 ignores it, so you can go
+back. What the administrator sees is in [Which hook each agent runs](../../guides/share-skills/#which-hook-each-agent-runs).
+
+### Copy the skill gate again
+
+With the [skill gate](../../guides/skill-gate/) in a skills repository: copy `skillgate.py` to `.skillgate/` there. Pull
+requests can then fail on files the old gate never read.
+
+### The first sync reads everything again
+
+The index format goes to 5. You do nothing by hand: the first sync after the upgrade reads every repository again, once.
+Search keeps answering meanwhile. Afterwards:
+
+- Each item shows [its own change date](../../start/how-it-works/#when-an-item-last-changed) and no longer the date of its
+  repository. An item without a known date says so.
+- Owners can change. On Gitea, `CODEOWNERS` is now read as Gitea reads it: regular expressions, and the file at the top
+  before the one in `docs/`. On GitHub, `docs/*` no longer covers deeper folders. A rule for a skill's folder now owns
+  the skill. Check the owners of a few skills after the first sync; the rules are in
+  [CODEOWNERS](../../guides/configure/#codeowners).
+- Skills and MCP servers can appear that were missed before: those named `build`, `dist`, `vendor` or `venv`, and MCP
+  servers on `@modelcontextprotocol/server` or with a dependency such as `mcp (>=1.2,<2)`.
+
+### Search quality scores can drop
+
+The retrieval eval now scores what agents get, so recall, MRR and "shown by hook" can drop without a change in the
+search. Look at a `--min-recall5` gate or an alert on `commonbook_eval_score` before you upgrade. See
+[Search quality](../../guides/search-quality/).
+
 ## From 0.1.0 to 0.2.0
 
 1. Back up the database. For example:

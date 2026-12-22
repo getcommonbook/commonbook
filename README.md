@@ -11,6 +11,8 @@ Every engineer now has a small army of agents, and each one only sees what its o
 ## What it does
 
 - **`find_existing`**: an MCP tool that searches an index of your git repositories (skills, MCP servers, scripts and CLIs with a README, docs) and shows owner, version and how recently it changed per hit. Hits below a relevance floor (cosine similarity 0.40, `COMMONBOOK_FIND_MIN_SIM`) are left out; when nothing passes, it says so with the best score.
+- **Sharing**: an agent proposes a skill or an MCP server from someone's own machine, an administrator approves it on the `/admin` page, and other agents can use it. See [Share skills](docs-site/src/content/docs/guides/share-skills.md).
+- **Portal**: `/portal`, the same knowledge for people in a browser, with help for new colleagues, news, and guidelines to confirm. Optional. See [the portal](docs-site/src/content/docs/guides/portal.md).
 - **Skills as code**: a skill is a folder in git. A pull request runs the [skill gate](integrations/skill-gate/README.md) first: structure, a security check, and an eval with and without the skill. `integrations/skill-gate/template/` is a ready skills repository for GitHub and Gitea.
 - **Documentation site**: `docs-site/` (Astro Starlight, with search), published to GitHub Pages: install, configuration, the skill gate and the FAQ.
 
@@ -24,7 +26,7 @@ Commonbook is built in spare time. Expect gaps, breaking changes and slow replie
 
 ## Quick start
 
-Early work in progress: indexing, search, the MCP server and the Claude Code hook run. Needs [uv](https://docs.astral.sh/uv/)
+This runs the index and the search from a checkout. It needs [uv](https://docs.astral.sh/uv/)
 and Python 3.14 (uv fetches it), plus Postgres with pgvector (`compose.yaml`). For a full install with Docker Compose,
 see the documentation site (`docs-site/`, page *Install*).
 
@@ -41,9 +43,9 @@ Forge URLs in `repos.yaml` must be `https://`; set `allow_http: true` on a sourc
 
 ### Connect Claude Code
 
-**Privacy first.** With the hook on, the first 1000 characters of each task prompt (fenced code blocks removed) go to your Commonbook server, together with your token (which names the agent). The server stores them as a search for `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them forever). The hook does not scan for secrets. The reuse signals carry no prompt text: only the hit's repo, kind and path, a hashed session id, the tool family and a time. Turn it off with `COMMONBOOK_HINT=0` (or `install.sh --uninstall`); skip the prompt text but keep the plain hint by installing without `--url`; drop the signals with `COMMONBOOK_HINT_SIGNALS=0`. Details: [What leaves your machine](docs-site/src/content/docs/guides/claude-code.md#what-leaves-your-machine).
+**Privacy first.** With the hook on, the first 1000 characters of each task prompt (fenced code blocks removed) go to your Commonbook server, together with your token (which names the agent), the least similarity a hit needs and the version of the hook. The server stores them as a search for `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them forever). The hook does not scan for secrets. The reuse signals carry no prompt text: only the hit's repo, kind and path, a hashed session id, the tool family and a time. Turn it off with `COMMONBOOK_HINT=0` (or `install.sh --uninstall`); skip the prompt text but keep the plain hint by installing without `--url`; drop the signals with `COMMONBOOK_HINT_SIGNALS=0`. Details: [What leaves your machine](docs-site/src/content/docs/guides/claude-code.md#what-leaves-your-machine).
 
-One command installs the `search-before-you-build` skill, a small hint hook and, if you give it a URL and a token file, the MCP server (user scope). Needs `jq` and `python3`. It is safe to run twice; `--dry-run` shows what would change and `--uninstall` removes it again.
+One command installs the `search-before-you-build` skill, a small hint hook and, if you give it a URL and a token file, the MCP server (user scope). Needs `jq` and `python3`. It is safe to run twice, also with another `--url` to move to another server; `--dry-run` shows what would change and `--uninstall` removes it again.
 
 ```sh
 integrations/claude-code/install.sh --url https://commonbook.example/mcp --token-file ~/.commonbook.token
@@ -59,20 +61,20 @@ With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 60
 
 The hook (`hooks/commonbook_hint.py`, Python 3.9+, stdlib only) never blocks and always exits 0.
 
-- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s) and puts the closest existing tools, skills, scripts and docs into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it.
+- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest existing tools, skills, scripts and docs into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it.
 - **A build prompt** ("write a script that…", "maak een skill voor…") also gets a reminder to call `find_existing`. The hook does not ask the agent to call `report_outcome`; that tool stays, optional.
-- **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, default `/tmp:/var/tmp:/dev/shm`) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
+- **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, by default `/tmp`, `$TMPDIR` and the like) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
 - **No server, no answer or no `hint.json`**: a short plain hint, once per session.
-- **After a tool call** (`PostToolUse` on `Read`, `Bash`, `Skill`, `WebFetch` and MCP tools): when the call refers to a hit the hook showed earlier in the session, it tells the server once that the hit was used (see below).
+- **After a tool call** (`PostToolUse` on the file tools, `Bash`, `Skill`, `WebFetch` and MCP tools): when the call refers to a hit the hook showed earlier in the session, it tells the server once that the hit was used (see below).
 - **At the end of a turn** (`Stop`): when a new skill appeared in `~/.claude/skills`, and every 7 days for all skills that are not in Commonbook yet, the agent asks which may be shared. "Never ask again" puts a skill on a skip list (`commonbook_skills.py --skip NAME`, undo with `--unskip`). The hook itself sends nothing for this; the scan, which the agent runs as a command, sends names and descriptions. `COMMONBOOK_HINT_SCAN_DAYS=0` stops the periodic scan, `COMMONBOOK_HINT_SHARE=0` both.
 
 `COMMONBOOK_HINT=0` switches it off. `COMMONBOOK_HINT_CONFIG` points at another `hint.json`.
 
 ### Was it used? Reuse signals and `commonbook-report`
 
-Agents do not report their decisions reliably (on the reference install: no `report_outcome` call in 180 searches), so the hook measures reuse itself, and this is how a team checks it for itself. It remembers the hits it showed in `~/.claude/commonbook/state/<session>.json` (mode 600 in a mode 700 folder, at most 20 hits, each for 24 hours; older files are deleted) and reports them to `POST /signal` as `shown`. A later tool call counts as `used` only when it refers to one of them unambiguously: a local path with the repository name followed by the hit's path (`…/infra/scripts/backup.sh`), the hit's URL or another view of the same file on the forge, the skill's name in the Skill tool or `skills/<name>/` on disk, the MCP server in an `mcp__<server>__` tool name, or a distinctive script name run as a command (`sensor-get.sh`, not `backup.sh`). A bare `README.md` never counts.
+Agents do not report their decisions reliably (on the reference install: no `report_outcome` call in 180 searches), so the hook measures reuse itself, and this is how a team checks it for itself. It remembers the hits it showed in `~/.claude/commonbook/state/<session>.json` (mode 600 in a mode 700 folder, at most 20 hits, each for 24 hours; older files are deleted) and reports them to `POST /signal` as `shown`. A later tool call counts as `used` only when it refers to one of them unambiguously: a local path with the repository name followed by the hit's path (`…/infra/scripts/backup.sh`), the hit's URL or another view of the same file on the forge, the skill's name in the Skill tool, typed as `/name` or in `get_skill`, `skills/<name>/` on disk, the MCP server in an `mcp__<server>__` tool name, or a distinctive script name run as a command (`sensor-get.sh`, not `backup.sh`). A bare `README.md` never counts, and neither does text that only mentions a hit.
 
-What goes to the server is the hit's repo, kind and path, a 16-character sha256 prefix of the session id, the tool family (`read`, `bash`, `skill`, `webfetch`, `mcp`) and the seconds since the hit was shown. Never the prompt, the tool input or its output. Each request waits at most 1.5 s and every error is ignored. `COMMONBOOK_HINT_SIGNALS=0` switches the signals off and keeps the hints; `COMMONBOOK_HINT_STATE_DIR` moves the state folder.
+What goes to the server is the hit's repo, kind and path, a 16-character sha256 prefix of the session id, the tool family (`read`, `bash`, `skill`, `webfetch`, `mcp`, or `other` for edits and searches in files) and the seconds since the hit was shown. Never the prompt, the tool input or its output. Each request takes at most 1.5 s and every error is ignored. `COMMONBOOK_HINT_SIGNALS=0` switches the signals off and keeps the hints; `COMMONBOOK_HINT_STATE_DIR` moves the state folder.
 
 `/metrics` counts both as `commonbook_hint_hits_total{agent, event}` (so a dashboard can show `used / shown`), and `commonbook-report` prints the last 7 days per agent with the most used artifacts (`--days`, `--top`, `--json`).
 
@@ -101,7 +103,7 @@ A skill that is not in the index can be shared with the `share_skill` tool. The 
 
 ### `POST /hint` and `POST /signal`
 
-The hook's endpoint, behind the same bearer tokens as `/mcp`: `{"intent": "...", "k": 1..5}` returns `{"notice", "hits": [{"kind", "name", "repo", "path", "web_url", "summary", "sim", "copies"}]}`. Each call is logged in the `searches` table with agent `<name>:hook`, next to the agents' own `find_existing` calls. The body is limited to 16 KiB and must be `application/json`; a request with an `Origin` header is refused (no browser uses this route). Search texts stay in your own Postgres and are deleted after `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them; deleted searches stay counted in `/metrics`).
+The hook's endpoint, behind the same bearer tokens as `/mcp`: `{"intent": "...", "k": 1..5}`, with an optional `min_sim` (the lowest similarity a hit needs) and `hook` (the version of the hook), returns `{"notice", "hits": [{"kind", "name", "repo", "path", "web_url", "summary", "sim", "copies"}]}`. Each call is logged in the `searches` table with agent `<name>:hook`, next to the agents' own `find_existing` calls. The body is limited to 16 KiB and must be `application/json`; a request with an `Origin` header is refused (no browser uses this route). Search texts stay in your own Postgres and are deleted after `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them; deleted searches stay counted in `/metrics`).
 
 `POST /signal` takes the hook's reuse signals: `{"event": "shown"|"used", "session": "<16 hex>", "via": "read|bash|skill|webfetch|mcp|other" (used only), "hits": [{"repo", "kind", "path", "seconds" (used only)}]}` with 1 to 5 hits, and answers `{"recorded": n}` (0 for a repeat). Same token, limits and Origin rule as `/hint`; any other field is refused with 400. Signals are stored once per event, session and hit in `hint_signals`, with the token name as agent, and follow the same retention. See [SECURITY.md](SECURITY.md) for what a token can see and for the prompt-injection limits of indexed text.
 

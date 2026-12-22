@@ -13,7 +13,7 @@ import json
 import os
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class Repo:
     head_sha: str | None = None
     token_env: str = ""
     token_host: str = ""  # host[:port] git may send the token to; empty: never send it
+    source: str = ""  # which source of the config listed it, as _source_name writes it
 
     @property
     def key(self) -> str:
@@ -91,7 +92,9 @@ def gitea(src: dict) -> list[Repo]:
         # /repos/search needs only the repository scope (a /users/... listing would also need read:user),
         # and returns just what the token may see; filter on the owner here.
         res, _ = _get(f"{base}/api/v1/repos/search?limit=50&page={page}", token)
-        data = res.get("data", []) if isinstance(res, dict) else []
+        if not isinstance(res, dict) or not isinstance(res.get("data"), list):
+            raise ValueError("the forge sent no list of repositories")  # not an empty list: that would drop them all
+        data = res["data"]
         if not data:
             break
         for r in data:
@@ -128,9 +131,11 @@ def github(src: dict) -> list[Repo]:
     page = 1
     while True:
         data, _ = _get(f"{base}/{who}/repos?per_page=100&page={page}", token, "Bearer")
+        if not isinstance(data, list):
+            raise ValueError("the forge sent no list of repositories")
         if not data:
             break
-        for r in data:  # type: ignore[union-attr]
+        for r in data:
             if not _included(r["name"], src.get("include", []), src.get("exclude", [])):
                 continue
             if r.get("archived") and not src.get("archived", False):
@@ -152,14 +157,43 @@ def github(src: dict) -> list[Repo]:
     return res
 
 
+class SourcesFailed(Exception):
+    """Some sources could not be listed: `failed` says which and why, `repos` holds what the others listed."""
+
+    def __init__(self, repos: list[Repo], failed: dict[str, str]):
+        super().__init__("; ".join(f"{source}: {why}" for source, why in failed.items()))
+        self.repos = repos
+        self.failed = failed
+
+
+def _source_name(src: dict) -> str:
+    """A source as the log and state.json name it: its type, address (without user info) and owner."""
+    url = str(src.get("api", "https://api.github.com") if src.get("type") == "github" else src.get("url") or "")
+    try:
+        where = _host(url) + urllib.parse.urlparse(url).path.rstrip("/")
+    except ValueError:
+        where = "(not a valid address)"
+    return f"{src.get('type')} {where} {src.get('org') or src.get('user') or src.get('owner')}"
+
+
 def list_repos(sources: list[dict]) -> list[Repo]:
+    """The repositories of every source. A source that fails does not stop the others: SourcesFailed is raised after
+    the last one. When no source could be listed there is nothing to go on with, and its own error is raised."""
     repos: list[Repo] = []
+    failed: dict[str, str] = {}
+    errors: list[Exception] = []
     for s in sources:
         kind = s.get("type")
-        if kind == "gitea":
-            repos += gitea(s)
-        elif kind == "github":
-            repos += github(s)
-        else:
+        if kind not in ("gitea", "github"):
             raise ValueError(f"unknown source type: {kind!r}")
+        name = _source_name(s)
+        try:
+            repos += [replace(r, source=name) for r in (gitea(s) if kind == "gitea" else github(s))]
+        except Exception as e:  # network, an odd answer, a source without an owner
+            failed[name] = f"{type(e).__name__}: {e}"
+            errors.append(e)
+    if errors and len(errors) == len(sources):
+        raise errors[-1]
+    if errors:
+        raise SourcesFailed(repos, failed)
     return repos

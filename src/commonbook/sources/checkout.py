@@ -10,6 +10,9 @@ when the source set allow_http (forges.check_url).
 Checkouts are made with core.symlinks=false: a symlink in the repository becomes a small file
 holding the link target, so nothing in the working copy can point outside it. A cached copy made
 before this setting is cloned again once.
+
+The working copy has no history. When each item last changed comes from a second copy that holds the commits and folder
+listings of the default branch but no file contents (last_changes).
 """
 from __future__ import annotations
 
@@ -18,8 +21,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.parse
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
 
 from .forges import Repo
 
@@ -55,6 +63,14 @@ _HOST = re.compile(r"^(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?$")
 # Every git command here runs with core.symlinks=false (GIT_CONFIG_* in the environment), the clone also stores it.
 _NO_SYMLINKS = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.symlinks", "GIT_CONFIG_VALUE_0": "false"}
 
+# The commit history for last_changes: a bare copy next to the working copies, in <cache>/.history/<repository>.
+HISTORY = ".history"
+HISTORY_DEPTH = 2000  # commits; an item that last changed before them has no date
+HISTORY_TIMEOUT = 120.0  # seconds per git command: a repository whose history takes longer has no dates
+_HISTORY_REF = "refs/commonbook/head"
+_PARTIAL = "commonbook.partial"  # in the copy's git config, set last: whether the forge leaves the file contents out
+_LOG_HEAD = re.compile(r"\x01([0-9a-f]{40,64}) ([0-9]+)")  # from --format in last_changes
+
 
 def _host(url: str) -> str:
     """host[:port] of a URL, lowercased, without user info."""
@@ -78,11 +94,26 @@ def _env(repo: Repo, askpass: Path) -> dict:
     return env
 
 
-def _git(args: list[str], cwd: Path | None, env: dict) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+@contextmanager
+def _credentials(repo: Repo) -> Iterator[dict]:
+    """The environment for git commands that talk to the forge; the askpass script in it is gone afterwards."""
+    with tempfile.TemporaryDirectory() as td:
+        askpass = Path(td) / "askpass.sh"
+        askpass.write_text(_ASKPASS)
+        askpass.chmod(0o700)
+        yield _env(repo, askpass)
+
+
+def _run(args: list[str], cwd: Path | None, env: dict, timeout: float) -> subprocess.CompletedProcess:
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
+                       timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {r.stderr.strip()[:300]}")
-    return r.stdout.strip()
+    return r
+
+
+def _git(args: list[str], cwd: Path | None, env: dict, timeout: float = 600) -> str:
+    return _run(args, cwd, env, timeout).stdout.strip()
 
 
 def _symlinks_off(dest: Path, env: dict) -> bool:
@@ -98,45 +129,159 @@ def _remove_clone(dest: Path, cache: Path) -> None:
     shutil.rmtree(dest)
 
 
+def _clone(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """A new clone at dest. It is made beside the cached one, which stays when this fails."""
+    with tempfile.TemporaryDirectory(prefix=".clone-", dir=cache) as td:
+        fresh = Path(td) / "repo"
+        _git(["clone", "--config", "core.symlinks=false", "--depth", "1", "--branch",
+              repo.default_branch, "--single-branch", repo.clone_url, str(fresh)], None, env)
+        if dest.is_symlink() or dest.exists():
+            _remove_clone(dest, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fresh.rename(dest)
+
+
 def checkout(repo: Repo, cache: Path) -> tuple[Path, str]:
-    """Bring the cached copy to the default branch head; return (path, sha)."""
+    """Bring the cached copy to the default branch head; return (path, sha). A cached copy git cannot update (a lock
+    a stopped run left behind, a damaged file) is replaced by a new clone. The clone URL is given on every fetch, so a
+    changed one takes effect."""
     dest = cache / repo.key
-    with tempfile.TemporaryDirectory() as td:
-        askpass = Path(td) / "askpass.sh"
-        askpass.write_text(_ASKPASS)
-        askpass.chmod(0o700)
-        env = _env(repo, askpass)
-        if (dest / ".git").exists() and not _symlinks_off(dest, env):
-            _remove_clone(dest, cache)  # made before core.symlinks=false: its symlinks are on disk, start over
-        if not (dest / ".git").exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            _git(["clone", "--config", "core.symlinks=false", "--depth", "1", "--branch",
-                  repo.default_branch, "--single-branch", repo.clone_url, str(dest)], None, env)
+    cache.mkdir(parents=True, exist_ok=True)
+    with _credentials(repo) as env:
+        # A copy made before core.symlinks=false has its symlinks on disk: start over.
+        if not (dest / ".git").exists() or not _symlinks_off(dest, env):
+            _clone(repo, dest, cache, env)
         else:
-            _git(["fetch", "--depth", "1", "origin", repo.default_branch], dest, env)
-            _git(["reset", "--hard", "FETCH_HEAD"], dest, env)
-            _git(["clean", "-fdx", "-q"], dest, env)
+            try:
+                _git(["fetch", "--depth", "1", repo.clone_url, repo.default_branch], dest, env)
+                _git(["reset", "--hard", "FETCH_HEAD"], dest, env)
+                _git(["clean", "-fdx", "-q"], dest, env)
+            except RuntimeError as e:
+                try:
+                    _clone(repo, dest, cache, env)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    raise e from None  # the forge is unreachable, for one: the first error says it best
         sha = _git(["rev-parse", "HEAD"], dest, env)
     return dest, sha
 
 
 def symlinks(path: Path) -> frozenset[str]:
     """Repo-relative paths that git stores as symlinks (mode 120000); with core.symlinks=false they are plain files."""
-    r = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=path, capture_output=True, text=True, timeout=120)
+    r = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=path, capture_output=True, timeout=120)
     if r.returncode != 0:
-        raise RuntimeError(f"git ls-files failed: {r.stderr.strip()[:300]}")
+        raise RuntimeError(f"git ls-files failed: {os.fsdecode(r.stderr).strip()[:300]}")
     out = set()
-    for entry in r.stdout.split("\0"):
+    for entry in os.fsdecode(r.stdout).split("\0"):  # as os.walk names them, also a name that is not UTF-8
         meta, _, name = entry.partition("\t")
         if meta.startswith("120000 "):
             out.add(name)
     return frozenset(out)
 
 
-def head_commit_time(path: Path) -> str | None:
-    """Commit time of HEAD (shallow clones have no per-file history)."""
-    r = subprocess.run(["git", "log", "-1", "--format=%cI"], cwd=path, capture_output=True, text=True, timeout=60)
-    return r.stdout.strip() or None
+def _new_history(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """A new history copy at dest. It is made beside the one we have, which stays when this fails or is stopped.
+
+    It starts with one commit, to see whether the forge can leave the file contents out. When it can, the last
+    HISTORY_DEPTH commits follow. When it cannot, they are not fetched, because that would download every version of
+    every file; the copy then grows with each later fetch."""
+    with tempfile.TemporaryDirectory(prefix=".history-", dir=cache) as td:
+        fresh = Path(td) / "repo"
+        fresh.mkdir()
+        _git(["init", "-q", "--bare"], fresh, env, HISTORY_TIMEOUT)
+        _git(["config", "gc.autoDetach", "false"], fresh, env, HISTORY_TIMEOUT)  # nothing at work in it after a fetch
+        _git(["config", "remote.origin.url", repo.clone_url], fresh, env, HISTORY_TIMEOUT)
+        fetch, refs = _history_fetch(repo)
+        said = _run([*fetch, "--depth", "1", *refs], fresh, env, HISTORY_TIMEOUT).stderr
+        partial = "filtering not recognized" not in said
+        if partial:
+            _git([*fetch, "--depth", str(HISTORY_DEPTH), *refs], fresh, env, HISTORY_TIMEOUT)
+        _git(["config", _PARTIAL, "true" if partial else "false"], fresh, env, HISTORY_TIMEOUT)
+        if dest.is_symlink() or dest.exists():
+            _remove_clone(dest, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fresh.rename(dest)
+
+
+def _history_fetch(repo: Repo) -> tuple[list[str], list[str]]:
+    """The git fetch for a history copy, in two parts: options go between them."""
+    return (["fetch", "--no-tags", "--filter=blob:none"],
+            ["origin", f"+refs/heads/{repo.default_branch}:{_HISTORY_REF}"])
+
+
+def _update_history(repo: Repo, dest: Path, env: dict) -> None:
+    """Fetch what is new into the copy at dest. RuntimeError also when the copy has no _PARTIAL: it was left halfway."""
+    partial = _git(["config", "--local", "--get", _PARTIAL], dest, env, HISTORY_TIMEOUT) == "true"
+    _git(["config", "remote.origin.url", repo.clone_url], dest, env, HISTORY_TIMEOUT)
+    since = []
+    if not partial:
+        # A rewritten head, or a merged branch that is older than this copy, would bring in everything before it, with
+        # file contents. So ask for nothing older than the commits this copy starts with.
+        starts = _git(["log", "--max-parents=0", "--format=%ct", _HISTORY_REF], dest, env, HISTORY_TIMEOUT).split()
+        since = [f"--shallow-since=@{min(map(int, starts))}"]
+    fetch, refs = _history_fetch(repo)
+    _git([*fetch, *since, *refs], dest, env, HISTORY_TIMEOUT)
+
+
+def _fetch_history(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """Bring the bare copy of the default branch's commits and folder listings up to date. A copy that is damaged or
+    was left halfway is made again."""
+    if dest.exists():
+        try:
+            return _update_history(repo, dest, env)
+        except (RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+    _new_history(repo, dest, cache, env)
+
+
+def last_changes(repo: Repo, cache: Path, sha: str, paths: Iterable[str]) -> dict[str, str]:
+    """When each path (a file, a folder, or "." for the repository) last changed on the default branch up to commit
+    `sha`: the commit time of the commit, or of the merge that brought the change in. A path whose last change is
+    older than the history we have is left out. RuntimeError, OSError or SubprocessError when there is no history."""
+    dest = cache / HISTORY / repo.key
+    with _credentials(repo) as env:
+        env["LC_ALL"] = "C"  # _new_history reads a warning
+        _fetch_history(repo, dest, cache, env)
+    # The oldest commit of a shallow copy looks as if it added every file: it dates nothing.
+    shallow = dest / "shallow"
+    cut_off = set(shallow.read_text().split()) if shallow.exists() else set()
+    wanted, found, when = set(paths), {}, ""
+    log = ["git", "log", "--first-parent", "-m", "--name-only", "--no-renames", "-z", "--format=%x01%H %ct", sha]
+    # GIT_NO_LAZY_FETCH: nothing here needs a file's contents, so git must not go and get any.
+    with subprocess.Popen(log, cwd=dest, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as p:
+        timer = threading.Timer(HISTORY_TIMEOUT, p.kill)  # what was read by then is newest first, so it is right
+        timer.start()
+        try:
+            for name in _nul_separated(p.stdout):
+                if not name:
+                    continue
+                head = _LOG_HEAD.fullmatch(name)
+                if head:
+                    if head[1] in cut_off:
+                        break
+                    # A commit can claim any time; one past the year 5138 is no date.
+                    when = datetime.fromtimestamp(int(head[2]), timezone.utc).isoformat() if len(head[2]) < 12 else ""
+                    continue
+                parts = name.removeprefix("\n").split("/")
+                for path in (".", *("/".join(parts[:n]) for n in range(1, len(parts) + 1))):
+                    if path in wanted:
+                        wanted.remove(path)
+                        if when:
+                            found[path] = when
+                if not wanted:
+                    break
+        finally:
+            timer.cancel()
+            p.kill()
+    return found
+
+
+def _nul_separated(stream: IO[bytes]) -> Iterator[str]:
+    """The NUL-terminated names in a stream, one at a time: a log can be far larger than memory."""
+    rest = b""
+    while chunk := stream.read(65536):
+        *names, rest = (rest + chunk).split(b"\0")
+        yield from (n.decode("utf-8", "replace") for n in names)
 
 
 def cached_head(path: Path) -> str | None:

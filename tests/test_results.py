@@ -18,7 +18,7 @@ def hit(name="mermaid", repo="git/acme/a", path="skills/mermaid/SKILL.md", summa
 
 
 def test_mermaid_copies_merge_into_one_group():
-    hits = [hit(repo="r1"), hit(repo="r2", path="x/mermaid/SKILL.md"), hit(repo="r3", path="y/SKILL.md", name=" Mermaid ")]
+    hits = [hit(repo="r1"), hit(repo="r2", path="x/mermaid/SKILL.md"), hit(repo="r3", path="y/z/SKILL.md", name=" Mermaid ")]
     groups = group(hits, 5)
     assert len(groups) == 1
     g = groups[0]
@@ -60,6 +60,30 @@ def test_k_limit_and_order():
     assert [g["name"] for g in groups] == ["n0", "n1", "n2"]
 
 
+def test_the_primary_copy_does_not_depend_on_the_order_of_the_hits():
+    import itertools
+    copies = [hit(repo="r1", path="vendor/tools/skills/mermaid", sim=0.61), hit(repo="r3", path="skills/mermaid", sim=0.6),
+              hit(repo="r2", path="skills/mermaid", sim=0.6), hit(repo="r0", path="mermaid", owner_source="repo", sim=0.62)]
+    for order in itertools.permutations(copies):
+        [g] = group(list(order), 5)
+        # a CODEOWNERS owner first, then the path with the fewest folders, then repository and path by name
+        assert (g["repo"], g["path"]) == ("r2", "skills/mermaid")
+        assert [c["repo"] for c in g["also_in"]] == ["r3", "r1", "r0"]
+        assert g["sim"] == 0.62  # the closest copy counts for the whole artifact
+
+
+def test_names_in_finds_every_name_the_exact_name_rule_accepts():
+    import random
+    rng = random.Random(3)
+    for _ in range(3000):
+        intent = "".join(rng.choice("aB1.-_ é/ß") for _ in range(rng.randint(3, 25)))
+        start = rng.randrange(len(intent))
+        name = intent[start:start + rng.randint(3, 12)]
+        if results_mod.names_exactly({"name": name}, intent):
+            assert name.strip().lower() in results_mod.names_in(intent), (name, intent)
+    assert results_mod.names_in("is there a talk.sh. for backup?") == ["talk.sh", "talk.sh."]
+
+
 def test_group_does_not_mutate_input():
     hits = [hit(), hit(repo="r2")]
     group(hits, 5)
@@ -97,8 +121,9 @@ def test_advice_names_three_outcomes():
 
 def test_markdown_content():
     hits = [hit(version="1.4", summary="x" * 300), hit(repo="r2", summary="x" * 300), hit(repo="r3", summary="x" * 300),
-            hit(repo="r4", summary="x" * 300), hit(repo="r5", summary="x" * 300, path="deep/SKILL.md")]
-    hits[0]["owner_source"] = "repo"
+            hit(repo="r4", summary="x" * 300), hit(repo="r5", summary="x" * 300, path="deep/er/SKILL.md")]
+    for h in hits:
+        h["owner_source"] = "repo"
     res = present(group(hits, 5), "draw a diagram", now=NOW)
     md = to_markdown(res)
     assert "1. [skill] **mermaid**" in md

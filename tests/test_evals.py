@@ -32,26 +32,28 @@ def test_read_gold_rejects_bad_sets(text):
         evals.read_gold(text)
 
 
-def test_score_counts_rank_threshold_copies_and_false_alarms():
+def test_score_takes_recall_from_find_existing_and_the_rest_from_the_hook():
     gold = evals.read_gold(GOLD)
-    hits = {
-        "r1": [hit("tools", "scripts/reboot-check/reboot-check.ts", 0.66)],                 # rank 1, shown
-        "r2": [hit("ops", "x", 0.5), hit("y", "z", 0.4), hit("tools", "scripts/impact/impact.ts", 0.33)],  # rank 3, hidden
-        "r3": [hit("other", "a", 0.7, also=["docs:skills/agent-ask/talk.sh"])],   # a copy counts, rank 1
-        "n1": [hit("docs", "skills/notes", 0.49)],                                    # false alarm
-    }
-    r = evals.score(gold, hits)
+    reboot, impact = hit("tools", "scripts/reboot-check/reboot-check.ts", 0.66), hit("tools", "scripts/impact/impact.ts", 0.43)
+    copy = hit("other", "a", 0.7, also=["docs:skills/agent-ask/talk.sh"])  # a copy counts
+    notes = hit("docs", "skills/notes", 0.49)
+    found = {"r1": [reboot], "r2": [hit("ops", "x", 0.5), hit("y", "z", 0.45), hit("y", "w", 0.44), impact], "r3": [],
+             "n1": []}
+    shown = {"r1": [reboot], "r2": [hit("ops", "x", 0.5), hit("y", "z", 0.45), hit("y", "w", 0.44)], "r3": [copy],
+             "n1": [notes]}
+    r = evals.score(gold, found, shown)
     assert r["positives"] == 3 and r["negatives"] == 1
-    assert r["recall_at_1"] == round(2 / 3, 4) and r["recall_at_5"] == 1.0
-    assert r["mrr_at_5"] == round((1 + 1 / 3 + 1) / 3, 4)
-    assert r["shown_by_hook"] == round(2 / 3, 4)
-    assert r["below_threshold"] == [{"id": "r2", "intent": "who depends on a container", "rank": 3, "sim": 0.33}]
-    assert r["false_alarms"] == 1 and r["false_alarm_list"][0]["id"] == "n1"
+    assert r["recall_at_1"] == round(1 / 3, 4) and r["recall_at_5"] == round(2 / 3, 4)
+    assert r["mrr_at_5"] == round((1 + 1 / 4) / 3, 4)
+    assert r["shown_by_hook"] == round(2 / 3, 4)  # r1 and r3
+    assert r["hidden_by_hook"] == [{"id": "r2", "intent": "who depends on a container", "rank": 4, "sim": 0.43}]
+    assert [m["id"] for m in r["misses"]] == ["r3"]
+    assert r["false_alarms"] == 1 and r["false_alarm_list"] == [{"id": "n1", "intent": "yes go ahead", "sim": 0.49}]
 
 
 def test_score_reports_a_miss_with_the_top_hit():
     gold = evals.read_gold("r1\treboot\ttools:scripts/reboot-check/\n")
-    r = evals.score(gold, {"r1": [hit("ops", "scripts/ensure.sh", 0.6)]})
+    r = evals.score(gold, {"r1": [hit("ops", "scripts/ensure.sh", 0.6)]}, {})
     assert r["recall_at_5"] == 0.0 and r["misses"] == [{"id": "r1", "intent": "reboot", "top": "ops:scripts/ensure.sh"}]
 
 
@@ -59,7 +61,7 @@ class FakeStore:
     def __init__(self, hits=(), last=None):
         self.hits, self.last, self.calls, self.recorded, self.closed = list(hits), last, [], [], False
 
-    def search(self, q, k=5, kinds=None):
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=()):
         self.calls.append((q, k, kinds))
         return list(self.hits)
 
@@ -81,12 +83,34 @@ COPY_HITS = [
 ]
 
 
-def test_query_uses_the_agents_search_path_and_merges_copies():
+def test_query_merges_copies_and_drops_what_the_agent_does_not_get():
     st = FakeStore(COPY_HITS)
-    out = evals.query(st, [("q", "charging plan", ["charging:skills/charger"])])
-    assert st.calls == [("charging plan", evals.K * results.OVERFETCH, None)]
-    assert out["q"][0] == {"repo": "charging", "path": "skills/charger", "sim": 0.43, "also": ["charging:skills/charger/charger"]}
-    assert len(out["q"]) == 2
+    found, shown = evals.query(st, [("q", "charging plan", ["charging:skills/charger"])], 0.0, 0.40)
+    assert st.calls == [("charging plan", evals.K, None), ("charging plan", evals.HOOK_K, None)]
+    first = {"repo": "charging", "path": "skills/charger", "sim": 0.43, "also": ["charging:skills/charger/charger"]}
+    assert found["q"] == [first, {"repo": "ops", "path": "x.py", "sim": 0.2, "also": []}] and shown["q"] == [first]
+
+
+def _tools(*sims):
+    return [{"kind": "tool", "name": f"t{i}", "summary": f"s{i}", "repo": "code/b/ops", "path": f"t{i}", "sim": sim}
+            for i, sim in enumerate(sims)]
+
+
+@pytest.mark.parametrize("expected, sims, find_floor, recall, shown", [
+    ("t0", (0.35,), None, 0.0, 0.0),  # below find_existing's default floor: the agent never sees it
+    ("t0", (0.35,), "0.3", 1.0, 0.0),
+    ("t3", (0.6, 0.6, 0.6, 0.6), None, 1.0, 0.0),  # fourth: find_existing shows five, the hook three
+    ("t2", (0.6, 0.6, 0.6, 0.6), None, 1.0, 1.0),
+    ("t0", (0.45,), "0.5", 0.0, 1.0),  # the two floors are separate settings
+])
+def test_each_number_follows_the_path_it_is_named_after(tmp_path, monkeypatch, expected, sims, find_floor, recall, shown):
+    monkeypatch.delenv(results.FIND_MIN_SIM_ENV, raising=False)
+    if find_floor:
+        monkeypatch.setenv(results.FIND_MIN_SIM_ENV, find_floor)
+    p = tmp_path / "gold.tsv"
+    p.write_text(f"q\tdo a thing\tops:{expected}\n", encoding="utf-8")
+    r = evals.run(FakeStore(_tools(*sims)), p)
+    assert (r["recall_at_5"], r["shown_by_hook"]) == (recall, shown)
 
 
 def test_run_adds_the_gold_hash(tmp_path):

@@ -13,11 +13,12 @@ The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other
    `Origin` headers through unchanged, and set `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
    Keep the security headers the portal sends; a proxy that adds its own `Content-Security-Policy` must not loosen it.
 
-   **The proxy's own access log records `/admin/callback?code=…&state=…`.** Commonbook hides that query in its own
-   log, but a proxy logs the full request line. The code is single-use and only works with the browser's PKCE
-   verifier, yet it does not belong in a log: log `/admin/callback` without its query string (for example a log
-   format that uses the path instead of the full URI, or a rule that skips logging for that path), or keep the
-   proxy's access logs only briefly.
+   **The proxy keeps its own access log, with the query of every request.** Commonbook hides the query of
+   `/admin/callback` and of everything under `/portal` in its own log, but it cannot do that for the proxy. Two things
+   then end up there that do not belong in a log: what people search for on the portal (`/portal/catalog?q=…`), next to
+   their address, and the sign-in code (`/admin/callback?code=…&state=…`), which works once and only with the browser's
+   PKCE verifier. Have the proxy log these paths without their query string (for example with a log format that uses the
+   path instead of the full URI), or skip logging for them.
 2. **Give every agent or team its own token** (see [Configure](../configure/#one-token-per-agent)), so outcomes are
    recorded per agent and you can revoke one without touching the others.
 3. **Limit who can reach it.** Keep it on your internal network or VPN. `/healthz` answers without a token. So does
@@ -68,7 +69,10 @@ searches (not rebuilt). Back up the `pgdata` volume if you want to keep the meas
 - **Indexed text is untrusted.** Anyone who can push to an indexed repository can put text in front of your agents.
   Commonbook marks hits as data and shows short quoted summaries, which reduces the risk of prompt injection and does
   not remove it. List trusted repositories with `include` instead of `"*"` for organisations you do not control.
-- **The sync container holds the forge tokens; the MCP server does not.** The containers run with all capabilities
+- **The sync container holds the forge tokens of `repos.yaml`; the MCP server does not.** The MCP server does hold the
+  token of the shared repository (`COMMONBOOK_SHARE_TOKEN`, with write access) when you set up
+  [skill sharing](../share-skills/), and the read token of the content repository when the [portal](../portal/) has one.
+  The containers run with all capabilities
   dropped, no privilege gain and a read-only root filesystem.
 
 ## The sync log
@@ -78,6 +82,8 @@ what happened, including:
 
 - `failed`: repositories that could not be read (`index.failed`) or loaded (`db.failed`), each with the reason. One
   failing repository does not stop the others; it is retried next cycle. Forge tokens are redacted from these lines.
+  A source whose repositories could not be listed is here too, by its type, address and owner. Its repositories stay in
+  the index as they were, and the other sources go on. Only when no source can be listed does the whole cycle fail.
   A failing retention step is listed here too.
 - `artifacts` (in `db`): the artifacts written to the database **in this cycle**, not the total. A cycle where no
   repository changed shows `"loaded": 0` and `"artifacts": 0`, for example right after a restart, even when the
@@ -85,26 +91,61 @@ what happened, including:
   `commonbook_artifacts` on `/metrics`.
 - `loaded`, `unchanged` and `dropped` (in `db`): repositories written, left alone because their commit did not
   change, and removed because they left the configuration.
-- `searches_pruned` (in `db`): how many old searches the retention deleted in this cycle; `null` when pruning failed.
+- `searches_pruned` and `signals_pruned` (in `db`): how many old searches and reuse signals the retention deleted in this
+  cycle; `null` when that failed. A cycle that failed (`"ok": false`) deletes them too and has these two as well.
 - `kept` (in `index`): repositories whose rows from an older index version the database keeps after a failed
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
-- `stale` (in `db`): the same repositories while the database serves those kept rows. They leave the list once they
-  index successfully.
-- `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS lookups ran out of budget, so
-  some artifacts show the repository owner instead of their CODEOWNERS owner (see [Configure](../configure/#codeowners)).
+- `stale` (in `db`): the same repositories while the database serves those kept rows, and those that stay after
+  `state.json` was lost (see below). They leave the list once they index successfully.
+- `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS file was not read in full or
+  whose lookups ran out of budget, so some artifacts show the repository owner instead of their CODEOWNERS owner (see
+  [Configure](../configure/#codeowners)).
+
+The job repairs its own files. A cached clone that git cannot update, for example after a run that was stopped
+half-way, is made again. A `state.json` that is missing or cannot be read counts as empty, so the next cycle reads every
+repository again. A repository that cannot be read in that cycle, for example because its source is down, stays in search
+until it can be read or its source no longer lists it. Only rows from before index format 3 are removed.
+
+One case needs you. When `state.json` was lost and a repository was removed or made private before the next cycle,
+nobody can tell which source it came from. It then stays in search until a cycle in which every source answers. `stale`
+names it. If a source that is down will not come back, remove it from `repos.yaml`: the next cycle in which all the
+other sources answer removes what no source lists, the repositories of the removed source too.
+
+## When the database is down
+
+The server keeps running and works again by itself when the database is back.
+
+| Who asks | What they get |
+|---|---|
+| An agent with a token from the environment | the tools answer that Commonbook is unavailable; `/hint`, `/signal` and `/metrics` answer 503 |
+| An agent with a token made on the admin page | the same for up to 30 seconds, from the copy of the tokens each server process keeps. After that, or right after a restart, 503 with `Retry-After`. Not 401: the token may well be fine |
+| Someone signed in to the portal | the pages for up to 30 seconds, then a page that says the portal is unavailable (503 with `Retry-After`). Signing in again does not help and does not count towards the limit on sign-ins |
+| An administrator by group or e-mail address | still signed in, on the portal's pages that need no database |
+| An administrator by a role given in Commonbook | 503 after 30 seconds, like a portal member |
+| Anyone, with `COMMONBOOK_PORTAL_ACCESS=network` | the portal's pages that need no database |
+
+An unknown or revoked token, and a person who was removed, are never let in because the database is down. As long as the
+server cannot check them they get 503, and once it can they get the usual refusal.
+
+The first request after a start waits at most 15 seconds for the database, and all requests wait together. After a
+failed attempt the server tries again at most every 5 seconds, and requests wait at most 2 seconds for it.
+
+The sync changes the database's tables only when something is missing, as after an upgrade. It waits at most 3 seconds
+for the lock that needs. When a long query is in the way, that cycle fails and the next one tries again.
 
 ## Upgrading
 
-Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (3, and now 4)
+Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (now 5)
 triggers a one-time full reindex.
 
 ## What is stored
 
-Everything lives in your own Postgres. Nothing is sent anywhere else.
+Everything lives in your own Postgres. What the server sends to others is under
+[What leaves the server](#what-leaves-the-server).
 
 | What | Contents | How long |
 |---|---|---|
-| Index | per repository the head commit; per artifact its kind, path, name, summary, owners, version, last change, link, the indexed text and the embedding | until the repository changes or disappears; rebuilt by the next sync |
+| Index | per repository the head commit; per artifact its kind, path, name, summary, owners, version, last change, link, the indexed text (at most 8000 characters) and the embedding | until the repository changes or disappears; rebuilt by the next sync |
 | Searches | time, token name (`name:hook` for hook calls), the search text, the hits returned and the time taken | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, default 30; `0` keeps them forever. Pruned searches stay counted per agent in `search_totals`, so `/metrics` never goes down |
 | Reuse signals | time, token name, `shown` or `used`, a 16-character sha256 prefix of the Claude Code session id, the hit's repository, kind and path, and for `used` the tool family and the seconds since it was shown. No prompt or tool text | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, like searches; pruned signals stay counted in `hint_signal_totals` |
 | Outcomes | time, token name, the search text, the work reused or extended, `reused`, `extended` or `built`, and the reason. Only when an agent calls the optional `report_outcome` | kept until you delete them (Commonbook never prunes them) |
@@ -115,6 +156,7 @@ Everything lives in your own Postgres. Nothing is sent anywhere else.
 | First seen and changed (`artifact_seen`) | with the portal: per indexed item a hash of its content and when it was first loaded and last changed, for the news. No personal data | kept |
 | Agent tokens made on the admin page (`agent_tokens`) | the name, the sha256 of the token (never the token), when and by whom it was made and revoked, when it was last used | kept, also after revocation, for the list and the audit |
 | Use of environment tokens (`env_token_usage`) | per token name, when it was last used | kept |
+| Hook versions (`agent_hooks`) | per token name, the version of the Claude Code hook that last asked for a hint (12 characters of a hash of its files) and when | kept; only the latest per name |
 | AI review (`review_settings`) | when [chosen on the admin page](../share-skills/#5-optional-the-ai-review): the provider, API, base URL, model, the API key (encrypted with a key derived from `COMMONBOOK_SHARE_TOKEN`), and when and by whom it was set | until it is turned off |
 | Audit (`admin_audit`) | each token made or revoked, role given or taken away, person removed, proposal approved or rejected and change of the AI review: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
 
@@ -124,6 +166,22 @@ The server log is not in the database, but it holds personal data too: with sign
 provider's subject, as `sub=<subject>` for a refused sign-in and `admin=<subject>` for a sign-in and each admin
 action. **Remove a person** does not touch the log. How long logs are kept is your choice: it is set where the
 logs go (for example Docker's logging driver and its rotation, or your log collector).
+
+### What leaves the server
+
+There is no telemetry. The containers connect to:
+
+- your forges, to read the repositories you list, and with [skill sharing](../share-skills/) or the
+  [portal](../portal/) the repository you name there;
+- Hugging Face, once, to download the embedding model;
+- the provider of the [AI review](../share-skills/#5-optional-the-ai-review), only when you set one up. It gets the full
+  text of each proposed skill or MCP server description. That can be a company outside your organisation, or a model on
+  your own server;
+- your identity provider, only with [sign-in](../share-skills/#sign-in-with-your-identity-provider) set up. It handles
+  the sign-in and tells Commonbook who somebody is.
+
+What Claude Code sends to your Commonbook server is on
+[another page](../claude-code/#what-leaves-your-machine).
 
 ### Remove a person
 

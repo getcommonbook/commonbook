@@ -83,6 +83,7 @@ TEXT: dict[str, str] = {
     "home_to_confirm_count_one": "1 guideline to confirm",
     "home_read_first": "Start with “{title}”",
     "home_all_confirmed": "You have confirmed every guideline.",
+    "home_confirm_unknown": "Your confirmations cannot be read right now, so this page cannot say which guidelines you still have to confirm.",
     "home_sign_in_for_you": "Sign in to see which guidelines you still need to confirm.",
     "home_news": "What is new",
     "home_all_news": "All news",
@@ -95,6 +96,9 @@ TEXT: dict[str, str] = {
     "sign_in_failed_title": "Sign-in is not working right now",
     "sign_in_failed": "We could not reach your organisation's sign-in service. Try again in a minute.",
     "try_again": "Try again",
+    "cannot_check_title": "The portal is unavailable right now",
+    "cannot_check": ("Commonbook cannot reach its database, so it cannot check your access. Signing in again does not "
+                     "help. Try again in a minute."),
     "not_a_member_title": "You do not have access to this portal yet",
     "not_a_member": ("You are signed in with your organisation account, but it may not use this portal. Ask an "
                      "administrator to give you access."),
@@ -290,8 +294,10 @@ TEXT: dict[str, str] = {
     "col_current": "Confirmed this version",
     "col_older": "Older version only",
     "col_missing": "Not confirmed yet",
-    "content_skipped": "{count} files were skipped; the server log says why.",
-    "content_skipped_one": "1 file was skipped; the server log says why.",
+    "content_skipped_title": "Left out of the portal",
+    "content_skipped": "{count} files in the content are not shown on the portal:",
+    "content_skipped_one": "1 file in the content is not shown on the portal:",
+    "content_skipped_more": "These are the first {count}. The server log names them all.",
     "version_current": "Current",
     "version_older": "Older, {code}",
     "col_guideline": "Guideline",
@@ -304,6 +310,11 @@ TEXT: dict[str, str] = {
     # errors and content
     "forbidden_title": "Only for administrators",
     "forbidden": "This page is for administrators of Commonbook.",
+    "forbidden_admin": "Did you become an administrator after you signed in? Then sign in again.",
+    "forbidden_from_elsewhere": ("You came here from another site, and your browser does not show us an administrator's "
+                                 "session then. If you are an administrator, open the page again from here."),
+    "forbidden_open_again": "Open this page again",
+    "forbidden_sign_in": "Sign in again",
     "go_home": "Go to the front page",
     "content_unavailable_title": "This page is unavailable right now",
     "content_unavailable": "The portal's content could not be read right now. Try again later.",

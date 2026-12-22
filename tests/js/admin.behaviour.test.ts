@@ -263,6 +263,22 @@ describe("proposals", () => {
     expect(d.querySelectorAll("article.proposal").length).toBe(0);
   });
 
+  test("a proposal the server could not read is listed with its name and can only be rejected", async () => {
+    const broken = { id: 9, name: "disk-report", kind: "skill", sha: SHA, created: "", unreadable: true };
+    const { d, calls } = page(adminRoutes({ "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [broken] } }),
+      "POST /admin/api/proposals/9/reject": () => ({ status: 200, body: { ok: true } }) }), "t");
+    await settle();
+    const card = d.querySelector("article.proposal")!;
+    expect(card.querySelector("h3")!.textContent).toBe("disk-report");
+    expect(card.textContent).toContain("cannot be shown or approved");
+    expect([...card.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Reject"]);
+    card.querySelector("button")!.click();
+    ([...d.querySelectorAll("dialog button")].find((b) => b.textContent === "Yes, reject") as HTMLElement).click();
+    await settle();
+    expect(calls.some((c: any) => JSON.stringify(c).includes("/admin/api/proposals/9/reject"))).toBe(true);
+    expect(d.querySelector("article.proposal")).toBeNull();
+  });
+
   test("a proposal with a malformed file list is left out, never shown in part", async () => {
     const bad = [
       { ...PROPOSAL, id: 8, files: "reference.md" },
@@ -344,6 +360,26 @@ describe("tokens", () => {
     expect(after.defaultPrevented).toBe(false);
     expect(d.body.innerHTML).not.toContain("cbt_secret_value");
     expect(w.sessionStorage.getItem("commonbook-admin-token")).toBe("t");
+  });
+
+  test("each token shows which Claude Code hook it was last used with", async () => {
+    const at = "2026-12-20T08:00:00+00:00";
+    const row = (name: string, hook: unknown) => ({ name, source: "environment", defined_in: "COMMONBOOK_MCP_TOKENS", hook });
+    const { $ } = page(adminRoutes({ "GET /admin/api/tokens": () => ({ status: 200, body: { can_create: true, database: true, tokens: [
+      row("same", { id: "0123456789ab", seen_at: at, current: true }),
+      row("other", { id: "ba9876543210", seen_at: at, current: false }),
+      row("old", { id: null, seen_at: at, current: false }),
+      row("none", null),
+    ] } }) }), "t");
+    await settle();
+    const heads = [...$("#tokens").querySelectorAll("thead th")].map((h) => h.textContent);
+    const at4 = heads.indexOf("Claude Code hook") - 1;  // the name is a row heading, not a cell
+    const cells = [...$("#tokens").querySelectorAll("tbody tr")].map((r) => r.querySelectorAll("td")[at4].textContent!);
+    expect(cells[0]).toStartWith("Up to date, last seen ");
+    expect(cells[0]).toContain("UTC");
+    expect(cells[1]).toStartWith("Another version than this server ships, last seen ");
+    expect(cells[2]).toStartWith("An older version, which does not say which it is, last seen ");
+    expect(cells[3]).toBe("Not seen");
   });
 
   test("revoke asks in the dialog first", async () => {
@@ -676,5 +712,89 @@ describe("handled proposals", () => {
     $("#signout").click();
     expect($("#handled-view").hidden).toBe(true);
     expect($("#handled").textContent).toBe("");
+  });
+});
+
+describe("answers that come late, fail or stand alone", () => {
+  const later = (ms: number, body: unknown) => new Promise<Answer>((r) => setTimeout(() => r({ status: 200, body }), ms));
+  const submit = (p: ReturnType<typeof page>, form: string) => p.$(form).dispatchEvent(new p.w.Event("submit", { cancelable: true }));
+
+  test("a wrong token is called that, whichever of the page's requests is refused first", async () => {
+    const routes = adminRoutes();
+    for (const key of Object.keys(routes)) {
+      if (!key.endsWith("/config")) { routes[key] = () => ({ status: 401, body: { error: "unauthorized" } }); }
+    }
+    const p = page(routes);
+    await settle();
+    (p.$("#token") as HTMLInputElement).value = "wrong";
+    submit(p, "#signin-form");
+    await settle();
+    expect(p.$("#signin-error").textContent).toBe("This token was not accepted.");
+  });
+
+  test("a session that cannot be checked says what the server said", async () => {
+    const p = page(adminRoutes({ "GET /admin/api/me": () => ({ status: 503, body: { error: "the database is down" } }) },
+      { oidc: true, tokens: false, accounts: true, portal: true }));
+    await settle();
+    expect(p.$("#signin-error").textContent).toBe("the database is down");
+  });
+
+  test("Refresh while the names load does not leave them loading", async () => {
+    const names = "GET /admin/api/confirmations?guideline=working-with-ai";
+    const answer = (await adminRoutes()[names]({} as any)).body;
+    const p = page(adminRoutes({ [names]: () => later(60, answer) }), "t");
+    await settle();
+    submit(p, "#confirm-filter");
+    p.$("#refresh").click();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(p.$("#confirmation-people").textContent).toContain("Cy");
+    expect(p.$("#confirmation-people").textContent).not.toContain("Loading");
+    expect(p.$("#confirmation-people").hasAttribute("aria-busy")).toBe(false);
+  });
+
+  test("the last guideline asked for is the one shown, also when an earlier answer comes later", async () => {
+    const people = (name: string) => [{ name, state: "open" }];
+    const p = page(adminRoutes({
+      "GET /admin/api/confirmations": () => ({ status: 200, body: { people_known: 3, guidelines: [{ id: "a", title: "AAA" }, { id: "b", title: "BBB" }] } }),
+      "GET /admin/api/confirmations?guideline=a": () => later(80, { guideline: { title: "AAA" }, people: people("Ann") }),
+      "GET /admin/api/confirmations?guideline=b": () => later(10, { guideline: { title: "BBB" }, people: people("Ben") }),
+    }), "t");
+    await settle();
+    for (const id of ["a", "b"]) {
+      (p.$("#confirm-guideline") as HTMLSelectElement).value = id;
+      submit(p, "#confirm-filter");
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(p.$("#confirmation-people").textContent).toContain("Ben");
+    expect(p.$("#confirmation-people").textContent).not.toContain("Ann");
+  });
+
+  test("one change is one change, and an error's own full stop is the only one", async () => {
+    const p = page(adminRoutes({
+      "GET /admin/api/audit": () => ({ status: 200, body: { entries: [
+        { at: "2026-12-18T09:00:00+00:00", actor: "alice", action: "token_create", target: "ci-bot" }] } }),
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [
+        { ...PROPOSAL, review: null, review_state: { state: "failed", error: "The provider refused the key." } }] } }),
+    }), "t");
+    await settle();
+    expect(p.$("#audit-shown").textContent).toBe("Showing 1 change.");
+    (p.$("#audit-filter") as HTMLSelectElement).value = "token_create";
+    p.$("#audit-filter").dispatchEvent(new p.w.Event("change"));
+    expect(p.$("#audit-shown").textContent).toBe("Showing 1 of 1 change.");
+    expect(p.$(".proposal .error").textContent).toBe("The AI review failed: The provider refused the key.");
+  });
+
+  test("a button's accessible name starts with its visible text", async () => {
+    const p = page(adminRoutes({ "POST /admin/api/tokens": () => ({ status: 201, body: { token: "tok" } }) }), "t");
+    await settle();
+    (p.$("#token-name") as HTMLInputElement).value = "bot";
+    submit(p, "#token-form");
+    submit(p, "#confirm-filter");
+    await settle();
+    const named = [...p.d.querySelectorAll("button[aria-label],a[aria-label]")];
+    expect(named.map((n) => n.textContent)).toContain("Copy token");
+    expect(named.map((n) => n.textContent)).toContain("Download as CSV");
+    const wrong = named.filter((n) => !n.getAttribute("aria-label")!.startsWith(n.textContent!.trim()));
+    expect(wrong.map((n) => [n.textContent, n.getAttribute("aria-label")])).toEqual([]);
   });
 });

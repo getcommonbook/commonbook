@@ -53,12 +53,16 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   `SKILL.md`, a README or a script header ends up in search results. Index repositories and organisations you trust,
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
 - **The skill gate is a lint, not a security boundary.** `skill-gate` checks that a skill is findable and well formed.
-  It does not stop a determined author, and it does not scan skills for malicious content.
+  Its security check looks for known patterns, so it does not stop a determined author. A person still has to read the
+  pull request.
 
 ## What the Claude Code hook sends
 
 On every task prompt of four words or more the hook sends the first 1000 characters of the prompt (fenced code
-blocks removed) to `POST /hint`, with your bearer token, which names the agent. The hook does not scan that text for
+blocks removed) to `POST /hint`, with your bearer token, which names the agent, the least similarity a hit needs
+(`COMMONBOOK_HINT_MIN_SIM`) and the version of the hook (12
+characters of a hash of its own files; the server keeps the latest per token). Slash commands and text that starts with a
+tag are not sent. The hook does not scan that text for
 secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits) and deletes it after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days: default 30, `0` keeps it forever, `1` is the shortest. Anyone who can read the
 database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or `install.sh --uninstall`. Without a

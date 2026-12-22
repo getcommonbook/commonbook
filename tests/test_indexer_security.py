@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,56 @@ def repo(tmp_path):
     r.mkdir()
     _w(r, "README.md", "# Repo\n\nThe real one.\n")
     return r
+
+
+@pytest.mark.parametrize("damage", [
+    lambda dest: (dest / ".git" / "index.lock").write_text(""),  # a run that was stopped half-way
+    lambda dest: (dest / ".git" / "shallow.lock").write_text(""),
+    lambda dest: (dest / ".git" / "index").write_bytes(b"broken"),
+    lambda dest: (dest / ".git" / "HEAD").write_text(""),
+    lambda dest: (dest / ".git").rename(dest / "git-was-here"),  # a folder with files and no clone in it
+])
+def test_a_cached_clone_git_cannot_update_is_made_again(tmp_path, damage):
+    origin = _origin_with_symlink(tmp_path)
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    dest, _ = checkoutmod.checkout(repo, tmp_path / "cache")
+    _w(origin, "docs/new.md", "# New\n\nAdded later.\n")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "more")
+    damage(dest)
+    _, sha = checkoutmod.checkout(repo, tmp_path / "cache")
+    assert sha == _head(origin) and (dest / "docs" / "new.md").is_file() and not (dest / "git-was-here").exists()
+    assert [p.name for p in (tmp_path / "cache").iterdir()] == ["git.example"]  # nothing half-made stays
+
+
+def test_a_changed_clone_url_is_followed_and_a_dead_one_keeps_the_clone(tmp_path):
+    origin = _origin_with_symlink(tmp_path)
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    dest, sha = checkoutmod.checkout(repo, tmp_path / "cache")
+    with pytest.raises(RuntimeError, match="git fetch failed"):
+        checkoutmod.checkout(replace(repo, clone_url=f"file://{tmp_path}/nowhere"), tmp_path / "cache")
+    assert checkoutmod.cached_head(dest) == sha and (dest / "README.md").is_file()
+    moved = tmp_path / "moved"
+    origin.rename(moved)
+    _w(moved, "docs/new.md", "# New\n\nAdded later.\n")
+    _git(moved, "add", "-A")
+    _git(moved, "commit", "-qm", "more")
+    assert checkoutmod.checkout(replace(repo, clone_url=f"file://{moved}"), tmp_path / "cache")[1] == _head(moved)
+
+
+def test_a_file_name_that_is_not_utf_8_does_not_fail_the_repository(tmp_path):
+    origin = _origin_with_symlink(tmp_path)
+    odd = os.fsencode(origin) + b"/docs/caf\xe9.md"
+    os.mkdir(origin / "docs")
+    with open(odd, "wb") as f:
+        f.write(b"# Latin name\n\nText.\n")
+    os.symlink("/etc/passwd", os.fsencode(origin) + b"/docs/link\xe9.md")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "odd names")
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    rows, _ = runmod.index_repo(repo, tmp_path / "cache")
+    assert [r["path"] for r in rows if r["kind"] == "doc"] == ["README.md", "docs/caf.md"]  # and never the symlink
+    assert runmod._jsonl(rows).isascii()
 
 
 # ---------- symlinks ----------
@@ -338,6 +389,39 @@ def test_codeowners_caps_rules_owners_and_path_length():
     assert codeowners.owners_for([star], "x" * (codeowners.MAX_PATH + 1)) == []
 
 
+def test_the_last_codeowners_rules_count_and_what_is_left_out_is_said(tmp_path):
+    many = codeowners.MAX_RULES + 50
+    rules = codeowners.parse("# team\n" + "* @first\n" * many + "*.md @last\n" + "x" * 201 + " @long\n")
+    assert codeowners.owners_for(rules, "README.md") == ["@last"]
+    assert (len(rules), rules.unread, rules.skipped) == (codeowners.MAX_RULES, 51, 1)
+    assert "only the last 500 rules are read, 51 before them are not" in rules.note()
+    assert codeowners.parse("* @first\n").note() is None
+
+
+@pytest.mark.parametrize("pattern", ["(a*)*b", "(a|aa)+c", "(.*)(.*)(.*)(.*)(.*)x", "((a{1,9}){1,9}){1,5}b", "[a-z]*[a-z]*[a-z]*9"])
+def test_a_hostile_gitea_expression_costs_no_time(pattern):
+    t0 = time.time()
+    rules = codeowners.parse(f"{pattern} @x\n", gitea=True)
+    assert codeowners.owners_for(rules, "a" * 1000) in ([], None)
+    assert time.time() - t0 < 2
+
+
+@pytest.mark.parametrize("pattern", ["(?=a)b", "(a)\\\\1", "(?i)x", "a{1000}", "(a{99}){99}", "(", "a)", "[a", "+", "[z-a]+"])
+def test_a_gitea_expression_that_cannot_be_read_is_skipped_and_counted(pattern):
+    rules = codeowners.parse(f"{pattern} @x\nok @y\n", gitea=True)
+    assert [r.owners for r in rules] == [("@y",)] and rules.skipped == 1
+
+
+@pytest.mark.parametrize("expression", [
+    "a", "a.c", "docs/.*", "a|b", "(a|b)c", "(?:ab)+", "a?b*c+", "[ab]c", "[^/]+\\.md", "a{2}", "a{1,2}b", "a{2,}",
+    "\\d+\\w", "", ".*\\.(md|txt)", "a(b|)c", "x{0}a", "[]a]+", "(a*b)*", "a.*?c"])
+def test_gitea_expressions_match_as_a_regex_engine_does(expression):
+    nfa = codeowners._Expression(expression).compile()
+    for path in ["", "a", "b", "aa", "aaa", "ab", "abab", "abc", "ac", "bc", "aab", "docs/", "docs/a/b.md", "x.md", "a/x.md",
+                 "x.txt", "1a", "12", "]a", "axxc", "a\nc", "aabab"]:
+        assert codeowners.matches(nfa, path) == bool(re.fullmatch(expression, path, re.S)), (expression, path)
+
+
 # ---------- upgrading an index written by an older version ----------
 def test_output_of_an_older_index_version_is_not_kept(tmp_path, monkeypatch):
     out, cache = tmp_path / "out", tmp_path / "cache"
@@ -407,6 +491,27 @@ def test_frontmatter_longer_than_the_cap_is_not_parsed(repo):
     assert names == {"skills/long": "long", "skills/short": "shown"}
 
 
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon", "f: !!float x", "b: !!binary é",
+                                  "? [a]\n: b", "d: 2026-13-45", "a: *b", "x: !!python/name:os.system", "x: " + "[" * 5000])
+def test_frontmatter_yaml_cannot_build_counts_as_unreadable_and_not_as_a_crash(repo, line):
+    text = f"---\nname: hidden\n{line}\n---\nBody.\n"
+    with pytest.raises(detectmod.FrontmatterError):
+        detectmod.read_frontmatter(text)
+    _w(repo, "skills/odd/SKILL.md", text)
+    _w(repo, "skills/fine/SKILL.md", "---\nname: shown\n---\nBody.\n")
+    assert {a.path: a.name for a in detect(repo) if a.kind == "skill"} == {"skills/odd": "odd", "skills/fine": "shown"}
+
+
+def test_one_file_with_odd_yaml_does_not_fail_its_repository(tmp_path, monkeypatch):
+    origin = _origin(tmp_path)
+    _w(origin, "skills/odd/SKILL.md", "---\nname: odd\nflag: !!bool maybe\n---\nBody.\n")
+    _w(origin, "skills/half/SKILL.md", '---\nname: "a\\ud800b"\n---\nBody.\n')
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "odd")
+    stats = _run_on(tmp_path, monkeypatch, origin)
+    assert stats["indexed"] == 1 and stats["failed"] == []
+
+
 # ---------- per-repository time budget ----------
 def _origin(tmp_path) -> Path:
     origin = tmp_path / "origin"
@@ -422,8 +527,9 @@ def _head(origin: Path) -> str:
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=origin, capture_output=True, text=True).stdout.strip()
 
 
-def _run_on(tmp_path, monkeypatch, origin: Path, **kw) -> dict:
-    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools", head_sha=_head(origin))
+def _run_on(tmp_path, monkeypatch, origin: Path, url: str = "", **kw) -> dict:
+    repo = Repo("gitea", "team/tools", url or f"file://{origin}", "main", "https://git.example/team/tools",
+                head_sha=_head(origin))
     monkeypatch.setattr(runmod, "list_repos", lambda _: [repo])
     cfg = tmp_path / "repos.yaml"
     cfg.write_text("sources: []\n")
@@ -561,14 +667,14 @@ def test_clean_old_rows_are_kept_while_the_repository_fails(tmp_path, monkeypatc
     _bump_to_old_version(tmp_path)
     gone = tmp_path / "origin-gone"
     origin.rename(gone)  # the forge is unreachable this cycle
-    stats = _run_on(tmp_path, monkeypatch, gone)
-    key = "git.example/team/tools"
+    stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")
+    key= "git.example/team/tools"
     assert stats["indexed"] == 0 and stats["kept"] == [key]
     assert "kept its rows from index version 2: no symlink among their sources" in stats["failed"][0]
     state = json.loads((tmp_path / "out" / "state.json").read_text())
     assert state == {"_version": runmod.INDEX_VERSION, "repos": {}, "kept": {key: 2}}
     assert not (tmp_path / "out" / "git.example__team__tools.jsonl").exists()  # old output is never kept as output
-    stats = _run_on(tmp_path, monkeypatch, gone)  # fails again on the next cycle: still kept
+    stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")  # fails again on the next cycle: still kept
     assert stats["kept"] == [key] and "still serving its rows from index version 2" in stats["failed"][0]
     gone.rename(origin)
     stats = _run_on(tmp_path, monkeypatch, origin)
@@ -587,7 +693,7 @@ def test_old_rows_read_through_a_symlink_are_dropped(tmp_path, monkeypatch):
                                     {"kind": "skill", "path": "skills/a", "repo": "git.example/team/tools"}])
     gone = tmp_path / "origin-gone"
     origin.rename(gone)
-    stats = _run_on(tmp_path, monkeypatch, gone)
+    stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")
     assert stats["kept"] == [] and "they may have been read through a symlink" in stats["failed"][0]
     assert json.loads((tmp_path / "out" / "state.json").read_text()) == {"_version": runmod.INDEX_VERSION, "repos": {}}
 
@@ -601,7 +707,7 @@ def test_old_rows_without_a_cached_clone_at_their_commit_are_dropped(tmp_path, m
     (tmp_path / "out" / "state.json").write_text(json.dumps(state))
     gone = tmp_path / "origin-gone"
     origin.rename(gone)
-    stats = _run_on(tmp_path, monkeypatch, gone)
+    stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")
     assert stats["kept"] == [] and "no cached clone at their commit" in stats["failed"][0]
 
 

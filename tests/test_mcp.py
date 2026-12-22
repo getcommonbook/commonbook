@@ -33,12 +33,14 @@ class FakeStore:
     def __init__(self, hits=None):
         self.hits = hits or []
         self.searches = []
+        self.floors = []
         self.events = []
         self.logged = []
         self.closed = False
 
-    def search(self, q, k=5, kinds=None):
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=()):
         self.searches.append((q, k, kinds))
+        self.floors.append((min_sim, names))
         return list(self.hits)
 
     def record_event(self, intent, outcome, repo=None, kind=None, path=None, reason=None, agent=None):
@@ -64,6 +66,11 @@ class FakeStore:
             if row not in [s[:5] for s in self.signals]:
                 self.signals.append(row + (via, h.get("seconds"), agent))
         return len(self.signals) - before
+
+    def record_hook_version(self, agent, hook):
+        if getattr(self, "fail_hook", False):
+            raise RuntimeError("db down")
+        self.hooks = {**getattr(self, "hooks", {}), agent: hook}
 
     def skills_named(self, names):
         if getattr(self, "fail_named", False):
@@ -93,10 +100,10 @@ def fake_results(monkeypatch):
         calls["to_markdown"] = result
         return "MD:" + ",".join(h["name"] for h in result["hits"])
 
-    def find(store, intent, k, kinds=None):
-        return group(store.search(intent, k * results.OVERFETCH, kinds), k)
+    def find_above(store, intent, k, min_sim, kinds=None):
+        return group(store.search(intent, k, kinds), k), None
 
-    monkeypatch.setattr(srv, "results", SimpleNamespace(find=find, group=group, present=present, to_markdown=to_markdown))
+    monkeypatch.setattr(srv, "results", SimpleNamespace(find_above=find_above, group=group, present=present, to_markdown=to_markdown))
     return calls
 
 
@@ -154,7 +161,7 @@ async def test_find_existing_overfetches_groups_and_renders(fake_results):
                                                      "kinds": ["skill", "tool", "skill"]})
     assert not r.is_error, _text(r)
     assert _text(r) == srv.QUOTED_NOTICE + "\nMD:pdf-invoices,pdf-tools"
-    assert st.searches == [("parse a pdf invoice", 4 * results.OVERFETCH, ["skill", "tool"])]
+    assert st.searches == [("parse a pdf invoice", 4, ["skill", "tool"])]
     assert fake_results["group"][1] == 4
     assert fake_results["present"][1] == "parse a pdf invoice"
 
@@ -165,7 +172,7 @@ async def test_find_existing_defaults_to_all_kinds(fake_results):
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "nightly backup"})
     assert not r.is_error
-    assert st.searches == [("nightly backup", 5 * results.OVERFETCH, None)]
+    assert st.searches == [("nightly backup", 5, None)]
 
 
 @pytest.mark.anyio
@@ -242,7 +249,9 @@ async def test_report_outcome_rejects_bad_arguments(args):
 
 # ---------- the one store ----------
 @pytest.mark.anyio
-async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results):
+async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(srv, "_monotonic", lambda: now[0])
     opened = []
 
     def factory():
@@ -254,10 +263,62 @@ async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results)
     holder = srv.OneStore(factory)
     async with Client(srv.build_server(holder.get)) as client:
         first = await client.call_tool("find_existing", {"intent": "pdf"})
+        at_once = await client.call_tool("find_existing", {"intent": "pdf"})
+        assert at_once.is_error and len(opened) == 1  # a database that was just down is not asked for every call
+        now[0] += srv.OPEN_RETRY_SECONDS
         second = await client.call_tool("find_existing", {"intent": "pdf"})
     assert first.is_error and srv.UNAVAILABLE in _text(first)
     assert not second.is_error
     assert len(opened) == 2
+
+
+def test_a_store_that_does_not_open_holds_nobody_up(monkeypatch):
+    monkeypatch.setattr(srv, "OPEN_WAIT_SECONDS", 0.2)
+    release, opened = threading.Event(), []
+
+    def factory():
+        opened.append(1)
+        release.wait(10)
+        return FakeStore()
+
+    holder = srv.OneStore(factory)
+    waited = []
+
+    def call():
+        started = time.monotonic()
+        with pytest.raises(srv.ToolError):
+            holder.get()
+        waited.append(time.monotonic() - started)
+
+    threads = [threading.Thread(target=call) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(waited) == 6 and max(waited) < 1.5 and len(opened) == 1  # together, not one after the other
+    release.set()
+    deadline = time.monotonic() + 5
+    while holder._store is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert isinstance(holder.get(), FakeStore) and len(opened) == 1  # the opening went on and is used
+
+
+def test_a_store_that_opens_after_the_server_stopped_is_closed():
+    release, made = threading.Event(), FakeStore()
+
+    def factory():
+        release.wait(5)
+        return made
+
+    holder = srv.OneStore(factory)
+    caller = threading.Thread(target=lambda: pytest.raises(srv.ToolError, holder.get))
+    caller.start()
+    while holder._opening is None:
+        time.sleep(0.01)
+    holder.close()
+    release.set()
+    caller.join(5)
+    assert made.closed and holder._store is None
 
 
 def test_one_store_opens_once_under_concurrency():
@@ -295,6 +356,9 @@ class FakePool:
 
             def __exit__(self, *exc):
                 return False
+
+            def transaction(self):
+                return self
 
             def execute(self, sql, params=None):
                 pool.executed.append((sql, params))
@@ -676,6 +740,7 @@ async def test_find_existing_answers_when_the_search_log_fails(fake_results, cap
     assert not r.is_error, _text(r)
     assert _text(r).endswith("MD:a")
     assert "could not record a search" in caplog.text
+    assert "RuntimeError" in caplog.text and "disk full" not in caplog.text  # a database error can quote the search
 
 
 def test_search_log_records_the_token_name():
@@ -715,8 +780,26 @@ def test_hint_returns_compact_hits_and_logs_as_hook():
     assert len(first["summary"]) <= srv.HINT_SUMMARY_MAX and "\n" not in first["summary"]
     assert "owners" not in first
     assert second["sim"] is None and second["summary"] == ""
-    assert st.searches == [("beoordeel een melding", 2 * results.OVERFETCH, None)]
+    assert st.searches == [("beoordeel een melding", 2, None)]
     assert st.logged[0]["agent"] == "alice:hook" and st.logged[0]["k"] == 2
+
+
+@pytest.mark.parametrize("sent, kept", [({"hook": "0123456789ab"}, {"alice": "0123456789ab"}), ({}, {"alice": None}),
+                                        ({"hook": "0123456789AB"}, {}), ({"hook": "x" * 5000}, {}), ({"hook": ["a"]}, {})])
+def test_hint_keeps_the_version_of_the_hook_that_asks(sent, kept):
+    st = FakeStore(hits=HINT_HITS)
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/hint", json={"intent": "x", **sent}, headers={"Authorization": f"Bearer {ALICE}"})
+        assert r.status_code == 200 and len(r.json()["hits"]) == 2  # whatever it says about itself
+    assert getattr(st, "hooks", {}) == kept
+
+
+def test_a_hook_version_that_cannot_be_stored_costs_no_hint():
+    st = FakeStore(hits=HINT_HITS)
+    st.fail_hook = True
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/hint", json={"intent": "x", "hook": "0123456789ab"}, headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 200 and len(r.json()["hits"]) == 2
 
 
 def test_hint_needs_the_token():
@@ -741,6 +824,15 @@ def test_hint_store_down_is_503():
     with TestClient(app) as client:
         r = client.post("/hint", json={"intent": "x"}, headers={"Authorization": f"Bearer {BOB}"})
     assert r.status_code == 503 and r.json()["error"] == srv.UNAVAILABLE
+
+
+def test_hint_is_503_when_the_search_fails(caplog):
+    st = FakeStore()
+    st.search = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("password=hunter2"))
+    with TestClient(_hint_app(st)) as client:  # raises when the server does not handle it
+        r = client.post("/hint", json={"intent": "x"}, headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 503 and r.json()["error"] == srv.UNAVAILABLE
+    assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text
 
 
 def test_hint_log_failure_still_answers():
@@ -1004,10 +1096,31 @@ def test_metrics_failure_is_not_cached(monkeypatch):
         return original()
 
     st.usage = usage
-    with TestClient(_hint_app(st), raise_server_exceptions=False) as client:
-        assert client.get("/metrics").status_code == 500
+    with TestClient(_hint_app(st)) as client:
+        r = client.get("/metrics")
+        assert r.status_code == 503 and "db down" not in r.text
         fail[0] = False
         assert client.get("/metrics").status_code == 200
+
+
+def test_metrics_scrapes_do_not_queue_behind_a_slow_one(monkeypatch):
+    monkeypatch.setattr(srv, "METRICS_WAIT_SECONDS", 0.1)
+    started, release = threading.Event(), threading.Event()
+
+    def render():
+        started.set()
+        release.wait(5)
+        return "text"
+
+    cache = srv._MetricsCache(render)
+    first = threading.Thread(target=cache.get)
+    first.start()
+    started.wait(5)
+    with pytest.raises(srv.ToolError):
+        cache.get()
+    release.set()
+    first.join(5)
+    assert cache.get() == "text"
 
 
 def test_metrics_cache_is_per_server():
@@ -1383,7 +1496,7 @@ class _OpenedStore:
 @pytest.mark.parametrize("fail_tables", [False, True])
 def test_open_store_creates_the_signal_tables_and_survives_a_failure(monkeypatch, caplog, fail_tables):
     opened = _OpenedStore(fail_tables)
-    monkeypatch.setattr(srv, "Store", lambda: opened)
+    monkeypatch.setattr(srv, "Store", lambda **kw: opened)
     monkeypatch.setattr(srv.embed, "embed_query", lambda q: None)
     assert srv.open_store() is opened and not opened.closed
     assert opened.tables == (0 if fail_tables else 1)
@@ -1392,7 +1505,7 @@ def test_open_store_creates_the_signal_tables_and_survives_a_failure(monkeypatch
 
 def test_open_store_closes_the_pool_when_the_models_do_not_load(monkeypatch):
     opened = _OpenedStore()
-    monkeypatch.setattr(srv, "Store", lambda: opened)
+    monkeypatch.setattr(srv, "Store", lambda **kw: opened)
 
     def no_model(q):
         raise RuntimeError("model download failed")
@@ -1406,8 +1519,55 @@ def test_open_store_closes_the_pool_when_the_models_do_not_load(monkeypatch):
 def test_ensure_signal_tables_runs_only_the_signal_ddl():
     pool = FakePool()
     _store_with(pool).ensure_signal_tables()
-    sqls = [" ".join(sql.split()) for sql, _ in pool.executed]
+    sqls = _ddl(pool)
     assert len(sqls) == 3 and all("hint_signal" in s for s in sqls)
+
+
+def _ddl(pool):
+    """The statements that change the schema, in order."""
+    return [s for s in (" ".join(sql.split()) for sql, _ in pool.executed) if s.startswith(("CREATE ", "ALTER "))]
+
+
+def test_ensure_changes_nothing_when_the_schema_is_complete(monkeypatch):
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
+    pin = (store_mod.embed.DENSE_MODEL, store_mod.embed.SPARSE_MODEL, 384)
+    empty = FakePool(fetchone=pin)
+    _store_with(empty).ensure()
+    everything = _ddl(empty)
+    assert len(everything) > 20
+    # What the catalogue says once all of that has run.
+    there = []
+    for s in everything:
+        words = s.replace("(", " ").split()
+        if s.startswith("ALTER TABLE") and "ADD COLUMN" in s:
+            there.append(("column", f"{words[2]}.{words[8]}"))
+        elif s.startswith("ALTER TABLE"):
+            there.append(("plain", f"{words[2]}.{words[5]}"))
+        else:
+            kind = "extension" if words[1] == "EXTENSION" else "relation"
+            there.append((kind, words[words.index("EXISTS") + 1]))
+
+    full = FakePool(fetchone=pin, fetchall=there)
+    st = _store_with(full)
+    st.ensure()
+    st.ensure_signal_tables()
+    st.ensure_account_tables()
+    st.ensure_portal_tables()
+    assert _ddl(full) == []  # every one of them takes a lock that searches and the server wait for
+
+    # After an upgrade: only what is missing, and it does not queue for its lock for long.
+    upgrade = FakePool(fetchone=pin, fetchall=[t for t in there if t != ("column", "admin_audit.proposal")])
+    _store_with(upgrade).ensure()
+    assert _ddl(upgrade) == ["ALTER TABLE admin_audit ADD COLUMN IF NOT EXISTS proposal bigint"]
+    sqls = [s for s, _ in upgrade.executed]
+    assert sqls[sqls.index(next(s for s in sqls if s.startswith("ALTER "))) - 1].startswith("SET LOCAL lock_timeout")
+
+
+def test_ensure_still_refuses_another_model_when_the_schema_is_complete(monkeypatch):
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
+    pool = FakePool(fetchone=("another/model", store_mod.embed.SPARSE_MODEL, 384), fetchall=[("relation", "cb_meta")])
+    with pytest.raises(SystemExit, match="another/model"):
+        _store_with(pool).ensure()
 
 
 # ---------- find_existing relevance floor (COMMONBOOK_FIND_MIN_SIM) ----------
@@ -1432,7 +1592,8 @@ def test_find_floor_default_is_the_hook_and_eval_threshold():
     from commonbook import evals
 
     assert srv.FIND_MIN_SIM_DEFAULT == evals.MIN_SIM == _load_hook().DEFAULT_MIN_SIM == 0.40
-    assert srv.FIND_MIN_SIM_ENV == "COMMONBOOK_FIND_MIN_SIM"
+    assert evals.HOOK_K == _load_hook().HINT_K
+    assert results.FIND_MIN_SIM_ENV == "COMMONBOOK_FIND_MIN_SIM"
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -1440,31 +1601,31 @@ def test_find_floor_default_is_the_hook_and_eval_threshold():
 ])
 def test_find_min_sim_parses_valid_values(monkeypatch, caplog, raw, expected):
     if raw is None:
-        monkeypatch.delenv(srv.FIND_MIN_SIM_ENV, raising=False)
+        monkeypatch.delenv(results.FIND_MIN_SIM_ENV, raising=False)
     else:
-        monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
+        monkeypatch.setenv(results.FIND_MIN_SIM_ENV, raw)
     assert srv.find_min_sim() == expected
-    assert srv.FIND_MIN_SIM_ENV not in caplog.text
+    assert results.FIND_MIN_SIM_ENV not in caplog.text
 
 
 @pytest.mark.parametrize("raw", ["abc", "0,5", "-0.1", "1.01", "nan", "inf", "-inf", "40%"])
 def test_find_min_sim_invalid_value_is_the_default_with_a_warning(monkeypatch, caplog, raw):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
-    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, raw)
+    with caplog.at_level("WARNING", logger="commonbook.search"):
         assert srv.find_min_sim() == srv.FIND_MIN_SIM_DEFAULT
-    assert srv.FIND_MIN_SIM_ENV in caplog.text and "using 0.4" in caplog.text
+    assert results.FIND_MIN_SIM_ENV in caplog.text and "using 0.4" in caplog.text
 
 
 def test_find_min_sim_raw_argument_wins_over_the_environment(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.9")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0.9")
     assert srv.find_min_sim("0.2") == 0.2
 
 
 def test_build_server_reads_the_floor_once_and_warns_at_startup(monkeypatch, caplog):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "high")
-    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "high")
+    with caplog.at_level("WARNING", logger="commonbook.search"):
         srv.build_server(lambda: FakeStore())
-    assert caplog.text.count(srv.FIND_MIN_SIM_ENV) == 1
+    assert caplog.text.count(results.FIND_MIN_SIM_ENV) == 1
 
 
 @pytest.mark.anyio
@@ -1506,7 +1667,7 @@ async def test_find_existing_with_an_empty_index_still_says_no_similar_work():
 
 @pytest.mark.anyio
 async def test_find_existing_floor_zero_turns_it_off(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0")
     st = FakeStore(hits=[_floor_hit("weak.sh", 0.05), _floor_hit("negative.sh", -0.2)])
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
@@ -1516,7 +1677,7 @@ async def test_find_existing_floor_zero_turns_it_off(monkeypatch):
 
 @pytest.mark.anyio
 async def test_find_existing_floor_comes_from_the_environment(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.7")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0.7")
     st = FakeStore(hits=[_floor_hit("good.sh", 0.65)])
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
@@ -1548,11 +1709,11 @@ async def test_find_existing_keeps_a_hit_without_a_similarity():
 def test_above_floor_keeps_order_and_reports_the_best_left_out():
     groups = [_floor_hit("a", 0.2), _floor_hit("b", 0.5), _floor_hit("c", 0.35), _floor_hit("d", None),
               _floor_hit("e", float("nan")), _floor_hit("f", True)]
-    kept, best = srv.above_floor(groups, "x", 0.4)
+    kept, best = results.above_floor(groups, "x", 0.4)
     assert [g["name"] for g in kept] == ["b", "d", "e", "f"]  # no usable sim (None, NaN, a bool) counts as close
     assert best == 0.35
-    assert srv.above_floor(groups, "x", 0.0) == (groups, None)
-    assert srv.above_floor([], "x", 0.4) == ([], None)
+    assert results.above_floor(groups, "x", 0.0) == (groups, None)
+    assert results.above_floor([], "x", 0.4) == ([], None)
 
 
 @pytest.mark.parametrize("name, intent, expected", [
@@ -1572,7 +1733,7 @@ def test_above_floor_keeps_order_and_reports_the_best_left_out():
     ("x.py", "x.py", True),
 ])
 def test_names_exactly(name, intent, expected):
-    assert srv.names_exactly({"name": name}, intent) is expected
+    assert results.names_exactly({"name": name}, intent) is expected
 
 
 def test_hint_is_not_floored_by_find_existing():
@@ -1582,6 +1743,54 @@ def test_hint_is_not_floored_by_find_existing():
         r = client.post("/hint", json={"intent": "rotate logs", "k": 1}, headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200, r.text
     assert [h["name"] for h in r.json()["hits"]] == ["weak.sh"]  # the hook applies its own COMMONBOOK_HINT_MIN_SIM
+    assert "min_sim" not in r.json()  # only a hook that sends its floor is told that the server applied it
+
+
+# Good hits that rank below weak ones: a cut to k before the floor would lose them.
+MIXED_HITS = [_floor_hit("weak-1.sh", 0.31), _floor_hit("good-1.sh", 0.61), _floor_hit("weak-2.sh", 0.3),
+              _floor_hit("weak-3.sh", 0.2), _floor_hit("good-2.sh", 0.5), _floor_hit("good-3.sh", 0.45),
+              _floor_hit("good-4.sh", 0.41)]
+
+
+@pytest.mark.anyio
+async def test_find_existing_returns_k_hits_when_k_pass_the_floor():
+    st = FakeStore(hits=MIXED_HITS)
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        await client.call_tool("find_existing", {"intent": "rotate the nightly logs", "k": 3})
+    assert [h["name"] for h in st.logged[0]["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"]
+
+
+def _hint_post(st, **body):
+    with TestClient(_hint_app(st)) as client:
+        return client.post("/hint", json={"intent": "rotate logs", **body}, headers={"Authorization": f"Bearer {ALICE}"})
+
+
+def test_hint_applies_the_floor_the_hook_sends_before_the_cut():
+    st = FakeStore(hits=[*MIXED_HITS, _floor_hit("talk.sh", 0.1)])
+    r = _hint_post(st, k=3, min_sim=0.45)
+    assert [h["name"] for h in r.json()["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"] and r.json()["min_sim"] == 0.45
+    assert [h["name"] for h in st.logged[0]["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"]
+    r = _hint_post(st, k=3, min_sim=0.6, intent="where is talk.sh")  # the name in the prompt keeps it, as in find_existing
+    assert [h["name"] for h in r.json()["hits"]] == ["good-1.sh", "talk.sh"]
+    assert _hint_post(st, k=3, min_sim=0.9).json()["hits"] == []
+    assert len(_hint_post(st, k=5, min_sim=0).json()["hits"]) == 5
+
+
+def test_hint_without_a_floor_asks_the_store_for_close_hits_first():
+    st = FakeStore(hits=MIXED_HITS)
+    r = _hint_post(st, k=3)
+    assert len(r.json()["hits"]) == 3  # a hook from before min_sim filters by itself, maybe with a lower floor
+    assert st.floors == [(srv.FIND_MIN_SIM_DEFAULT, ())]
+
+
+@pytest.mark.parametrize("bad", ["0.4", True, None, [], "NaN", "1e999", "1" + "0" * 400])
+def test_hint_refuses_a_floor_that_is_not_a_number(bad):
+    body = json.dumps({"intent": "rotate logs", "min_sim": bad})
+    if isinstance(bad, str) and bad != "0.4":
+        body = '{"intent": "rotate logs", "min_sim": ' + bad + "}"
+    with TestClient(_hint_app(FakeStore())) as client:
+        r = client.post("/hint", content=body, headers=JSON_HEADERS)
+    assert r.status_code == 400 and "min_sim" in r.json()["error"]
 
 
 # ---------- POST /skills/compare (which local skills does the index already have) ----------

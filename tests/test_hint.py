@@ -152,7 +152,8 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"hashlib", "json", "os", "re", "shlex", "stat", "sys", "time", "typing", "urllib"}
+    assert imported <= {"fcntl", "hashlib", "json", "os", "re", "shlex", "stat", "sys", "threading", "time", "typing",
+                        "urllib"}
 
 
 # --- end to end ------------------------------------------------------------------------------------------
@@ -296,6 +297,25 @@ def test_write_under_temp_root_prints_nothing(tmp_path, transcript):
     assert run_hook(write_event(target, transcript)) is not None
     assert run_hook(write_event(target, transcript), {"COMMONBOOK_HINT_TEMP_ROOTS": str(tmp_path / "work")}) is None
     assert run_hook(write_event(target, transcript), {"COMMONBOOK_HINT_TEMP_ROOTS": f"/nope:{tmp_path}"}) is None
+
+
+@pytest.mark.parametrize("path", ["/tmp/x.sh", "/private/tmp/x.sh", "/var/folders/ab/cd/T/x.py", "/private/var/folders/ab/x.py",
+                                  "/private/var/tmp/x.py", "/scratch/t/x.py"])
+def test_temp_folders_of_macos_and_tmpdir_count_as_temporary(monkeypatch, path):
+    monkeypatch.delenv("COMMONBOOK_HINT_TEMP_ROOTS", raising=False)
+    monkeypatch.setenv("TMPDIR", "/scratch/t/")
+    assert not hint.looks_like_new_artifact(path)
+    assert hint.looks_like_new_artifact("/scratch/other/x.py") and hint.looks_like_new_artifact("/private/x.py")
+
+
+def test_a_tools_or_bin_folder_in_the_home_folder_says_nothing_about_what_is_in_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("COMMONBOOK_HINT_TEMP_ROOTS", "")
+    for path in ("~/tools/website/content/about.md", "~/bin/notes/todo.txt", "~/scripts/plan.md"):
+        assert not hint.looks_like_new_artifact(path), path
+    assert not hint.looks_like_new_artifact("result.txt", str(tmp_path / "tools" / "website"))
+    for path in ("~/tools/website/scripts/deploy", "~/bin/sync.sh", "~/work/infra/tools/rotate", "/srv/tools/rotate"):
+        assert hint.looks_like_new_artifact(path), path  # a script, or such a folder inside a project
 
 
 # --- files created from the shell ------------------------------------------------------------------------
@@ -541,13 +561,13 @@ SERVER_HITS = [
 
 @pytest.fixture
 def hint_server(tmp_path):
-    seen = []
+    seen, answer = [], {}  # answer: what a test adds to the server's reply
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append({"auth": self.headers.get("Authorization"), "body": body, "path": self.path})
-            data = json.dumps({"notice": "n", "hits": SERVER_HITS}).encode()
+            data = json.dumps({"notice": "n", "hits": SERVER_HITS, **answer}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -563,7 +583,7 @@ def hint_server(tmp_path):
     token.write_text("  secret-token\n", encoding="utf-8")
     config = tmp_path / "hint.json"
     config.write_text(json.dumps({"url": f"http://127.0.0.1:{httpd.server_port}/hint", "token_file": str(token)}))
-    yield {"env": {"COMMONBOOK_HINT_CONFIG": str(config)}, "seen": seen}
+    yield {"env": {"COMMONBOOK_HINT_CONFIG": str(config)}, "seen": seen, "answer": answer}
     httpd.shutdown()
 
 
@@ -577,7 +597,75 @@ def test_task_prompt_gets_close_new_hits(transcript, hint_server):
     assert text.count("\n") == 3  # header, two hits, footer: repository text adds no lines
     req = hint_server["seen"][0]
     assert req["auth"] == "Bearer secret-token" and req["path"] == "/hint"
-    assert req["body"] == {"intent": "beoordeel de PBS-melding van vannacht", "k": hint.HINT_K}
+    assert req["body"] == {"intent": "beoordeel de PBS-melding van vannacht", "k": hint.HINT_K,
+                           "min_sim": hint.DEFAULT_MIN_SIM, "hook": hint.hook_id()}
+
+
+def test_the_hook_id_is_short_and_changes_with_either_file(tmp_path):
+    for name in ("commonbook_hint.py", "commonbook_skills.py"):
+        (tmp_path / name).write_bytes(SCRIPT.with_name(name).read_bytes())
+    same = hint.hook_id(str(tmp_path))
+    assert same == hint.hook_id() and len(same) == 12 and set(same) <= set("0123456789abcdef")
+    seen = {same}
+    for name in ("commonbook_hint.py", "commonbook_skills.py"):
+        with (tmp_path / name).open("a") as handle:
+            handle.write("# changed\n")
+        seen.add(hint.hook_id(str(tmp_path)))
+    (tmp_path / "commonbook_skills.py").unlink()
+    seen.add(hint.hook_id(str(tmp_path)))
+    assert len(seen) == 4
+
+
+def test_the_server_knows_the_id_of_the_hook_in_this_repository():
+    from commonbook.mcp import accounts
+
+    assert accounts.SHIPPED_HOOK == hint.hook_id(), "the hook changed: put this id in accounts.SHIPPED_HOOK"
+
+
+@pytest.mark.parametrize("prompt, reminder", [
+    ("/deploy write a script that uses key EXAMPLEKEY", False),
+    ("/deploy the thing to production now", False),
+    ("<task-notification>build a tool for alice</task-notification>", False),
+    ("\n <local-command-stdout>create a script that backs up</local-command-stdout>", False),
+    ("! make a script that backs up", False),
+    ("write new script", True),  # under four words: the plain reminder, and nothing leaves the machine
+])
+def test_prompts_that_are_never_sent(transcript, hint_server, prompt, reminder):
+    out = run_hook(task_event(prompt, transcript), hint_server["env"])
+    assert hint_server["seen"] == []
+    assert out == (hint.prompt_output(hint.PROMPT_HINT) if reminder else None)
+
+
+@pytest.mark.parametrize("fenced", [
+    "~~~\npassword=hunter2\n~~~",
+    "~~~ini\npassword=hunter2\n```\nstill=hunter2\n~~~~",
+    "```\npassword=hunter2\n```",
+    "````md\n```\npassword=hunter2\n```\nmore hunter2\n````",
+    "```sh\necho '```' hunter2\n```",
+    "  ~~~\r\n  password=hunter2\r\n  ~~~",
+    "> ~~~\n> hunter2\n> ~~~",
+    "log: ~~~\nhunter2\n~~~",
+    "```hunter2```",
+])
+def test_fenced_code_is_never_sent(transcript, hint_server, fenced):
+    run_hook(task_event(f"fix this problem please\n{fenced}\nand tell me why", transcript), hint_server["env"])
+    intent = hint_server["seen"][0]["body"]["intent"]
+    assert "hunter2" not in intent and intent.startswith("fix this problem please") and intent.endswith("and tell me why")
+
+
+def test_an_unclosed_fence_runs_to_the_end(transcript, hint_server):
+    run_hook(task_event("fix this problem please\n~~~\nhunter2\nhunter2", transcript), hint_server["env"])
+    assert hint_server["seen"][0]["body"]["intent"] == "fix this problem please"
+
+
+def test_a_hit_is_not_shown_again_after_a_long_transcript(transcript, hint_server):
+    first = run_hook(task_event("beoordeel de PBS-melding van vannacht", transcript), hint_server["env"])
+    remember(transcript, first)
+    filler = user_line("x" * 1000) + "\n"
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(filler * (hint.TRANSCRIPT_TAIL_BYTES // len(filler) + 50))
+    env = dict(hint_server["env"], COMMONBOOK_HINT_SIGNALS="0")  # also without the state file
+    assert run_hook(task_event("en nu de DNS-melding van host-a", transcript), env) is None
 
 
 def test_hits_already_shown_are_not_repeated(transcript, hint_server):
@@ -590,6 +678,18 @@ def test_min_sim_is_configurable(transcript, hint_server):
     env = dict(hint_server["env"], COMMONBOOK_HINT_MIN_SIM="0.1")
     text = run_hook(task_event("beoordeel de PBS-melding van vannacht", transcript), env)["hookSpecificOutput"]
     assert "far-away" in text["additionalContext"]
+
+
+def test_hits_of_a_server_that_applied_the_floor_are_not_filtered_again(transcript, hint_server):
+    hint_server["answer"]["min_sim"] = 0.4  # far-away (0.2) is then there for its exact name
+    text = run_hook(task_event("beoordeel de PBS-melding van vannacht", transcript), hint_server["env"])["hookSpecificOutput"]
+    assert "far-away" in text["additionalContext"]
+
+
+@pytest.mark.parametrize("raw, sent", [("0.55", 0.55), ("nan", 0.4), ("much", 0.4), ("inf", 1.0), ("7", 1.0), ("-1", 0.0)])
+def test_the_floor_that_is_sent_is_a_number_from_0_to_1(transcript, hint_server, raw, sent):
+    run_hook(task_event("beoordeel de PBS-melding van vannacht", transcript), dict(hint_server["env"], COMMONBOOK_HINT_MIN_SIM=raw))
+    assert hint_server["seen"][0]["body"]["min_sim"] == sent
 
 
 def test_build_prompt_gets_build_hint_plus_hits(transcript, hint_server):

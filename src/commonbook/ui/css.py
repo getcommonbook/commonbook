@@ -418,6 +418,7 @@ MEDIA = """
   .path .bead,.trail .dot{border-color:CanvasText}
 }
 @media print{
+  :root,:root[data-theme]{color-scheme:light}
   header,footer,.skip,.headsearch,.theme,.btn,.copybar,.copied,.prevnext,.did,form.confirm,.crumbs{display:none!important}
   body{background:#fff;color:#000;font-size:11pt}
   .print-only{display:block}

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 from commonbook.indexer import codeowners, run as runmod
 from commonbook.indexer.detect import detect
+from commonbook.sources import checkout as checkoutmod
 from commonbook.sources.forges import Repo
 
 
@@ -40,6 +42,54 @@ def test_codeowners_location_order(tmp_path):
     (tmp_path / ".github/CODEOWNERS").write_text("* @first\n")
     (tmp_path / "CODEOWNERS").write_text("* @second\n")
     assert codeowners.owners_for(codeowners.load(tmp_path), "x") == ["@first"]
+
+
+def test_codeowners_star_after_a_slash_is_one_level():
+    o = lambda text, p: codeowners.owners_for(codeowners.parse(text), p)
+    assert o("docs/* @a", "docs/getting-started.md") == ["@a"]
+    assert o("docs/* @a", "docs/build-app/troubleshooting.md") == []  # both as GitHub documents them
+    assert o("/skills/* @a", "skills/foo/") == [] and o("docs/** @a", "docs/x/y.md") == ["@a"]
+    assert o("* @a", "docs/x/y.md") == ["@a"] and o("docs/*/ @a", "docs/x/y.md") == ["@a"]
+    assert o("*.md\t@a\t# the writers", "x.md") == ["@a"]
+
+
+def test_codeowners_places_and_syntax_per_forge(tmp_path):
+    def owners(forge, path):
+        return codeowners.owners_for(codeowners.load(tmp_path, forge), path)
+
+    for place in ("docs", ".gitea", ".github"):
+        (tmp_path / place).mkdir()
+        (tmp_path / place / "CODEOWNERS").write_text(f"docs/.* @{place.strip('.')}\n")
+    (tmp_path / "CODEOWNERS").write_text("docs/.* @top\n")
+    assert owners("gitea", "docs/a/b.md") == ["@top"]  # the top comes first on Gitea, as an expression
+    assert owners("github", "docs/.x") == ["@github"] and owners("github", "docs/a") == []  # .github/, as a glob
+    (tmp_path / "CODEOWNERS").unlink()
+    assert owners("gitea", "docs/a/b.md") == ["@docs"]
+    (tmp_path / "docs/CODEOWNERS").unlink()
+    assert owners("gitea", "docs/a/b.md") == ["@gitea"]
+    (tmp_path / ".gitea/CODEOWNERS").unlink()
+    assert owners("gitea", "docs/.x") == ["@github"] and owners("gitea", "docs/a") == []  # in its own forge's way
+
+
+def test_gitea_codeowners_are_anchored_expressions_that_add_up():
+    rules = codeowners.parse(
+        "# comment\n"
+        ".*\\\\.go @go-team # the reviewers\n"
+        "/skills/.* @ai @bob\n"
+        "skills/pdf/.* @alice @bob\n"
+        "!docs/.* @code\n"
+        "docs/no-owner\n"
+        "[Section]\n"
+        "with\\ space\\#1 @odd\n"
+        "**/README.md @writers\n", gitea=True)
+    o = lambda p: codeowners.owners_for(rules, p)
+    assert o("src/main.go") == ["@code", "@go-team"]
+    assert o("src/main_go") == ["@code"]  # \\. is a full stop, not any character
+    assert o("skills/pdf/") == ["@code", "@alice", "@bob", "@ai"]  # every line that matches, the last one first
+    assert o("docs/x.md") == [] and o("docs/a/README.md") == ["@writers"]
+    assert o("with space#1") == ["@odd", "@code"]
+    assert o("old/skills/x") == ["@code"]  # anchored at the start
+    assert codeowners.owners_for(codeowners.parse("docs @a\n", gitea=True), "docs/x") == []  # and at the end
 
 
 # ---------- detection ----------
@@ -148,9 +198,286 @@ def test_files_inside_an_mcp_server_folder_stay_entries_of_their_own(tmp_path):
         ("mcp", "mcp/jira"), ("tool", "mcp/jira/scripts/release.sh"), ("doc", "mcp/jira/docs/setup.md")}
 
 
+def test_a_skill_or_server_named_like_a_skipped_folder_is_found(tmp_path):
+    for name in ("build", "dist", "vendor", "venv", "node_modules"):
+        _w(tmp_path, f"skills/{name}/SKILL.md", f"---\nname: {name}\ndescription: A skill.\n---\n")
+        _w(tmp_path, f"mcps/{name}/MCP.md", f"---\nname: {name}\ndescription: A server.\n---\n")
+        _w(tmp_path, f"{name}/skills/x/SKILL.md", "---\nname: built\n---\n")  # what these folders are skipped for
+        _w(tmp_path, f"skills/tool/{name}/SKILL.md", "---\nname: built\n---\n")
+    _w(tmp_path, "skills/__pycache__/x.py", "")
+    _w(tmp_path, "skills/site-packages/scripts/x.sh", "#!/bin/sh\n# No SKILL.md here.\n")
+    assert {a.path for a in detect(tmp_path)} == {
+        f"{top}/{name}" for top in ("skills", "mcps") for name in ("build", "dist", "vendor", "venv")}
+
+
+@pytest.mark.parametrize("dependency,found", [
+    ("mcp", True), ("mcp ; python_version >= '3.10'", True), ("mcp;python_version>'3'", True), ("mcp (>=1.2,<2)", True),
+    ("mcp @ git+https://git.example/mcp.git", True), ("mcp[cli]@git+https://git.example/mcp.git", True),
+    ("mcp[cli] (>=1.2)", True), ("fastmcp~=2.0", True), ("mcpx", False), ("mcp-proxy>=1", False), ("mcp.x", False)])
+def test_every_way_to_name_the_python_sdk(tmp_path, dependency, found):
+    _w(tmp_path, "server/pyproject.toml", f'[project]\nname = "x"\ndependencies = [{json.dumps(dependency)}]\n')
+    assert [a.kind for a in detect(tmp_path)] == (["mcp"] if found else [])
+
+
+@pytest.mark.parametrize("package,found", [("@modelcontextprotocol/server", True), ("@modelcontextprotocol/sdk", True),
+                                           ("@modelcontextprotocol/client", False)])
+def test_the_typescript_sdk_packages(tmp_path, package, found):
+    _w(tmp_path, "server/package.json", json.dumps({"name": "x", "dependencies": {package: "^2"}}))
+    assert [a.kind for a in detect(tmp_path)] == (["mcp"] if found else [])
+
+
+def test_a_byte_order_mark_hides_nothing(tmp_path):
+    _w(tmp_path, "skills/a/SKILL.md", "\ufeff---\nname: Garden\ndescription: Water the garden.\n---\n")
+    _w(tmp_path, "server/package.json", "\ufeff" + json.dumps({"name": "x", "dependencies": {"fastmcp": "1"}}))
+    _w(tmp_path, "docs/a.md", "\ufeff# Title\n\nText.\n")
+    assert {(a.kind, a.name) for a in detect(tmp_path)} == {("skill", "Garden"), ("mcp", "x"), ("doc", "Title")}
+
+
 # ---------- incremental run against a local git repository ----------
 def _git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _first_commit(root):
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+
+
+@pytest.mark.parametrize("forge,rule", [("github", "/skills/foo/ @team"), ("gitea", "/skills/foo/ @team"),
+                                        ("gitea", "skills/foo/.* @team")])
+def test_a_codeowners_rule_for_its_folder_owns_the_skill(tmp_path, forge, rule):
+    origin = tmp_path / "origin"
+    _w(origin, "skills/foo/SKILL.md", "---\nname: foo\ndescription: A skill.\n---\n")
+    _w(origin, "skills/bar/SKILL.md", "---\nname: bar\ndescription: A skill.\n---\n")
+    _w(origin, "CODEOWNERS", rule + "\n")
+    _first_commit(origin)
+    repo = Repo(forge, "acme/tools", f"file://{origin}", "main", "https://git.example/acme/tools")
+    rows, _ = runmod.index_repo(repo, tmp_path / "cache")
+    assert {r["name"]: r["owners"] for r in rows} == {"foo": ["@team"], "bar": ["acme"]}
+
+
+def test_the_link_of_an_entry_is_escaped(tmp_path):
+    origin = tmp_path / "origin"
+    _w(origin, "docs/what? 100% #1.md", "# What\n\nText.\n")
+    _first_commit(origin)
+    repo = Repo("github", "acme/tools", f"file://{origin}", "main", "https://github.com/acme/tools")
+    (row,) = runmod.index_repo(repo, tmp_path / "cache")[0]
+    assert row["path"] == "docs/what? 100% #1.md"
+    assert row["web_url"] == "https://github.com/acme/tools/tree/main/docs/what%3F%20100%25%20%231.md"
+
+
+# ---------- a source that fails, and a damaged state.json ----------
+@pytest.fixture
+def two_sources(tmp_path, monkeypatch):
+    """run(down=...) indexes one repository of each of two sources; the sources in `down` do not answer."""
+    from commonbook.sources import forges
+    repos = {}
+    for owner in ("alpha", "beta"):
+        origin = tmp_path / owner
+        _w(origin, "skills/x/SKILL.md", f"---\nname: {owner}\ndescription: A skill.\n---\n")
+        _first_commit(origin)
+        repos[owner] = Repo("gitea", f"{owner}/tools", f"file://{origin}", "main", f"https://git.example/{owner}/tools")
+    cfg = tmp_path / "repos.yaml"
+    cfg.write_text("".join(f"{'sources:' if o == 'alpha' else ''}\n  - {{type: gitea, url: 'https://git.example', owner: {o}}}"
+                           for o in repos) + "\n")
+
+    def run(down=(), gone=(), **kw):
+        def gitea(src):
+            if src["owner"] in down:
+                raise OSError("no route to host")
+            return [] if src["owner"] in gone else [repos[src["owner"]]]
+
+        monkeypatch.setattr(forges, "gitea", gitea)
+        return runmod.run(cfg, tmp_path / "cache", tmp_path / "out", **kw)
+
+    run.state = tmp_path / "out" / "state.json"
+    return run
+
+
+def test_a_source_that_fails_stops_no_other_and_removes_nothing(two_sources):
+    assert two_sources()["indexed"] == 2
+    keys = {"git.example/alpha/tools", "git.example/beta/tools"}
+    for _ in range(2):  # and it stays so while the source is down
+        stats = two_sources(down=["alpha"], force=True)
+        assert stats["indexed"] == 1 and set(json.loads(two_sources.state.read_text())["repos"]) == keys
+        assert len(stats["failed"]) == 1 and "gitea git.example alpha: could not list" in stats["failed"][0]
+        assert (two_sources.state.parent / "git.example__alpha__tools.jsonl").exists()
+    two_sources(down=["alpha"], gone=["beta"])  # what a source that answers no longer lists does go
+    assert set(json.loads(two_sources.state.read_text())["repos"]) == {"git.example/alpha/tools"}
+    two_sources(gone=["alpha"])
+    assert set(json.loads(two_sources.state.read_text())["repos"]) == {"git.example/beta/tools"}
+
+
+def test_no_source_at_all_fails_the_run_and_changes_nothing(two_sources):
+    two_sources()
+    before = two_sources.state.read_text()
+    with pytest.raises(OSError, match="no route to host"):
+        two_sources(down=["alpha", "beta"])
+    assert two_sources.state.read_text() == before
+
+
+def test_rows_of_an_older_version_stay_while_their_source_is_down(two_sources):
+    two_sources()
+    state = json.loads(two_sources.state.read_text())
+    two_sources.state.write_text(json.dumps(state | {"_version": runmod.INDEX_VERSION - 1}))
+    assert two_sources(down=["alpha"])["kept"] == ["git.example/alpha/tools"]
+    assert two_sources(down=["alpha"])["kept"] == ["git.example/alpha/tools"]
+    stats = two_sources()
+    assert stats["kept"] == [] and stats["indexed"] == 2
+
+
+@pytest.mark.parametrize("content", ["", '{"_version": 5, "repos": {"a', "[]", "null", '{"_version": 5, "repos": []}', "\x00\xff"])
+def test_a_damaged_state_file_costs_one_full_run(two_sources, content):
+    two_sources()
+    two_sources.state.write_text(content, encoding="latin-1")
+    stats = two_sources()
+    assert stats["indexed"] == 2 and not stats["failed"]
+    assert len(json.loads(two_sources.state.read_text())["repos"]) == 2
+    assert [p.name for p in two_sources.state.parent.iterdir() if p.name.endswith(".new")] == []
+
+
+ALPHA, BETA, GONE = "git.example/alpha/tools", "git.example/beta/tools", "git.example/beta/gone"
+
+
+@pytest.fixture
+def loaded(two_sources):
+    """load() runs the loop of Store.sync on the index of two_sources, with a dict (load.have) for the database."""
+    from contextlib import nullcontext
+
+    store = pytest.importorskip("commonbook.db.store")
+
+    class Memory(store.Store):
+        def __init__(self):
+            self.have = {}
+            connection = type("C", (), {"execute": lambda *a: self, "fetchone": lambda *a: (True,)})()
+            connection.execute = lambda *a: connection
+            self.pool = type("P", (), {"connection": lambda _: nullcontext(connection)})()
+
+        def loaded_versions(self):
+            return dict(self.have)
+
+        def replace_repo(self, key, sha, rows, index_version=None, initial=False):
+            self.have[key] = (sha, index_version)
+
+        def drop_repo(self, key):
+            del self.have[key]
+
+        def prune(self):
+            return {"failed": []}
+
+    memory = Memory()
+
+    def load():
+        return memory.sync(two_sources.state.parent)
+
+    load.have = memory.have
+    return load
+
+
+@pytest.mark.parametrize("lose", [lambda state: state.unlink(), lambda state: state.write_text('{"_version": 5, "re')])
+def test_a_lost_state_file_drops_nothing_while_a_source_is_down(two_sources, loaded, lose):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    lose(two_sources.state)
+    for _ in range(2):  # the second run reads a state file that is whole, but does not know alpha
+        two_sources(down=["alpha"])
+        stats = loaded()
+        assert loaded.have == before and stats["dropped"] == 0
+        assert len(stats["stale"]) == 1 and stats["stale"][0].startswith(f"{ALPHA}: kept")
+    two_sources(down=["alpha"], gone=["beta"])  # a repository that is known to be gone still goes
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+    two_sources(down=["alpha"], gone=["beta"])  # also when the loader missed that run
+    loaded.have[BETA] = before[BETA]
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+    two_sources(down=["alpha"])  # one that comes back is loaded again
+    loaded()
+    assert set(loaded.have) == {ALPHA, BETA}
+    two_sources(gone=["alpha"])  # every source answers: what is not listed is gone
+    assert loaded()["dropped"] == 1 and set(loaded.have) == {BETA}
+    assert "unknown" not in json.loads(two_sources.state.read_text())
+
+
+def test_a_lost_state_file_drops_no_repository_that_fails_or_is_filtered_out(two_sources, loaded, monkeypatch):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    loaded.have[GONE] = before[BETA]
+    two_sources.state.unlink()
+    two_sources(only="beta")
+    loaded()
+    assert set(loaded.have) == {ALPHA, BETA, GONE}  # nobody looked whether they are still there
+    index_repo = runmod.index_repo
+
+    def alpha_fails(repo, *args):
+        if repo.key == ALPHA:
+            raise RuntimeError("git fetch failed")
+        return index_repo(repo, *args)
+
+    monkeypatch.setattr(runmod, "index_repo", alpha_fails)
+    for down in ([], [], ["alpha"]):  # listed but failing, twice, and then its source is down as well
+        two_sources(down=down)
+        loaded()
+        assert loaded.have == before  # and GONE went with the first run that listed everything
+    two_sources(gone=["alpha"])
+    loaded()
+    assert set(loaded.have) == {BETA}
+
+
+@pytest.mark.parametrize("between", [{"down": ["alpha"]}, {"down": ["alpha"], "only": "alpha"}])
+def test_a_repository_never_read_since_the_state_was_lost_goes_with_its_own_source(two_sources, loaded, monkeypatch, between):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    two_sources.state.unlink()
+    index_repo = runmod.index_repo
+
+    def beta_fails(repo, *args):
+        if repo.key == BETA:
+            raise RuntimeError("git fetch failed")
+        return index_repo(repo, *args)
+
+    monkeypatch.setattr(runmod, "index_repo", beta_fails)
+    two_sources(down=["alpha"])  # beta is listed and cannot be read
+    loaded()
+    two_sources(**between)
+    loaded()
+    assert loaded.have == before
+    two_sources(down=["alpha"], gone=["beta"])  # alpha never comes back, and beta's own source does not list it now
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+
+
+def test_rows_that_may_come_from_a_symlink_do_not_stay_on_a_lost_state_file(two_sources, loaded):
+    two_sources()
+    loaded()
+    two_sources.state.unlink()
+    two_sources(down=["alpha"])
+    for version in (runmod.NO_SYMLINKS_VERSION - 1, None):
+        loaded.have[ALPHA] = ("a" * 40, version)
+        loaded()
+        assert ALPHA not in loaded.have
+    loaded.have[ALPHA] = ("a" * 40, runmod.NO_SYMLINKS_VERSION)
+    loaded()
+    assert ALPHA in loaded.have
+
+
+def test_kept_rows_stay_kept_over_the_next_index_version(two_sources, loaded, monkeypatch):
+    two_sources()
+    state = json.loads(two_sources.state.read_text())
+    two_sources.state.write_text(json.dumps(state | {"_version": 3}))
+    loaded()
+    two_sources(down=["alpha"])
+    monkeypatch.setattr(runmod, "INDEX_VERSION", runmod.INDEX_VERSION + 1)
+    for _ in range(2):
+        assert two_sources(down=["alpha"])["kept"] == [ALPHA]
+        assert json.loads(two_sources.state.read_text())["kept"] == {ALPHA: 3}  # the version that wrote its rows
+        loaded()
+        assert loaded.have[ALPHA][1] == 3 and loaded.have[BETA][1] == runmod.INDEX_VERSION
+    assert two_sources()["kept"] == []
 
 
 def test_run_is_incremental(sample, tmp_path, monkeypatch):
@@ -184,6 +511,162 @@ def test_run_is_incremental(sample, tmp_path, monkeypatch):
     _git(origin, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "more")
     s3 = runmod.run(cfg, cache, out)
     assert s3["indexed"] == 1 and s3["kinds"]["tool"] == s1["kinds"]["tool"] + 1
+
+
+def _commit(origin: Path, day: str, message: str = "change") -> None:
+    when = f"{day}T12:00:00+00:00"
+    _git(origin, "add", "-A")
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message], cwd=origin, check=True,
+                   capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+
+
+def _dated_origin(tmp_path, allow_filter: bool = True) -> Path:
+    """A repository whose items changed on different days, on a forge with or without partial clones."""
+    origin = tmp_path / "origin"
+    _w(origin, "skills/old/SKILL.md", "---\nname: old\ndescription: An old skill.\n---\n")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it.\n")
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "uploadpack.allowFilter", "true" if allow_filter else "false")
+    _commit(origin, "2026-01-01")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it twice.\n")
+    _commit(origin, "2026-02-01")
+    _w(origin, "skills/old/notes.txt", "a file of the skill\n")
+    _commit(origin, "2026-03-01")
+    _w(origin, "LICENSE", "text\n")
+    _commit(origin, "2026-04-01")
+    return origin
+
+
+def _days(origin: Path, cache: Path, notes: list[str] | None = None) -> dict[str, str | None]:
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    rows, _ = runmod.index_repo(repo, cache, notes=notes)
+    return {r["path"]: r["last_commit"] and r["last_commit"][:10] for r in rows}
+
+
+def test_last_commit_is_the_date_of_the_item_not_of_the_repository(tmp_path):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+    _git(origin, "checkout", "-qb", "work")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    _git(origin, "checkout", "-q", "main")
+    when = "2026-06-01T12:00:00+00:00"
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "merge", "-q", "--no-ff", "-m", "m", "work"], cwd=origin,
+                   check=True, capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+    # a merged change counts from the day it reached the default branch
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-06-01"}
+
+
+def test_an_item_older_than_the_history_we_keep_has_no_date(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkoutmod, "HISTORY_DEPTH", 3)  # April, March and February; February is where it is cut off
+    assert _days(_dated_origin(tmp_path), tmp_path / "cache") == {"skills/old": "2026-03-01", "scripts/run.sh": None}
+
+
+def test_a_forge_without_partial_clones_dates_only_what_changes_from_now_on(tmp_path):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": None}
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2026-05-01"}
+
+
+def test_a_damaged_history_is_fetched_again_and_a_failing_one_costs_only_the_dates(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    _days(origin, cache)
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    (history / "config").write_text("[damaged\n")
+    assert _days(origin, cache)["scripts/run.sh"] == "2026-02-01"
+
+    def broken(*_):
+        raise RuntimeError("git fetch failed: no")
+
+    monkeypatch.setattr(checkoutmod, "_fetch_history", broken)
+    notes: list[str] = []
+    assert _days(origin, cache, notes) == {"skills/old": None, "scripts/run.sh": None}
+    assert notes == ["git.example/team/tools: no change dates: git fetch failed: no"]
+
+
+def test_a_history_stopped_halfway_is_made_again(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    run = checkoutmod._run
+
+    def stopped(args, *rest):
+        if str(checkoutmod.HISTORY_DEPTH) in args:
+            raise KeyboardInterrupt
+        return run(args, *rest)
+
+    monkeypatch.setattr(checkoutmod, "_run", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        _days(origin, cache)
+    monkeypatch.undo()
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+
+
+def test_a_history_already_left_halfway_is_made_again(tmp_path):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    history.mkdir(parents=True)
+    _git(history, "init", "-q", "--bare")
+    _git(history, "config", "remote.origin.url", f"file://{origin}")
+    _git(history, "fetch", "-q", "--filter=blob:none", "--depth", "1", "origin", "+refs/heads/main:refs/commonbook/head")
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+
+
+@pytest.mark.parametrize("change", ["a rewritten head", "a merge of an old branch"])
+def test_a_forge_without_partial_clones_never_sends_what_came_before_the_first_sync(tmp_path, change):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    _days(origin, cache)
+    if change == "a rewritten head":
+        _git(origin, "reset", "-q", "--soft", "HEAD~1")
+        _commit(origin, "2026-05-01")
+    else:
+        _git(origin, "checkout", "-qb", "work", "HEAD~2")
+        _w(origin, "docs.txt", "text\n")
+        _commit(origin, "2026-05-01")
+        _git(origin, "checkout", "-q", "main")
+        _git(origin, "-c", "user.email=t@t", "-c", "user.name=t", "merge", "-q", "--no-ff", "-m", "m", "work")
+    _days(origin, cache)
+    first = subprocess.run(["git", "rev-list", "--max-parents=0", "main"], cwd=origin, check=True, capture_output=True,
+                           text=True).stdout.strip()
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    assert subprocess.run(["git", "cat-file", "-e", first], cwd=history, capture_output=True,
+                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode != 0
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2027-06-01")
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2027-06-01"}
+
+
+def test_a_failed_fetch_keeps_the_history_we_have(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    _days(origin, cache)
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    _days(origin, cache)
+    run = checkoutmod._run
+
+    def down(args, *rest):
+        if "--filter=blob:none" in args:
+            raise RuntimeError("git fetch failed: no")
+        return run(args, *rest)
+
+    monkeypatch.setattr(checkoutmod, "_run", down)
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": None}
+    monkeypatch.undo()
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2026-05-01"}
+
+
+def test_a_skill_at_the_top_is_dated_by_its_own_files(tmp_path):
+    origin = tmp_path / "origin"
+    _w(origin, "SKILL.md", "---\nname: top\ndescription: The top skill.\n---\n")
+    _w(origin, "Readme.md", "# Top\n\nText.\n")
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    _commit(origin, "2026-01-01")
+    _w(origin, "Readme.md", "# Top\n\nMore text.\n")
+    _commit(origin, "2026-02-01")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it.\n")
+    _commit(origin, "2026-03-01")
+    assert _days(origin, tmp_path / "cache") == {".": "2026-02-01", "scripts/run.sh": "2026-03-01"}
 
 
 def test_hidden_leftovers_skipped_and_usage_fallback(tmp_path):

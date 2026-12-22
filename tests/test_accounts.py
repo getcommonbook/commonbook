@@ -43,6 +43,7 @@ class FakeAccountStore:
         self.grants: dict[tuple[int, str], tuple] = {}  # (person, role) -> (who, at)
         self.tokens: dict[int, dict] = {}
         self.env_usage: dict[str, str] = {}
+        self.hooks: dict[str, dict] = {}
         self.entries: list[dict] = []
         self.touches: list[tuple[dict, dict]] = []
         self.snapshots = 0
@@ -122,6 +123,14 @@ class FakeAccountStore:
                  "last_used_at": t["last_used_at"], "revoked_at": t["revoked_at"], "revoked_by": self._who(t["revoked_by"])}
                 for i, t in sorted(self.tokens.items(), key=lambda kv: (kv[1]["revoked_at"] is not None, -kv[0]))]
         return rows, dict(self.env_usage)
+
+    def record_hook_version(self, agent, hook):
+        self._up()
+        self.hooks[agent] = {"hook": hook, "seen_at": _now()}
+
+    def hook_versions(self):
+        self._up()
+        return {agent: dict(seen) for agent, seen in self.hooks.items()}
 
     def record_sign_in(self, issuer, subject, name, email, email_verified, idp_admin):
         self._up()
@@ -355,13 +364,13 @@ def test_create_list_use_and_revoke(gitea, store, caplog):
         assert listed.status_code == 200 and raw not in listed.text and srv.hash_token(raw) not in listed.text
         rows = {t["name"]: t for t in listed.json()["tokens"]}
         assert rows["alice"] == {"name": "alice", "source": "environment", "defined_in": srv.TOKENS_ENV, "admin": True,
-                                 "last_used_at": rows["alice"]["last_used_at"]}
+                                 "last_used_at": rows["alice"]["last_used_at"], "hook": None}
         assert rows["alice"]["last_used_at"] is not None  # this very request, noted in memory
         assert rows["bob"]["admin"] is False and rows["bob"]["last_used_at"] is None
         assert rows["ci-bot"]["source"] == "database" and rows["ci-bot"]["created_by"] == "token alice"
         assert rows["ci-bot"]["revoked_at"] is None and rows["ci-bot"]["ignored"] is False
         assert set(rows["ci-bot"]) == {"id", "name", "source", "created_at", "created_by", "last_used_at", "revoked_at",
-                                       "revoked_by", "admin", "ignored"}
+                                       "revoked_by", "admin", "ignored", "hook"}
 
         r = client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE))
         assert r.status_code == 200 and r.json() == {"ok": True}
@@ -375,6 +384,29 @@ def test_create_list_use_and_revoke(gitea, store, caplog):
     assert raw not in log and srv.hash_token(raw) not in log
     assert f"admin=alice via=token created token name=ci-bot id={made['id']}" in log
     assert f"admin=alice via=token revoked token name=ci-bot id={made['id']}" in log
+
+
+def test_the_token_list_shows_which_hook_each_token_runs(gitea, store):
+    client, _ = _setup(gitea, store)
+
+    def hooks():
+        return {t["name"]: t["hook"] for t in client.get(acc.TOKENS_PATH, headers=_as(ALICE)).json()["tokens"]}
+
+    with client:
+        made = _create(client, "ci-bot").json()
+        assert hooks() == {"alice": None, "bob": None, "ci-bot": None}
+        for agent, hook in (("alice", acc.SHIPPED_HOOK), ("bob", None), ("ci-bot", "0123456789ab")):
+            store.record_hook_version(agent, hook)
+        seen = hooks()
+        assert (seen["alice"]["id"], seen["alice"]["current"]) == (acc.SHIPPED_HOOK, True)
+        assert (seen["bob"]["id"], seen["bob"]["current"]) == (None, False)  # a hook that sends no version
+        assert (seen["ci-bot"]["id"], seen["ci-bot"]["current"]) == ("0123456789ab", False)
+        assert seen["ci-bot"]["seen_at"] == store.hooks["ci-bot"]["seen_at"]
+
+        client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE))
+        _create(client, "ci-bot")  # the new token of that name has not been used with any hook
+        rows = [t for t in client.get(acc.TOKENS_PATH, headers=_as(ALICE)).json()["tokens"] if t["name"] == "ci-bot"]
+        assert [(t["revoked_at"] is None, bool(t["hook"])) for t in rows] == [(True, False), (False, True)]
 
 
 def test_the_raw_token_is_in_exactly_one_response(gitea, store, idp):
@@ -452,7 +484,8 @@ def test_environment_tokens_work_while_the_database_is_down(gitea, store, clock)
         assert client.get(srv.ADMIN_API, headers=_as(BOB)).status_code == 403
         assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 403  # the copy is still young
         clock[0] += acc.STALE_SECONDS
-        assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 401  # too old to use: refused
+        r = client.get(srv.ADMIN_API, headers=_as(raw))  # too old to use: refused, and the agent keeps its token
+        assert r.status_code == 503 and r.headers["retry-after"] == "10" and "www-authenticate" not in r.headers
         assert client.get(srv.ADMIN_API, headers=_as(ALICE)).status_code == 200
         listed = client.get(acc.TOKENS_PATH, headers=_as(ALICE))
         assert listed.status_code == 200 and listed.json()["database"] is False
@@ -489,7 +522,54 @@ def test_a_revocation_holds_here_even_when_the_next_read_fails(gitea, store, clo
         assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 403
         assert client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE)).status_code == 200
         store.down = True
+        assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 503  # not in the copy: refused
+        store.down = False
+        clock[0] += acc.CACHE_SECONDS
         assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 401
+
+
+def test_a_database_token_is_told_to_come_back_after_a_restart_without_a_database(gitea, store, clock):
+    first, _ = _setup(gitea, store)
+    with first:
+        raw = _create(first, "ci-bot").json()["token"]
+    store.down = True
+    restarted, _ = _setup(gitea, store)  # no copy of the tokens yet
+    with restarted:
+        for method, path in (("POST", srv.MCP_PATH), ("POST", srv.HINT_PATH), ("GET", srv.ADMIN_API)):
+            for token in (raw, "unknown-token-0123456789abcdef0123456789"):  # nobody can tell the two apart now
+                r = restarted.request(method, path, headers=_as(token), json={} if method == "POST" else None)
+                assert r.status_code == 503 and r.headers["retry-after"] == "10", (path, r.text)
+                assert r.json() == {"error": acc.UNAVAILABLE}
+            assert restarted.request(method, path).status_code == 401  # no token at all: nothing to check
+        store.down = False
+        clock[0] += acc.CACHE_SECONDS
+        assert restarted.get(srv.ADMIN_API, headers=_as(raw)).status_code == 403
+        assert restarted.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 401
+
+
+def test_a_new_token_is_not_called_unknown_before_the_copy_is_read_again(gitea, store, clock):
+    client, _ = _setup(gitea, store)
+    with client:
+        client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789"))  # a copy without the token
+        raw = _create(client, "ci-bot").json()["token"]
+        store.down = True
+        assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 503
+
+
+def test_a_role_session_that_cannot_be_checked_is_503_and_can_still_sign_out(gitea, store, idp, clock):
+    client, _ = _setup(gitea, store, idp)
+    with client:
+        assert _sign_in(client, idp, USER).status_code == 403
+        store.roles[next(iter(store.people))] = {"admin"}
+        clock[0] += acc.CACHE_SECONDS
+        assert _sign_in(client, idp, USER).status_code == 303 and client.get(oidc.ME_PATH).status_code == 200
+        store.down = True
+        clock[0] += acc.STALE_SECONDS
+        for path in (oidc.ME_PATH, srv.ADMIN_API, acc.PEOPLE_PATH):
+            r = client.get(path)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10" and "Uma" not in r.text, path
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).status_code == 200  # a token needs no session
+        assert client.post(oidc.LOGOUT_PATH, headers=PAGE).status_code == 204
 
 
 def test_the_copy_is_read_once_per_cache_time_not_per_request(gitea, store, clock):
@@ -515,7 +595,7 @@ def test_a_failed_read_is_not_retried_on_every_request(gitea, store, clock):
         real = store.account_snapshot
         store.account_snapshot = lambda issuer: (calls.append(1), real(issuer))[1]
         for _ in range(10):
-            assert client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 401
+            assert client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 503
         assert len(calls) == 1
         clock[0] += acc.CACHE_SECONDS
         client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789"))
@@ -674,7 +754,11 @@ def test_sign_in_works_while_the_database_is_down(gitea, store, idp, caplog):
     with client:
         store.down = True
         assert _sign_in(client, idp, ADMIN).status_code == 303  # a group administrator still signs in
-        assert _sign_in(client, idp, USER).status_code == 403
+        client.cookies.clear()
+        for _ in range(oidc.SUBJECT_SIGN_INS_MAX + 2):  # whether a role makes them one is unknown; no lockout for it
+            r = _sign_in(client, idp, USER)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10" and "not a Commonbook" not in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
     assert store.people == {} and "could not record a sign-in" in _log(caplog)
 
 

@@ -58,8 +58,8 @@ and the answer says why. The full list of path and character rules is in the
 [MCP reference](../../reference/mcp/#path-and-character-rules).
 
 1. The `SKILL.md` may hold no invisible, bidi or control characters, and it must start with a frontmatter block
-   that has a `name` and a `description` of at least 20 characters. The name becomes the skill's folder name (lower
-   case letters, digits and single dashes, at most 64 characters).
+   with a `name` and a `description` that the index can read, so the skill gets the name the administrator sees (see
+   [Frontmatter](../../reference/mcp/#frontmatter)). The name becomes the skill's folder name.
 2. A skill of that name must not be in the index yet. If it is, the answer gives its link, so the user can extend
    that one with its owner instead, or propose [a new version](#a-new-version-of-a-shared-skill) of a shared skill. There is no such lookup for MCP servers.
 3. A caller can make 5 proposals per hour. A text that is refused before it is stored does not use up one of the
@@ -68,7 +68,8 @@ and the answer says why. The full list of path and character rules is in the
    65536 characters each and 524288 characters in total, paths that stay inside the skill folder, and no file or
    folder with a name the indexer would read as an entry of its own (such as a second `SKILL.md` or a `README.md` in
    a subfolder). The answer names the path and the line, never the content.
-5. The pattern check must find no secrets or private details. It looks for private keys, access tokens, JSON
+5. The pattern check must find no secrets or private details. It looks for private keys, access tokens (also those of
+   Google and npm, and Slack webhook addresses), JSON
    web tokens, authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`,
    `token` or `api_key`, e-mail addresses, private IP addresses and home folder paths, in `SKILL.md`, in every other
    file and in every path. The answer names the file, the line and the kind of finding (at most 20), for example
@@ -81,6 +82,10 @@ and the answer says why. The full list of path and character rules is in the
 
 A proposal is one commit with all its files on a new branch, made with Gitea's "Modify multiple files in a
 repository" call, plus one pull request.
+
+A value after `password`, `secret`, `token` or `api_key` that has a digit and a letter is refused when in doubt. A path
+(`./secrets/password-v2.txt`), a web address or code (`settings.openai_v1_key`) made of readable words passes. A refused
+line that holds no secret has to be written differently, for example with `<your token>` as the value.
 
 The pattern check has limits. It does not know a host name, a person or a customer, so it cannot catch them. That is
 why the agent is told to remove them first and to show the user the text, and why the administrator reads the
@@ -182,7 +187,7 @@ the commit you read. If the name has meanwhile become part of the shared list, t
 that proposal. The same goes for a new version when the shared skill itself changed after it was proposed: reject it and
 have it proposed again.
 
-Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
+Only a real proposal can be approved: an open pull request from a share branch of the shared repository itself (not a
 fork) into its default branch whose head commit adds new files inside the proposal's own folder and nothing else
 (no file changed, renamed or deleted anywhere; a new version, on a `share-update/` branch, may change and delete files
 in the folder of its own skill), with its `SKILL.md` among them, at most 51 files for a skill and only
@@ -196,8 +201,11 @@ it can describe an older commit. The head commit must have one parent, the pull 
 the default branch the proposal was made from). The server compares the git trees of the two commits: the top of the
 repository may differ only in `skills/` (or `mcps/`), and that folder only in the folder of the proposal, which
 it then lists in full. The calls it makes for this are in the
-[MCP reference](../../reference/mcp/#admin-page). Any other pull request in that repository is not listed and
-cannot be approved or rejected through Commonbook.
+[MCP reference](../../reference/mcp/#admin-page).
+
+A proposal that is not like that, usually because somebody changed its branch on the forge, is listed as "Cannot be
+shown", without its text and without Approve. It keeps its name taken: nobody can propose that name until you choose
+Reject, or repair the branch on the forge. Pull requests from other branches or from a fork are not listed.
 
 Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
 `get_skill` at once, and `find_existing` finds it after the next index run. The skill's folder is one entry in the
@@ -211,7 +219,8 @@ proposal handled before Commonbook recorded that, or on the forge itself. A revi
 it was signed with.
 
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
-open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
+open the forge for this. When the forge is slow to answer an approval, the page looks for some seconds whether it went
+through before it says anything. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
 or the bot account may not merge in that repository: see the setup below.
 
 ## How another agent gets the skill
@@ -420,7 +429,8 @@ The session cookie is `__Host-commonbook-admin`: `HttpOnly`, `Secure`, `SameSite
 user's subject (`sub`), a display name and the expiry, signed with a key derived from the client secret; nothing in it
 is secret, and Commonbook keeps no list of sessions. So:
 
-- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser.
+- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser and the
+  [portal](../portal/)'s cookie with it.
 - **A session cannot be ended earlier from the server.** Removing someone from an administrator group takes effect
   at their next sign-in, so at the latest after `COMMONBOOK_OIDC_SESSION_SECONDS`. To end every session at once,
   give Commonbook a new client secret. Keep the lifetime short. The exception is a session that rests on a role given
@@ -451,6 +461,21 @@ proposals: an administrator's token or an administrator's session.
 Every token is listed with its name, where it is defined, when and by whom it was made, when it was last used, and
 whether it was revoked. A token or its hash is never shown.
 
+#### Which hook each agent runs
+
+The column **Claude Code hook** says which version of the [hook](../claude-code/#what-the-hook-does) last asked the server
+for a hint with that token, and when:
+
+| Text | Meaning |
+|---|---|
+| Up to date | the same hook as the one in this release of the server |
+| Another version than this server ships | an older or a newer one, or one that somebody changed |
+| An older version, which does not say which it is | a hook from 0.2.0 or before, or another client that uses `/hint` |
+| Not seen | no hint was asked for with this token since the server keeps this |
+
+Run `integrations/claude-code/install.sh` of this release again on the agent's machine to bring it up to date. When
+several machines use one token, you see the one that asked last.
+
 There are two kinds, and a name can be in only one of the two places:
 
 - **Tokens from the environment** (`COMMONBOOK_MCP_TOKENS`, `COMMONBOOK_MCP_TOKEN`) work as before and are read-only
@@ -474,8 +499,9 @@ without tokens does not check them. At most 500 tokens made on the page can be a
 
 How fast a change takes effect: each server process keeps a copy of the active database tokens and reads it again
 when it is older than 5 seconds. A revocation takes effect at once in the process that handled it, and within 5
-seconds in the others. When a process cannot read the database for 30 seconds, it refuses every database token until
-it can again; environment tokens are not affected. "Last used" is written about once a minute, not on every request.
+seconds in the others. When a process cannot read the database for 30 seconds, it answers every database token with 503
+until it can again; environment tokens are not affected. See
+[When the database is down](../production/#when-the-database-is-down). "Last used" is written about once a minute, not on every request.
 
 The command-line way still works and is the only way for environment tokens:
 `commonbook-mcp --hash-token` turns a token into the hash for `COMMONBOOK_MCP_TOKENS`.
@@ -555,8 +581,7 @@ returns up to 500.
   a `SKILL.md` that is not text.
 - **`--bundle` checks the files, not the whole proposal.** With the Claude Code hook,
   `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the frontmatter
-  (`---` at the start and the end, a `name` that gives a folder name of 1 to 64 letters, digits and dashes, a
-  `description` of at least 20 characters), and says why a skill fails them; see
+  (all but whether it is [valid YAML](../../reference/mcp/#frontmatter)), and says why a skill fails them; see
   [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and
   private details, whether the name is already indexed, waiting or stored, and the hourly limit. A skill that passes
   `--bundle` can still be refused.
@@ -577,5 +602,4 @@ returns up to 500.
   server log.
 - The admin page reads every open proposal's trees and files each time it loads, so many waiting proposals make it
   slow.
-- A proposal with a file the server can no longer read is left off the admin page. Reject it on the forge.
 - File names that Windows does not allow (`CON`, `aux.md`, a name that ends in a dot) are not refused.
