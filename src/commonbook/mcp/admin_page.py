@@ -135,6 +135,9 @@ main:focus{outline:none}
 .proposal .summary{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block:var(--s2) var(--s3)}
 .proposal .summary .hint{margin:0;line-height:1.4}
 .proposal pre.raw{max-block-size:22rem;margin:0}
+.proposal details.file{margin-block-start:var(--s4)}
+.proposal details.file>summary{cursor:pointer;margin-block-end:var(--s2)}
+.proposal details.file>summary h4{display:inline;margin:0;font-family:var(--mono)}
 .proposal ul{padding-inline-start:1.25rem}
 .actions{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-block:var(--s4) 0}
 td .actions{margin:0}
@@ -599,6 +602,20 @@ dialog .actions{margin-block-start:var(--s5)}
     pre.tabIndex = 0;
     pre.setAttribute("aria-label", file + " text of " + name);
     card.appendChild(pre);
+    // The other files of the skill folder: approving merges them too, so each is shown, open, under its path.
+    (proposal.files || []).forEach(function (extra, i) {
+      var details = make("details", "file");
+      details.open = true;
+      var summary = make("summary", "");
+      summary.appendChild(make("h4", "", extra.path));
+      details.appendChild(summary);
+      var text = make("pre", "raw", extra.text);
+      text.id = "proposal-" + String(proposal.id) + "-file-" + String(i);
+      text.tabIndex = 0;
+      text.setAttribute("aria-label", extra.path + " text of " + name);
+      details.appendChild(text);
+      card.appendChild(details);
+    });
 
     var actions = make("div", "actions");
     var approve = actionButton("Approve", "btn", name);
@@ -670,9 +687,16 @@ dialog .actions{margin-block-start:var(--s5)}
     setCount("proposals", n);
   }
 
+  function validFile(file) {
+    return file && typeof file === "object" && typeof file.path === "string" && file.path !== "" &&
+      typeof file.text === "string";
+  }
+
+  // A proposal this page can show in full; one with a malformed file list is left out, never shown in part.
   function validProposal(item) {
     return item && typeof item === "object" && item.id !== undefined && item.id !== null &&
-      typeof item.name === "string" && typeof item.skill_md === "string";
+      typeof item.name === "string" && typeof item.skill_md === "string" &&
+      (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile)));
   }
 
   var loadSerial = 0;

@@ -2,12 +2,13 @@
 """Propose a skill for the organisation's shared skills repository, as a pull request.
 
 The administrator sets this up once on the server (COMMONBOOK_SHARE_URL, COMMONBOOK_SHARE_REPO and
-COMMONBOOK_SHARE_TOKEN); a user needs no repository, token or git. A proposal is one SKILL.md on a new branch plus
-a pull request, so nothing reaches the index until somebody with rights on that repository merges it: the merge is
-the approval, and the indexer picks the skill up afterwards like any other file in git.
+COMMONBOOK_SHARE_TOKEN); a user needs no repository, token or git. A proposal is one commit on a new branch with the
+SKILL.md and the other text files of the skill's folder, plus a pull request, so nothing reaches the index until
+somebody with rights on that repository merges it: the merge is the approval, and the indexer picks the skill up
+afterwards like any other file in git.
 
-Before anything is sent, the text is checked for secrets and for private details (see find_private). The check
-names the line and the kind of finding, never the value. The proposal does not record who sent it.
+Before anything is sent, every text is checked for secrets and for private details (see find_private). The check
+names the file, the line and the kind of finding, never the value. The proposal does not record who sent it.
 
 Standard library only. Gitea is the only forge for now. The token is sent as a header, never put in a URL or a
 log line, and error text from the forge is not passed on.
@@ -37,6 +38,12 @@ TOKEN_ENV = "COMMONBOOK_SHARE_TOKEN"  # a token that may write to that one repos
 ALLOW_HTTP_ENV = "COMMONBOOK_SHARE_ALLOW_HTTP"  # "true": allow plain http (the token is then readable on the wire)
 
 SKILL_MD_MAX = 64 * 1024  # characters
+# A skill may bring more text files from its folder (scripts, references, templates). Limits in characters:
+FILES_MAX = 50  # extra files besides SKILL.md
+FILE_MAX = 64 * 1024  # one extra file
+TOTAL_MAX = 512 * 1024  # SKILL.md and every extra file together
+PATH_MAX = 200  # one path inside the skill folder
+DEPTH_MAX = 5  # folders and the file name together: "a/b/c/d/e.md" is the deepest path
 SLUG_MAX = 64
 DESCRIPTION_MIN = 20
 TIMEOUT_SECONDS = 20
@@ -44,6 +51,7 @@ ANSWER_MAX = 1024 * 1024  # bytes read of one answer of the forge
 # What can be shared: kind -> (folder in the shared repository, file name, branch prefix of a proposal).
 SHARED = {"skill": ("skills", "SKILL.md", "share"), "mcp": ("mcps", "MCP.md", "share-mcp")}
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")  # no leading dot, so no hidden file and no ".."
 _SLUG_DROP = re.compile(r"[^a-z0-9]+")
 
 
@@ -163,18 +171,162 @@ def find_private(text: str) -> list[str]:
     cannot know a host name, a person or a customer. The person who merges the proposal still reads it."""
     found: list[str] = []
     for number, line in enumerate(text.splitlines(), 1):
-        for kind, pattern, test in _FINDINGS:
-            if any(test is None or test(m) for m in pattern.finditer(line)):  # type: ignore[operator]
-                found.append(f"line {number}: {kind}")  # one finding per line: the first, most serious kind
-                if len(found) >= FINDINGS_MAX:
-                    return found
-                break
+        kind = _finding(line)
+        if kind:
+            found.append(f"line {number}: {kind}")
+            if len(found) >= FINDINGS_MAX:
+                return found
     return found
 
 
-def _call(target: Target, method: str, path: str, body: dict | None = None, kind: type = dict):  # type: ignore[no-untyped-def]
-    """One call to the forge's API for the shared repository; the JSON answer must be a `kind` (dict or list). An
-    empty answer (204) counts as an empty `kind`."""
+def _finding(line: str) -> str | None:
+    """The first, most serious kind of finding in one line, or None."""
+    for kind, pattern, test in _FINDINGS:
+        if any(test is None or test(m) for m in pattern.finditer(line)):  # type: ignore[operator]
+            return kind
+    return None
+
+
+def _redacted(path: str) -> tuple[str, str | None]:
+    """A path as findings name it, and the kind of finding in the path itself (None for none). A part of the path
+    that is a finding is replaced by "***", so a message never carries the value."""
+    kind = _finding(path)
+    for _, pattern, test in _FINDINGS if kind else ():
+        path = pattern.sub(lambda m: "***" if test is None or test(m) else m.group(0), path)  # type: ignore[operator]
+    return path, kind
+
+
+def _shown(path: object) -> str:
+    """A path as a refusal names it: quoted, cut short, control characters escaped. Never the content."""
+    return json.dumps(_redacted(str(path)[:PATH_MAX + 1])[0])  # a secret in a path is never repeated, whatever the refusal
+
+
+# File names the indexer reads as an index entry of their own (indexer/detect.py): a SKILL.md or MCP.md anywhere,
+# a package.json or pyproject.toml (an MCP server when it depends on an MCP SDK), and a README.md below the top of
+# the folder (a document; the one at the top belongs to the skill). Inside a proposal they would add an entry with a
+# name and description of its own to the index, so no part of a path may have one of these names, in any case.
+MARKER_NAMES = ("skill.md", "mcp.md", "package.json", "pyproject.toml")
+NESTED_MARKER_NAMES = ("readme.md",)
+# Characters a reader does not see or that turn text around: zero-width and direction marks, bidi embeddings,
+# overrides and isolates, the Unicode line and paragraph separators, a byte order mark past the first character,
+# and C0/C1 control characters other than tab, line feed and carriage return.
+_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+_SURROGATE = re.compile("[\ud800-\udfff]")  # a lone surrogate: no UTF-8 for it
+
+
+def _line(text: str, at: int) -> int:
+    return text.count("\n", 0, at) + 1
+
+
+def check_text(where: str, text: str) -> None:
+    """Refuse a text that holds a NUL, a lone surrogate or a hidden character (_HIDDEN). `where` names the file; the
+    refusal names it and the line, never the content."""
+    if "\0" in text:
+        raise ShareError(f"{where} holds a NUL character; only text files can be shared")
+    m = _SURROGATE.search(text)
+    if m:
+        raise ShareError(f"{where} line {_line(text, m.start())} is not valid Unicode text (a lone surrogate)")
+    m = _HIDDEN.search(text, 1 if text.startswith("\ufeff") else 0)
+    if m:
+        raise ShareError(f"{where} line {_line(text, m.start())} holds an invisible, bidi or control character; "
+                         "remove it")
+
+
+def check_path(path: object, main: str = "SKILL.md") -> list[str]:
+    """The parts of one path of an extra file, after the checks every path must pass on its own: relative, POSIX,
+    inside the skill folder, safe characters, not too long or deep, not `main` itself and no name the indexer reads
+    as an entry of its own (MARKER_NAMES, NESTED_MARKER_NAMES). Raises ShareError that names the path."""
+    if not isinstance(path, str):
+        raise ShareError("files must map a path to the text of that file")
+    where = _shown(path)
+    if not path or len(path) > PATH_MAX:
+        raise ShareError(f"the path {where} must be 1 to {PATH_MAX} characters")
+    if "\\" in path or "\0" in path:
+        raise ShareError(f"the path {where} must use / between folders, with no backslash or NUL")
+    if path.startswith("/"):
+        raise ShareError(f"the path {where} must be relative to the skill folder, not absolute")
+    segments = path.split("/")
+    if len(segments) > DEPTH_MAX:
+        raise ShareError(f"the path {where} is deeper than {DEPTH_MAX} levels")
+    for segment in segments:
+        if not segment:
+            raise ShareError(f"the path {where} has an empty part (// or a / at the end)")
+        if segment == "..":
+            raise ShareError(f"the path {where} goes up with ..; it must stay inside the skill folder")
+        if segment.startswith("."):
+            raise ShareError(f"the path {where} has a hidden part (a name that starts with a dot)")
+        if not _SEGMENT.fullmatch(segment):
+            raise ShareError(f"the path {where} may only use letters, digits, '.', '_' and '-' in each part, "
+                             "starting with a letter or digit, at most 100 characters a part")
+    if path.lower() == main.lower():
+        raise ShareError(f"the path {where} is {main} itself: pass that text as the main text, not in files")
+    for segment in segments:
+        if segment.lower() in MARKER_NAMES:
+            raise ShareError(f"the path {where} has a part named {segment}: the index would read it as an entry "
+                             "of its own; rename it")
+    if len(segments) > 1 and segments[-1].lower() in NESTED_MARKER_NAMES:
+        raise ShareError(f"the path {where} is a README.md in a subfolder: the index would read it as a document "
+                         "of its own; rename it or move it to the top of the skill folder")
+    return segments
+
+
+def check_files(skill_md: str, files: Mapping[str, str] | None, main: str = "SKILL.md") -> list[tuple[str, str]]:
+    """The extra files of a skill as (path, text), sorted by path, after the checks of their shape: count, size,
+    paths (check_path, and no two that differ only in case or are a file and a folder at once) and every text,
+    `main` included (check_text). `main` is the file name of the main text, which no extra file may take. Raises
+    ShareError that names the path and the line, never the content."""
+    if len(skill_md) > SKILL_MD_MAX:
+        raise ShareError(f"{main} is longer than {SKILL_MD_MAX} characters")
+    check_text(main, skill_md)
+    if not files:
+        return []
+    if not isinstance(files, Mapping):
+        raise ShareError("files must map a path to the text of that file")
+    if len(files) > FILES_MAX:
+        raise ShareError(f"at most {FILES_MAX} files besides {main}")
+    total = len(skill_md)
+    seen: dict[str, str] = {}  # lower case path -> path, for duplicates that differ only in case
+    folders: set[str] = set()  # lower case folders the paths go through
+    for path, text in files.items():
+        segments = check_path(path, main)
+        if not isinstance(text, str):
+            raise ShareError("files must map a path to the text of that file")
+        where = _shown(path)
+        lower = path.lower()
+        if lower in seen:
+            raise ShareError(f"the paths {_shown(seen[lower])} and {where} differ only in upper and lower case")
+        seen[lower] = path
+        folders.update("/".join(segments[:i]).lower() for i in range(1, len(segments)))
+        if len(text) > FILE_MAX:
+            raise ShareError(f"the file {where} is longer than {FILE_MAX} characters")
+        check_text(f"the file {where}", text)
+        total += len(text)
+    clash = sorted(folders & seen.keys())
+    if clash:
+        raise ShareError(f"the path {_shown(seen[clash[0]])} is both a file and a folder")
+    if total > TOTAL_MAX:
+        raise ShareError(f"{main} and its files are longer than {TOTAL_MAX} characters together")
+    return sorted(files.items())
+
+
+def findings(skill_md: str, files: list[tuple[str, str]] | None = None, main: str = "SKILL.md") -> list[str]:
+    """find_private over the main text and every extra file, as "<path> line N: kind", and over every path of an
+    extra file, as "path of <path>: kind" with the matched part left out; at most FINDINGS_MAX."""
+    found: list[str] = []
+    for path, text in [(main, skill_md), *(files or [])]:
+        shown, kind = _redacted(path)
+        if kind:
+            found.append(f"path of {shown}: {kind}")
+        found.extend(f"{shown} {finding}" for finding in find_private(text))
+        if len(found) >= FINDINGS_MAX:
+            return found[:FINDINGS_MAX]
+    return found
+
+
+def _call(target: Target, method: str, path: str, body: dict | None = None,  # type: ignore[no-untyped-def]
+          kind: type | tuple[type, ...] = dict):
+    """One call to the forge's API for the shared repository; the JSON answer must be a `kind` (dict or list, or a
+    tuple of both). An empty answer (204) counts as an empty `kind` (the first of a tuple)."""
     url = f"{target.base_url}/api/v1/repos/{target.repo}{path}"
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={
@@ -182,7 +334,7 @@ def _call(target: Target, method: str, path: str, body: dict | None = None, kind
         "Authorization": f"token {target.token}"})
     with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
         raw = r.read(ANSWER_MAX)
-    answer = json.loads(raw) if raw.strip() else kind()
+    answer = json.loads(raw) if raw.strip() else (kind[0] if isinstance(kind, tuple) else kind)()
     if not isinstance(answer, kind):
         raise ValueError("unexpected answer")
     return answer
@@ -191,37 +343,43 @@ def _call(target: Target, method: str, path: str, body: dict | None = None, kind
 BODY = (
     "Proposed through Commonbook (`share_skill`). The sender is not recorded here.\n\n"
     "Commonbook checked the text for secrets and private details by pattern; that check cannot know a host name, "
-    "a person or a customer, so read the file before you merge. After the merge agents read this text as "
+    "a person or a customer, so read every file before you merge. After the merge agents read these texts as "
     "instructions: check that it only does what its description says. Merging is the approval: after the next index run "
     "every agent of the organisation can find this skill.\n"
 )
 
 
-def propose(target: Target, skill_md: str, kind: str = "skill") -> dict[str, str]:
-    """Put one SKILL.md (kind "skill") or MCP.md (kind "mcp") on a new branch of the shared repository and open a
-    pull request for it. Returns the folder name, the link and the number of the pull request. Raises ShareError
-    with a message for the caller."""
+def propose(target: Target, skill_md: str, kind: str = "skill",
+            files: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Put one SKILL.md (kind "skill") or MCP.md (kind "mcp"), and for a skill its extra text files (path in the
+    skill folder -> text), in one commit on a new branch of the shared repository and open a pull request for it.
+    Returns the folder name, the link and the number of the pull request. Raises ShareError with a message for the
+    caller."""
     folder, file, prefix = SHARED[kind]
-    if len(skill_md) > SKILL_MD_MAX:
-        raise ShareError(f"{file} is longer than {SKILL_MD_MAX} characters")
+    if files and kind != "skill":
+        raise ShareError(f"only a skill can bring more files; an {file} is one text")
+    extra = check_files(skill_md, files, file)
     name = slug(frontmatter(skill_md, file)["name"])
-    found = find_private(skill_md)
+    found = findings(skill_md, extra, file)
     if found:
         raise ShareError("not sent: remove or replace these first, then try again: " + "; ".join(found))
-    path = f"/contents/{folder}/{name}/{file}"
     branch = f"{prefix}/{name}-{secrets.token_hex(4)}"
     label = "skill" if kind == "skill" else "MCP server"
+    # Gitea's change-files call (POST /contents): every file in one commit on the new branch, made from `branch`.
+    operations = [{"operation": "create", "path": f"{folder}/{name}/{path}",
+                   "content": base64.b64encode(text.encode()).decode()} for path, text in [(file, skill_md), *extra]]
     try:
         base = _default_branch(target)
         waiting = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
         if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in waiting):
             raise ShareError(f"a {label} named {name} is already waiting for approval", 409)
         try:
-            _call(target, "POST", path, {
-                "content": base64.b64encode(skill_md.encode()).decode(), "message": f"Share {label}: {name}",
-                "branch": base, "new_branch": branch})
+            _call(target, "POST", "/contents", {"branch": base, "new_branch": branch,
+                                                "message": f"Share {label}: {name}", "files": operations})
         except urllib.error.HTTPError as e:
-            if e.code == 422:  # Gitea: the file is already there
+            # Gitea answers 422 for a file that is already there, but also for a branch that exists or a path it
+            # refuses; only a folder of this name on the default branch is "already there".
+            if e.code == 422 and _exists(target, f"{folder}/{name}", base):
                 raise ShareError(f"a {label} named {name} is already in the shared skills repository") from None
             raise
         pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": f"Share {label}: {name}", "body": BODY})
@@ -237,10 +395,31 @@ def propose(target: Target, skill_md: str, kind: str = "skill") -> dict[str, str
             "sha": _head_sha(pull)}
 
 
+def _exists(target: Target, path: str, ref: str) -> bool:
+    """Whether a file or folder is at `path` on `ref`."""
+    try:
+        _call(target, "GET", f"/contents/{urllib.parse.quote(path)}?" + urllib.parse.urlencode({"ref": ref}),
+              kind=(dict, list))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+    return True
+
+
 # ---------- handling proposals (the admin page) ----------
 _BRANCH = re.compile(r"(share|share-mcp)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
 _KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()}
 PROPOSALS_MAX = 50
+# Tree listings (GET /git/trees/{sha}): entries asked for per page (Gitea caps it at DEFAULT_GIT_TREES_PER_PAGE,
+# 1000 unless the forge's administrator changed it), and at most this many entries in one folder of the shared
+# repository (its top, or skills/ or mcps/) before the listing is given up as not a proposal.
+TREE_PAGE = 1000
+TREE_MAX = 20_000
+# Entries of the folder of one proposal, read recursively: every file brings at most DEPTH_MAX - 1 folders.
+FOLDER_ENTRIES_MAX = DEPTH_MAX * (FILES_MAX + 1)
+_TREE_MODE = "040000"
+_FILE_MODES = ("100644", "100755")  # a plain or an executable file; a symlink is 120000, a submodule 160000
 _REVIEW_MARK = re.compile(r"<!-- commonbook-review:([A-Za-z0-9+/=]{1,8000}):([0-9a-f]{64}) -->")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
 VERDICTS = ("ok", "doubt", "reject")
@@ -287,16 +466,143 @@ def _proposal(pull: dict, target: Target, default_branch: str) -> tuple[str, str
     return _KIND_OF[m.group(1)], m.group(2)
 
 
-def _only_its_file(target: Target, number: int, kind: str, name: str) -> bool:
-    """Whether the pull request changes exactly the one file a proposal is: approving merges the whole pull
-    request, so anything more would be merged without the administrator having seen it."""
+Tree = dict[str, tuple[str, str, str]]  # path -> (mode, type, object id), as Gitea lists a git tree
+
+
+def _tree(target: Target, sha: str, cache: dict, recursive: bool = False, most: int = TREE_MAX) -> Tree | None:
+    """The entries of the git tree of commit or tree `sha` (GET /git/trees/{sha}), every page of them; recursive:
+    every entry below it, folders included, by its path inside it. None when there are more than `most`. A tree
+    of a given id never changes, so `cache` keeps the listings of one admin request."""
+    if (sha, recursive) in cache:
+        return cache[(sha, recursive)]
+    if not _SHA.fullmatch(sha):
+        raise ValueError("not an object id")
+    found: Tree = {}
+    page = 1
+    while True:
+        query = {"page": page, "per_page": TREE_PAGE, **({"recursive": "true"} if recursive else {})}
+        answer = _call(target, "GET", f"/git/trees/{sha}?{urllib.parse.urlencode(query)}")
+        batch = answer.get("tree") or []  # Gitea answers null for a page past the end
+        if not isinstance(batch, list):
+            raise ValueError("unexpected answer")
+        for entry in batch:
+            values = [entry.get(k) if isinstance(entry, dict) else None for k in ("path", "mode", "type", "sha")]
+            path, mode, kind, oid = values
+            if not all(isinstance(v, str) for v in values) or not path or path in found or not _SHA.fullmatch(oid):
+                raise ValueError("unexpected tree entry")
+            found[path] = (mode, kind, oid)  # type: ignore[assignment]
+        if len(found) > most:
+            cache[(sha, recursive)] = None
+            return None
+        if answer.get("truncated") is not True:
+            break
+        total = answer.get("total_count")
+        if not batch or (isinstance(total, int) and len(found) >= total):
+            # A last page that is still "truncated": the forge cut the listing short at its own limit.
+            cache[(sha, recursive)] = None
+            return None
+        page += 1
+    cache[(sha, recursive)] = found
+    return found
+
+
+def _changed(new: Tree, old: Tree) -> set[str]:
+    return {path for path in new.keys() | old.keys() if new.get(path) != old.get(path)}
+
+
+def _new_folder(target: Target, sha: str, base: str, folder: str, name: str, cache: dict) -> str | None:
+    """The tree id of `folder`/`name` at commit `sha`, when that folder is the one thing commit `sha` has that
+    commit `base` does not: the top of the repository differs only in `folder`, and `folder` only in a new entry
+    `name`, a folder. Trees are compared by object id, so an unchanged folder is never read. None otherwise."""
+    top, old_top = _tree(target, sha, cache), _tree(target, base, cache)
+    if top is None or old_top is None or _changed(top, old_top) != {folder}:
+        return None
+    mode, kind, oid = top[folder]
+    old = old_top.get(folder)
+    if (mode, kind) != (_TREE_MODE, "tree") or (old is not None and old[:2] != (_TREE_MODE, "tree")):
+        return None
+    inside, old_inside = _tree(target, oid, cache), (_tree(target, old[2], cache) if old else {})
+    if inside is None or old_inside is None or _changed(inside, old_inside) != {name} or name in old_inside:
+        return None
+    mode, kind, oid = inside[name]
+    return oid if (mode, kind) == (_TREE_MODE, "tree") else None
+
+
+def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
+                    cache: dict | None = None) -> list[str] | None:
+    """The extra files of a proposal at its head commit `sha` (paths inside its folder, sorted), or None when that
+    commit does not change files the way a proposal does. Approving merges the whole pull request, so what the
+    commit brings must be new files in the proposal's own folder and nothing else, its SKILL.md (or MCP.md) among
+    them, at most FILES_MAX more for a skill and none for an MCP server, plain or executable files only (no symlink,
+    no submodule): anything else would be merged without the administrator having seen it.
+
+    Everything is read from the commit `sha` itself, the one approve() tells the forge to merge, never from the pull
+    request's file list (the forge computes that one later, after a push). The commit must have one parent, the pull
+    request's merge base (the commit propose() made its branch from, which is on the default branch), so the merge
+    adds exactly the difference between the two; its trees are compared by object id."""
+    cache = {} if cache is None else cache
     folder, file, _ = SHARED[kind]
-    files = _call(target, "GET", f"/pulls/{number}/files?limit=5", kind=list)
-    if len(files) != 1 or not isinstance(files[0], dict):
-        return False
-    one = files[0]  # a new file only: a rename would move an approved text here and delete it where it was
-    return (one.get("filename") == f"{folder}/{name}/{file}" and one.get("status") == "added"
-            and not one.get("previous_filename"))
+    base = pull.get("merge_base")
+    if not isinstance(base, str) or not _SHA.fullmatch(base) or not _SHA.fullmatch(sha):
+        return None
+    commit = _call(target, "GET", f"/git/commits/{sha}?stat=false&verification=false&files=false")
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], dict) \
+            or parents[0].get("sha") != base:
+        return None
+    new = _new_folder(target, sha, base, folder, name, cache)
+    listing = _tree(target, new, cache, recursive=True, most=FOLDER_ENTRIES_MAX) if new else None
+    if listing is None:
+        return None
+    paths, folders = [], []
+    for path, (mode, entry_kind, _) in listing.items():
+        if (mode, entry_kind) == (_TREE_MODE, "tree"):
+            folders.append(path)  # a folder: it counts by the files in it, and must hold one
+            continue
+        if entry_kind != "blob" or mode not in _FILE_MODES:
+            return None
+        paths.append(path)
+    if file not in paths or len(paths) > (FILES_MAX + 1 if kind == "skill" else 1):
+        return None
+    if any(not any(p.startswith(f + "/") for p in paths) for f in folders):
+        return None  # an empty folder: its name would never pass the path rules, so nothing that was not shown merges
+    extra = [p for p in paths if p != file]
+    try:
+        return [p for p, _ in check_files("", dict.fromkeys(extra, ""), file)]  # the path rules of a proposal
+    except ShareError:
+        return None
+
+
+def _text_at(target: Target, path: str, ref: str | None) -> str | None:
+    """The text of one file of the shared repository at `ref` (the default branch for None); None when it is not a
+    plain file (a symlink or a submodule) or not UTF-8 text."""
+    query = "?" + urllib.parse.urlencode({"ref": ref}) if ref else ""
+    answer = _call(target, "GET", f"/contents/{urllib.parse.quote(path)}{query}")
+    content = answer.get("content")
+    if answer.get("type") != "file" or not isinstance(content, str):
+        return None
+    try:
+        return base64.b64decode(content).decode("utf-8")
+    except ValueError:  # bad base64 or not UTF-8 (UnicodeDecodeError is a ValueError)
+        return None
+
+
+def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
+                    cache: dict | None = None) -> tuple[str, list[tuple[str, str]]] | None:
+    """The SKILL.md (or MCP.md) and the extra files of a proposal at commit `sha`, exactly the files that commit
+    adds; None when it is not shaped like a proposal or a text is not within the limits propose() holds."""
+    extra = _proposal_files(target, pull, kind, name, sha, cache)
+    if extra is None:
+        return None
+    folder, file, _ = SHARED[kind]
+    main = _text_at(target, f"{folder}/{name}/{file}", sha)
+    texts = {path: _text_at(target, f"{folder}/{name}/{path}", sha) for path in extra}
+    if main is None or any(text is None for text in texts.values()):
+        return None
+    try:
+        return main, check_files(main, texts, file)  # type: ignore[arg-type]
+    except ShareError:
+        return None
 
 
 def _default_branch(target: Target) -> str:
@@ -331,25 +637,16 @@ def _review_of(target: Target, body: object, sha: str) -> dict | None:
             "points": [str(p)[:200] for p in points[:8]] if isinstance(points, list) else []}
 
 
-def _file(target: Target, kind: str, name: str, ref: str | None) -> str:
-    folder, file, _ = SHARED[kind]
-    path = f"/contents/{folder}/{name}/{file}"
-    if ref:
-        path += "?" + urllib.parse.urlencode({"ref": ref})
-    content = _call(target, "GET", path).get("content")
-    if not isinstance(content, str):
-        raise ValueError("no content")
-    return base64.b64decode(content).decode("utf-8", "replace")[:SKILL_MD_MAX]
-
-
 @_forge("list the proposals")
 def proposals(target: Target) -> list[dict]:
     """The open proposals, oldest first: id, kind, name, the text as proposed (under "skill_md" for both kinds),
-    when, the pattern findings on that text (it may have changed since it was sent) and the AI review when one
-    was attached."""
+    its extra files as [{"path", "text"}] sorted by path, when, the pattern findings on every file (they may have
+    changed since they were sent) and the AI review when one was attached. Every text is read at the head commit
+    `sha`, the one approve() is bound to."""
     base = _default_branch(target)
     pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
     found = []
+    cache: dict = {}  # tree listings by object id: proposals made from the same commit share its trees
     for pull in pulls:
         what = _proposal(pull, target, base) if isinstance(pull, dict) else None
         sha = _head_sha(pull) if isinstance(pull, dict) else ""
@@ -357,24 +654,32 @@ def proposals(target: Target) -> list[dict]:
             continue
         kind, name = what
         try:
-            if not _only_its_file(target, pull["number"], kind, name):
-                continue
-            text = _file(target, kind, name, pull["head"]["ref"])
-        except urllib.error.HTTPError:
-            continue  # the branch or the file is gone: nothing to approve
+            texts = _proposal_texts(target, pull, kind, name, sha, cache)
+        except (urllib.error.HTTPError, ValueError):
+            continue  # the branch or a file is gone, or the forge describes it in a way a proposal is not
+        if texts is None:
+            continue
+        text, extra = texts
         created = pull.get("created_at")
         found.append({"id": pull["number"], "kind": kind, "name": name, "sha": sha, "skill_md": text,
-                      "created": created if isinstance(created, str) else "", "checks": find_private(text),
+                      "files": [{"path": path, "text": body} for path, body in extra],
+                      "created": created if isinstance(created, str) else "",
+                      "checks": findings(text, extra, SHARED[kind][1]),
                       "review": _review_of(target, pull.get("body"), sha)})
     return found
 
 
-def _open_proposal(target: Target, number: int) -> tuple[str, str, str, str]:
-    """(kind, name, branch, head commit) of one open proposal; ShareError 404 for anything else."""
+def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str, str, str, str]:
+    """(kind, name, branch, head commit) of one open proposal; ShareError 404 for anything else. With `read`, its
+    texts at the head commit must also be within the limits, as proposals() shows them."""
     pull = _call(target, "GET", f"/pulls/{number}")
     what = _proposal(pull, target, _default_branch(target))
     sha = _head_sha(pull)
-    if what is None or not sha or not _only_its_file(target, number, *what):
+    if what is None or not sha:
+        raise ShareError("this proposal is no longer there", 404)
+    shaped = (_proposal_texts(target, pull, *what, sha) if read
+              else _proposal_files(target, pull, *what, sha))
+    if shaped is None:
         raise ShareError("this proposal is no longer there", 404)
     return what[0], what[1], pull["head"]["ref"], sha
 
@@ -382,16 +687,13 @@ def _open_proposal(target: Target, number: int) -> tuple[str, str, str, str]:
 @_forge("approve the proposal")
 def approve(target: Target, number: int, sha: str) -> str:
     """Merge one open proposal and remove its branch. `sha` is the commit the administrator was shown: a proposal
-    that changed since is refused, and the forge is told to merge that commit only. Returns the folder name."""
-    kind, name, _, current = _open_proposal(target, number)
+    that changed since is refused, and the forge is told to merge that commit only. Every file the pull request
+    changes must be a new file of the proposal's folder (see _proposal_files), so what is merged is what the admin
+    page showed. Returns the folder name."""
+    kind, name, _, current = _open_proposal(target, number, read=True)
     if not sha or sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
-    try:
-        _file(target, kind, name, None)
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            raise
-    else:
+    if _exists(target, f"{SHARED[kind][0]}/{name}", _default_branch(target)):
         raise ShareError(f"{name} is already in the shared list; reject this proposal", 409)
     try:
         _call(target, "POST", f"/pulls/{number}/merge",
@@ -427,17 +729,111 @@ def attach_review(target: Target, number: int, review: dict, sha: str) -> None:
     _call(target, "PATCH", f"/pulls/{number}", {"body": f"{BODY}\n<!-- commonbook-review:{packed}:{signed} -->\n"})
 
 
+def _main_text(target: Target, kind: str, name: str) -> str:
+    """The SKILL.md or MCP.md of an approved entry, on the default branch."""
+    folder, file, _ = SHARED[kind]
+    text = _text_at(target, f"{folder}/{name}/{file}", None)
+    if text is None:
+        raise ValueError("not a text file")
+    return text[:SKILL_MD_MAX]
+
+
+def _not_shared(kind: str, name: str) -> ShareError:
+    label = "skill" if kind == "skill" else "MCP server"
+    return ShareError(f"no shared {label} named {name}", 404)
+
+
 @_forge("read it")
 def shared(target: Target, kind: str, name: str) -> str:
     """The SKILL.md of an approved shared skill, or the MCP.md of an approved shared MCP server (on the default
     branch)."""
     try:
-        return _file(target, kind, slug(name), None)
+        return _main_text(target, kind, slug(name))
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            label = "skill" if kind == "skill" else "MCP server"
-            raise ShareError(f"no shared {label} named {slug(name)}", 404) from None
+            raise _not_shared(kind, slug(name)) from None
         raise
+
+
+def _folder_files(target: Target, folder: str) -> tuple[list[str], int]:
+    """The paths of the plain files below `folder` on the default branch (relative to it, sorted), at most
+    FILES_MAX + 1 of them and DEPTH_MAX deep, and how many more were left out. Symlinks and submodules are not text
+    files and are skipped."""
+    paths: list[str] = []
+    more = 0
+    todo, listed = [""], 0
+    while todo and listed <= FILES_MAX:  # many empty subfolders still cost a bounded number of calls
+        here = todo.pop()
+        listed += 1
+        entries = _call(target, "GET", f"/contents/{urllib.parse.quote(f'{folder}/{here}'.rstrip('/'))}", kind=list)
+        for entry in entries:
+            path = entry.get("path") if isinstance(entry, dict) else None
+            if not isinstance(path, str) or not path.startswith(f"{folder}/"):
+                continue
+            relative = path[len(folder) + 1:]
+            if entry.get("type") == "dir" and relative.count("/") < DEPTH_MAX - 1:  # type: ignore[union-attr]
+                todo.append(relative)
+            elif entry.get("type") == "file":  # type: ignore[union-attr]
+                if len(paths) < FILES_MAX + 1:
+                    paths.append(relative)
+                else:
+                    more += 1
+    return sorted(paths), more
+
+
+def _servable(paths: list[str], main: str) -> tuple[list[str], int]:
+    """The paths a proposal could have had (check_path, no two that differ only in case, none both a file and a
+    folder), so an agent that writes the files never writes outside the skill folder, a hidden file or a second
+    index entry; and how many were left out. On a clash the first in sorted order stays."""
+    kept: list[str] = []
+    files: set[str] = set()
+    folders: set[str] = set()
+    for path in sorted(paths):
+        try:
+            segments = [s.lower() for s in check_path(path, main)]
+        except ShareError:
+            continue
+        mine = {"/".join(segments[:i]) for i in range(1, len(segments))}
+        lower = "/".join(segments)
+        if lower in files or lower in folders or mine & files:
+            continue
+        kept.append(path)
+        files.add(lower)
+        folders |= mine
+    return kept, len(paths) - len(kept)
+
+
+@_forge("read it")
+def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[str, str]], int]:
+    """An approved shared skill (or MCP server) with its extra files: the SKILL.md (or MCP.md), the other text files
+    of its folder as (path, text) sorted by path, and how many files were left out. All texts together stay within
+    TOTAL_MAX characters and at most FILES_MAX extra files. Left out: a file at a path a proposal could not have
+    (_servable), and one that is not UTF-8 text or holds a character check_text refuses."""
+    folder, file, _ = SHARED[kind]
+    name = slug(name)
+    try:
+        main = _main_text(target, kind, name)
+        found, more = _folder_files(target, f"{folder}/{name}")
+        paths, dropped = _servable([p for p in found if p != file], file)
+        more += dropped
+        extra: list[tuple[str, str]] = []
+        budget = TOTAL_MAX - len(main)
+        for path in paths:
+            text = _text_at(target, f"{folder}/{name}/{path}", None)
+            try:
+                check_text(path, text or "")
+            except ShareError:
+                text = None
+            if text is None or len(text) > budget or len(extra) >= FILES_MAX:
+                more += 1
+                continue
+            extra.append((path, text))
+            budget -= len(text)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise _not_shared(kind, name) from None
+        raise
+    return main, extra, more
 
 
 def shared_skill(target: Target, name: str) -> str:

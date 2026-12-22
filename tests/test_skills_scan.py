@@ -2,9 +2,11 @@
 """The local skill scan (integrations/claude-code/hooks/commonbook_skills.py): frontmatter reading, the directory scan,
 dry run, batching, every error path, output cleaning, and end-to-end runs as a subprocess against a local server."""
 import ast
+import functools
 import http.server
 import importlib.util
 import json
+import operator
 import os
 import re
 import socket
@@ -524,7 +526,8 @@ def test_json_output_has_stable_keys(server):
     assert data["counts"] == {"new": 1, "similar": 0, "indexed": 1, "skipped": 1, "left_out": 0,
                               "excluded": 0}
     assert [(s["name"], s["status"]) for s in data["skills"]] == [("brand-new", "new"), ("idx-a", "indexed")]
-    assert set(data["skills"][0]) == {"name", "description", "folder", "description_cut", "source", "status", "match"}
+    assert set(data["skills"][0]) == {"name", "description", "folder", "description_cut", "source", "status", "match",
+                                      "share_problem"}
     assert data["requests"] == [{"skills": [{"name": "brand-new", "description": "does brand-new"},
                                             {"name": "idx-a", "description": "does idx-a"}]}]
     assert data["skipped"][0]["reason"].startswith("no frontmatter")
@@ -891,11 +894,197 @@ def test_a_completed_scan_is_recorded_for_the_hook_and_a_failed_one_is_not(serve
     assert not (state / "skills-known").exists()  # the question about a new skill is the hook's own
 
 
-def test_a_skill_with_more_files_is_marked(server):
-    add_skills(server, ["alpha", "beta"])
-    (server["skills"] / "alpha" / "run.sh").write_text("echo hi")
+def test_only_a_skill_share_skill_cannot_take_is_marked_with_its_reason(server):
+    add_skills(server, ["alpha", "beta", "gamma"])
+    (server["skills"] / "alpha" / "run.sh").write_text("echo hi")  # more files: fine now
+    (server["skills"] / "beta" / "logo.png").write_bytes(b"\x89PNG\x00")
     out = run_scan(server).stdout
-    assert out.count("cannot be shared yet") == 1
+    assert out.count("[cannot be shared:") == 1
+    assert "  - beta [cannot be shared: logo.png is not UTF-8 text (binary files cannot be shared)]" in out
+    data = json.loads(run_scan(server, "--json").stdout)
+    assert {s["name"]: s["share_problem"] for s in data["skills"]} == {
+        "alpha": None, "beta": "logo.png is not UTF-8 text (binary files cannot be shared)", "gamma": None}
+    assert all(set(e) == {"name", "description"} for r in data["requests"] for e in r["skills"])  # never sent
+
+
+# --- --bundle: one skill exactly as share_skill takes it ------------------------------------------------------
+
+def test_share_limits_match_the_server():
+    """The hook mirrors share_skill's limits. Each one the server's share.py defines must be equal, and all of them
+    must be there."""
+    source = (ROOT / "src" / "commonbook" / "sources" / "share.py").read_text(encoding="utf-8")
+    hook = scan_mod._hook()
+    mirrored = {"SKILL_MD_MAX": hook.SHARE_SKILL_MD_MAX, "FILES_MAX": hook.SHARE_FILES_MAX,
+                "FILE_MAX": hook.SHARE_FILE_MAX, "TOTAL_MAX": hook.SHARE_TOTAL_MAX, "PATH_MAX": hook.SHARE_PATH_MAX,
+                "DEPTH_MAX": hook.SHARE_DEPTH_MAX}
+    found = {}
+    for name in mirrored:
+        m = re.search(r"^{} = ([0-9* ]+?)\s*(?:#.*)?$".format(name), source, re.M)
+        if m:
+            found[name] = functools.reduce(operator.mul, (int(n) for n in m.group(1).split("*")))
+    assert found == mirrored  # every limit is defined on the server and equal in the hook
+    segment = re.search(r'^_SEGMENT = re\.compile\(r"([^"]+)"\)', source, re.M)
+    assert segment and segment.group(1) == hook._SHARE_SEGMENT.pattern
+    assert (hook.SHARE_FILES_MAX, hook.SHARE_FILE_MAX, hook.SHARE_TOTAL_MAX, hook.SHARE_PATH_MAX,
+            hook.SHARE_DEPTH_MAX) == (50, 64 * 1024, 512 * 1024, 200, 5)
+
+
+def test_share_names_and_characters_match_the_server():
+    from commonbook.sources import share
+    hook = scan_mod._hook()
+    assert hook.SHARE_MARKER_NAMES == share.MARKER_NAMES
+    assert hook.SHARE_NESTED_MARKER_NAMES == share.NESTED_MARKER_NAMES
+    assert hook._SHARE_HIDDEN.pattern == share._HIDDEN.pattern
+
+
+SKILL_TEXT = "---\nname: odd\ndescription: d\n---\nbody\n"
+# (path inside the skill folder, text): each one alone is fine or not; together they can clash.
+ROUND_TRIP_POOL = [
+    ("a.md", "plain\n"), ("Ref.md", "r\n"), ("ref.md", "r\n"), ("skill.md", "main in another case\n"),
+    ("lib/SKILL.md", "nested\n"), ("lib/skill.md", "nested\n"), ("Skill.md/x.md", "folder\n"),
+    ("A", "file\n"), ("a/b.md", "in a\n"), ("A/c.md", "in A\n"), ("MCP.md", "m\n"), ("x/mcp.md", "m\n"),
+    ("x/package.json", "{}"), ("pyproject.toml", "[project]\n"), ("README.md", "# top\n"),
+    ("docs/README.md", "# doc\n"), ("docs/Readme.md", "# doc\n"), ("docs/guide.md", "g\n"), ("a b.md", "x"),
+    ("-x.md", "x"), ("a/b/c/d/e.md", "deep\n"), ("a/b/c/d/e/f.md", "too deep\n"), ("y" * 101, "x"),
+    ("/".join(["p" * 50] * 4) + "/q.md", "a path over 200 characters\n"), ("bidi.md", "a\u202eb\n"),
+    ("zw.md", "a\u200bb\n"), ("bom.md", "\ufeffstarts with a byte order mark\n"), ("bom2.md", "x\ufeff\n"),
+    ("esc.md", "colour \x1b[31m\n"), ("c1.md", "next line \x85\n"), ("ls.md", "a\u2028b\n"),
+    ("tabs.md", "a\tb\r\nc\n"), ("nul.md", "a\x00b"), ("big.md", "x" * (64 * 1024 + 1)),
+    ("scripts/run.sh", "#!/bin/sh\necho hi\n"), ("caf\u00e9.md", "x"), ("e.md", "caf\u00e9 \u2713\n"),
+]
+
+
+def _round_trip_cases():
+    import random
+    rng = random.Random(20261222)
+    cases = [[entry] for entry in ROUND_TRIP_POOL]
+    cases.append([("f{:02d}.md".format(i), "x") for i in range(51)])  # one over the count
+    cases.append([("part{}.md".format(i), "x" * 64 * 1024) for i in range(8)])  # over the total
+    cases += [rng.sample(ROUND_TRIP_POOL, rng.randint(2, 5)) for _ in range(150)]
+    return [entries for entries in cases if _writable(entries)]
+
+
+def _writable(entries):
+    """Whether these files can all be made in one folder of this file system: no path is both a file and a folder."""
+    paths = {p for p, _ in entries}
+    folders = {p.rsplit("/", i)[0] for p in paths for i in range(1, p.count("/") + 1)}
+    return not (paths & folders) and len(paths) == len(entries)
+
+
+def test_the_round_trip_cases_hold_both_outcomes():
+    from commonbook.sources import share
+    outcomes = []
+    for entries in _round_trip_cases():
+        try:
+            outcomes.append(bool(share.check_files(SKILL_TEXT, dict(entries))))
+        except share.ShareError:
+            outcomes.append(False)
+    assert outcomes.count(True) >= 15 and outcomes.count(False) >= 100
+
+
+@pytest.mark.parametrize("entries", _round_trip_cases())
+def test_skill_bundle_takes_a_folder_exactly_when_share_check_files_does(tmp_path, entries):
+    from commonbook.sources import share
+    hook = scan_mod._hook()
+    folder = tmp_path / "odd"
+    folder.mkdir()
+    (folder / "SKILL.md").write_bytes(SKILL_TEXT.encode("utf-8"))
+    for path, text in entries:
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(text.encode("utf-8"))
+    files = dict(entries)
+    try:
+        server = share.check_files(SKILL_TEXT, files)
+    except share.ShareError as exc:
+        server, server_reason = None, str(exc)
+    try:
+        bundle = hook.skill_bundle(str(folder))
+    except hook.NotShareable as exc:
+        bundle, hook_reason = None, str(exc)
+    if server is None:
+        assert bundle is None, "the hook takes what the server refuses: " + server_reason
+    else:
+        assert bundle is not None, "the hook refuses what the server takes: " + hook_reason
+        assert bundle == {"skill_md": SKILL_TEXT, "files": files}
+        assert sorted(bundle["files"].items()) == server
+
+
+def bundle(server, name, env_extra=None):
+    env = dict(server["env"])
+    env.update(env_extra or {})
+    return subprocess.run([sys.executable, str(SCRIPT), "--bundle", name], capture_output=True, timeout=60, env=env)
+
+
+def test_bundle_prints_skill_md_and_every_file_exactly(server):
+    folder = make_skill(server["skills"], "pdf-tools", "pdf-invoices", "makes invoices")
+    (folder / "run.sh").write_bytes("#!/bin/sh\r\necho café ✓\r\n".encode("utf-8"))
+    (folder / "lib" / "sub").mkdir(parents=True)
+    (folder / "lib" / "sub" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    (folder / "lib" / "notes.md").write_text("a note", encoding="utf-8")
+    (folder / "README.md").write_text("# At the top", encoding="utf-8")
+    (folder / "empty.txt").write_text("", encoding="utf-8")
+    (folder / ".env").write_text("TOKEN=" + SECRET, encoding="utf-8")
+    (folder / "__pycache__").mkdir()
+    (folder / "__pycache__" / "x.pyc").write_bytes(b"\x00")
+    (folder / "node_modules" / "dep").mkdir(parents=True)
+    (folder / "node_modules" / "dep" / "index.js").write_text("x", encoding="utf-8")
+    (folder / "nothing-here").mkdir()
+    for name in ("pdf-invoices", "PDF-TOOLS"):
+        r = bundle(server, name)
+        assert r.returncode == 0, r.stderr
+        data = json.loads(r.stdout.decode("utf-8"))
+        assert list(data) == ["skill_md", "files"]
+        assert data["skill_md"] == (folder / "SKILL.md").read_text(encoding="utf-8")
+        assert data["files"] == {"README.md": "# At the top", "empty.txt": "", "lib/notes.md": "a note",
+                                 "lib/sub/helper.py": "x = 1\n", "run.sh": "#!/bin/sh\r\necho café ✓\r\n"}
+        assert "café ✓".encode("utf-8") in r.stdout  # characters as they are, not \u escapes
+    assert SECRET.encode() not in r.stdout
+    assert server["state"].seen == []  # sends nothing
+
+
+def test_bundle_of_a_single_file_skill_has_no_files(server):
+    make_skill(server["skills"], "solo", "solo", "one file")
+    data = json.loads(bundle(server, "solo").stdout)
+    assert data["files"] == {} and data["skill_md"].startswith("---\nname: solo")
+
+
+def test_bundle_follows_a_symlinked_skill_folder_like_the_scan(server, tmp_path):
+    make_skill(tmp_path / "shared", "kb", "kb", "shared skill")
+    (tmp_path / "shared" / "kb" / "notes.md").write_text("n", encoding="utf-8")
+    (server["skills"] / "kb").symlink_to(tmp_path / "shared" / "kb")
+    assert json.loads(bundle(server, "kb").stdout)["files"] == {"notes.md": "n"}
+
+
+@pytest.mark.parametrize("make, reason", [
+    (lambda f: (f / "logo.png").write_bytes(b"\x89PNG\x00"), "logo.png is not UTF-8 text"),
+    (lambda f: (f / "big.md").write_text("é" * (64 * 1024 + 1), encoding="utf-8"), "big.md is longer than 65536"),
+    (lambda f: (f / "link").symlink_to(f / "SKILL.md"), "link is a symlink"),
+    (lambda f: (f / "Ünïcode.md").write_text("x", encoding="utf-8"), "?n?code.md: a file or folder name"),
+    (lambda f: os.mkfifo(f / "fifo"), "fifo is not a regular file"),
+])
+def test_bundle_refuses_what_share_skill_cannot_take(server, make, reason):
+    folder = make_skill(server["skills"], "odd", "odd", "d")
+    make(folder)
+    r = bundle(server, "odd")
+    assert r.returncode == 11 and r.stdout == b""
+    assert r.stderr.decode().startswith("commonbook_skills: odd cannot be shared: ") and reason in r.stderr.decode()
+
+
+def test_bundle_refuses_an_unknown_an_unreadable_and_the_installers_own_skill(server):
+    r = bundle(server, "nope")
+    assert r.returncode == 2 and b"no local skill with this name: nope" in r.stderr
+    make_skill(server["skills"], "broken", raw="no frontmatter")
+    r = bundle(server, "broken")
+    assert r.returncode == 11 and b"broken cannot be shared: no frontmatter" in r.stderr
+    make_skill(server["skills"], "search-before-you-build", "search-before-you-build", "ours")
+    r = bundle(server, "search-before-you-build")
+    assert r.returncode == 11 and b"installed by Commonbook" in r.stderr
+
+
+def test_bundle_cannot_be_combined_with_skip(server):
+    make_skill(server["skills"], "solo", "solo", "one file")
+    r = run_scan(server, "--bundle", "solo", "--skip", "solo")
+    assert r.returncode == 2 and "not allowed with" in r.stderr
 
 
 def test_skipped_skills_are_not_sent(server):

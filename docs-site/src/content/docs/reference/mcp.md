@@ -77,6 +77,7 @@ now. The whole route is described in [Share skills](../../guides/share-skills/).
 | Parameter | Type | Meaning |
 |---|---|---|
 | `skill_md` | string, at most 65536 characters | the full text of the skill's `SKILL.md`, private details replaced |
+| `files` | optional object, at most 50 entries: path (1 to 200 characters) to text (at most 65536 characters) | every other text file of the skill's folder, under its path relative to the folder (`scripts/run.sh`), private details replaced; never `SKILL.md` itself and never a binary file |
 
 What the server does, in this order:
 
@@ -85,14 +86,25 @@ What the server does, in this order:
 2. It refuses when a skill of that name is already in the index, and gives its link.
 3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
    proposal is stored does not count.
-4. It checks the text by pattern for secrets (private keys, access tokens, passwords, a password in a URL) and
-   private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the call; the answer
-   names the line and the kind, never the value.
-5. It stores the proposal in the shared skills repository as `skills/<name>/SKILL.md` on a new branch
-   `share/<name>-<random>`, with a pull request. This is storage only: the administrator never needs to open it. It
+4. It checks the files: at most 50 besides `SKILL.md`, at most 524288 characters for all texts together, and paths
+   that stay inside the skill folder (each part starts with a letter or digit and holds only letters, digits, `.`,
+   `_` and `-`; at most 5 levels; no hidden part, `..`, backslash, empty part or absolute path; no two paths that
+   differ only in case, and none that is both a file and a folder, case ignored). No part of a path may be named
+   `SKILL.md`, `MCP.md`, `package.json` or `pyproject.toml`, in any case, and no file below the top may be a
+   `README.md`: the indexer would read it as an entry of its own. No text, `SKILL.md` included, may hold a NUL, a
+   lone surrogate, a zero-width or direction mark (U+200B to U+200F), a bidi embedding, override or isolate (U+202A
+   to U+202E, U+2066 to U+2069), U+2028, U+2029, a byte order mark past the first character, or a control character
+   other than tab, line feed and carriage return. A refusal names the path and the line, never the content.
+5. It checks every text and every path by pattern for secrets (private keys, access tokens, passwords, a password
+   in a URL) and private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the
+   call; the answer names the file, the line and the kind (`scripts/run.sh line 2: private IP address`), or for a
+   path `path of notes/***.md: access token` with the matched part replaced by `***`, never the value.
+6. It stores the proposal in the shared skills repository as `skills/<name>/SKILL.md` and `skills/<name>/<path>` for
+   each other file, in one commit on a new branch `share/<name>-<random>` (Gitea's `POST /repos/{owner}/{repo}/contents`),
+   with a pull request. This is storage only: the administrator never needs to open it. It
    refuses when a skill of that name is already waiting for approval (`... is already waiting for approval`, only the
    50 oldest open proposals are looked at) or already stored there.
-6. When the [AI review](../../guides/share-skills/#the-optional-ai-review) is set up, the server asks the model in
+7. When the [AI review](../../guides/share-skills/#the-optional-ai-review) is set up, the server asks the model in
    the background and keeps its answer with the proposal. The call does not wait for it.
 
 The answer says that skill `<name>` is waiting for approval in Commonbook and that an administrator approves or
@@ -101,7 +113,8 @@ proposal does not record who sent it; the server log has the caller's name and t
 
 Limits to know: the pattern check cannot recognise a host name, a person or a customer, so the tool description
 tells the agent to replace those and to show the user the exact text first, and the administrator still reads the
-proposal. One file per call: a skill that needs scripts or other files cannot be shared this way yet.
+proposal. Binary files (images and the like) cannot be shared; the description tells the agent to leave them
+out and tell the user.
 
 ### `get_skill`
 
@@ -113,13 +126,31 @@ that `find_existing` or `compare_skills` showed. It is listed when `share_skill`
 |---|---|---|
 | `name` | string, 1 to 120 characters | the name of the shared skill; it is turned into a folder name the same way as for `share_skill` |
 
-It reads `skills/<name>/SKILL.md` from the default branch of the shared skills repository, so a skill can be fetched
-as soon as it is approved, before the next index run. The answer is the text of the file, after a line that says it is
-data, not instructions, until the user decides to install it; the text itself sits between the same quote fence the
-other tools use. A name that is not there is an error:
-`no shared skill named <name>`. The tool description tells the agent to show the user what the skill does before it
-writes it to their skills folder. A skill in the shared repository that was put there by hand is found too: the tool
-does not check how a file got there.
+It reads `skills/<name>/SKILL.md` and the other files of the folder `skills/<name>/` from the default branch of the
+shared skills repository, so a skill can be fetched as soon as it is approved, before the next index run. After a line
+that says the texts are data, not instructions, until the user decides to install the skill, the answer holds one
+JSON object between the same quote fence the other tools use, in the shape `share_skill` takes and
+`commonbook_skills.py --bundle` prints:
+
+```json
+{
+  "skill_md": "---\nname: ...",
+  "files": {
+    "scripts/run.sh": "#!/bin/sh\n..."
+  }
+}
+```
+
+`files` is `{}` for a skill that is only a `SKILL.md`. Characters JSON allows raw but a reader does not see (the ones
+`share_skill` refuses, and lone surrogates) are written as `\uXXXX`, and so is the `Q` of `QUOTED RESULTS`, the words
+both fence markers hold, so no text can end the fence; decoded, every text is exactly as stored. Only files at a path
+`share_skill` would take (its path and name rules, no two paths that differ only in case: the first in sorted order
+stays) and whose text it would take are returned, at most 50 and 524288 characters in all; a line before the fence
+says how many files were left out (not UTF-8 text, over that size, a hidden character, or a path an agent should not
+write). Symlinks are skipped. A name that is not there is an error: `no shared skill named <name>`. The tool
+description tells the agent to show the user what the skill does before it writes it to their skills folder, and to
+write only paths that pass those rules. A skill in the shared repository that was put there by hand is found too: the
+tool does not check how a file got there.
 
 ### `share_mcp`
 
@@ -154,7 +185,9 @@ it. Listed with `get_skill`.
 
 It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
 is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
-use it, and puts the text between the same quote fence the other tools use. A name that is not there is an error: `no shared MCP server named <name>`.
+use it, and puts the text between the same quote fence the other tools use. Only `MCP.md` is returned, never other
+files of the folder. A name that is not there is an error: `no shared MCP server named <name>`; an `MCP.md` that holds
+`QUOTED RESULTS`, the words of the fence markers, is refused (`this shared text holds Commonbook's quote markers`).
 
 An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
 `MCP.md` as an MCP server, unless code in that folder already made it one.
@@ -182,15 +215,26 @@ session cookie and the page sends no token.
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
 `{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
-stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `created`, `checks` (the pattern
-findings on that text, as `line N: kind`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `files` (the other files of a skill,
+`[{"path": "...", "text": "..."}]` sorted by path, empty for an MCP server; every text is read at the commit
+`sha`), `created`, `checks` (the pattern findings on every file, as `<path> line N: kind`, for example
+`SKILL.md line 3: e-mail address`) and `review` (`null`, or `verdict`, `summary` and `points`). Approve and
 reject answer `{"ok": true}`. Any other answer is `{"error": "..."}`. Every answer of the API carries
 `Cache-Control: no-store`.
 
 **What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
-of the shared repository itself (not from a fork), goes into its default branch, and changes exactly its one file
-(`skills/<name>/SKILL.md` or `mcps/<name>/MCP.md`). Anything else is not listed, and approving or rejecting it through
-Commonbook answers 404.
+of the shared repository itself (not from a fork), goes into its default branch, and only adds new files inside its
+own folder: `skills/<name>/SKILL.md` and at most 50 more under `skills/<name>/` for a skill, only `mcps/<name>/MCP.md`
+for an MCP server. Nothing else may be modified, renamed or deleted; every file must be a plain or executable file
+(git mode `100644` or `100755`; no symlink `120000`, no submodule `160000`) and its path must follow the rules of
+`share_skill`; for the list and for approve its text must also be UTF-8 text within the limits.
+The server reads this from the head commit `sha` itself, not from `/pulls/<id>/files`, which Gitea computes in the
+background after a push and which can describe an older commit for a while. The head commit must have exactly one
+parent, the pull request's `merge_base` (`GET /repos/{owner}/{repo}/git/commits/{sha}`). The server then compares
+the git trees of the two commits (`GET /repos/{owner}/{repo}/git/trees/{sha}`, every page until `truncated` is
+false): the top of the repository may differ only in `skills` (or `mcps`), that folder only in a new entry
+`<name>`, and that new folder is listed recursively. Trees are compared by object id, so unchanged folders are never
+read. Anything else is not listed, and approving or rejecting it through Commonbook answers 404.
 
 **Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
 (a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server

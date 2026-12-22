@@ -44,6 +44,11 @@ does not matter how a skill was made. The first run records what is there and as
 sent by the hook: it only adds one instruction to the session, and sharing is up to the user. The scan itself is a
 command the agent runs in the open, under the user's own permission settings. Skills in ``skills-skip.json`` next to
 hint.json (written by ``commonbook_skills.py --skip NAME``, undone with ``--unskip NAME``) are never asked about.
+A new skill is asked about when share_skill can take it, whatever its number of files (skill_bundle: UTF-8 text only,
+without invisible, bidi or control characters, within the server's limits and path rules, no symlink inside, no
+file or folder the index would read as an entry of its own; hidden entries, ``__pycache__`` and ``node_modules`` are
+left out).
+One it cannot take is recorded all the same, and the agent is told to say why in one line instead of asking.
 ``COMMONBOOK_HINT_SCAN_DAYS`` sets the interval (0: no periodic scan), ``COMMONBOOK_HINT_SHARE=0`` switches both off.
 
 The hook never blocks, never prints anything on stderr and always exits 0. Anything unexpected (bad JSON,
@@ -101,14 +106,22 @@ SCAN_HINT = (
     " not among your tools, not even as a deferred one, do nothing and do not mention it. Otherwise run"
     " `{command}`: it sends the name and description of the user's local skills, without the ones they chose to skip,"
     " to their Commonbook server and prints which are missing there. When none is new or similar, say nothing about it."
-    " Otherwise end your answer, in the user's language, with the missing skills by name (group a long list; leave out"
-    " the ones marked as more than one file, they cannot be shared yet) and ask"
+    " Otherwise end your answer, in the user's language, with the missing skills by name (group a long list; a skill"
+    " marked [cannot be shared: ...] gets its reason in a few words and is not offered) and ask"
     " which may be shared, which to never ask about again, and which to leave for the next scan. {after}"
 )
 AFTER_ANSWER = (
-    "Do not call share_skill now. For each skill they want to share: replace what is private in its SKILL.md, show the"
-    " user the exact text, wait for their OK, and only then call share_skill. Never ask again: run"
-    " `{command} --skip NAME...` (undo: --unskip NAME...). Without an answer, leave it."
+    "Do not call share_skill now. For each skill they want to share: run `{command} --bundle NAME`, which prints its"
+    " SKILL.md and its other files as JSON (skill_md, and files: path to text); read every file, replace what is private"
+    " in each of them, show the user the exact text of every file under its path (a long skill one file at a time),"
+    " wait for their OK, and only then call share_skill with skill_md and, when there are other files, files with"
+    " those paths. Never ask again: run `{command} --skip NAME...` (undo: --unskip NAME...). Without an answer, leave it."
+)
+CANNOT_SHARE_HINT = (
+    SHARE_MARKER + " New in the user's skills folder, but Commonbook cannot share it as it is: {skills}. If share_skill"
+    " (commonbook MCP server) is not among your tools, not even as a deferred one, or the skill was only installed from"
+    " somewhere else, do nothing and do not mention it. Otherwise add one short line in the user's language that names"
+    " it and the reason; ask nothing about it."
 )
 # None of the hints asks for report_outcome: the hook measures reuse itself (shown and used signals, see below).
 
@@ -1252,12 +1265,182 @@ def _tool_calls(transcript: str) -> List[Tuple[str, str]]:
     return out
 
 
-def _single_file(name: str) -> bool:
-    """share_skill takes one SKILL.md; a skill with more files in its folder cannot be shared this way yet."""
+# What share_skill takes: SKILL.md plus extra text files. These mirror the server's limits in
+# src/commonbook/sources/share.py; keep them equal (tests/test_skills_scan.py compares them).
+SHARE_SKILL_MD_MAX = 64 * 1024  # characters of SKILL.md
+SHARE_FILES_MAX = 50  # extra files besides SKILL.md
+SHARE_FILE_MAX = 64 * 1024  # characters of one extra file
+SHARE_TOTAL_MAX = 512 * 1024  # characters of SKILL.md and all extra files together
+SHARE_PATH_MAX = 200  # characters of one relative path
+SHARE_DEPTH_MAX = 5  # path segments of one file, its own name included (a/b/c/d/e.md)
+_SHARE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+# Names the indexer reads as an index entry of their own: no part of a path may have one, in any case, and no file
+# below the top may be a README.md (share.py MARKER_NAMES and NESTED_MARKER_NAMES).
+SHARE_MARKER_NAMES = ("skill.md", "mcp.md", "package.json", "pyproject.toml")
+SHARE_NESTED_MARKER_NAMES = ("readme.md",)
+# Invisible, bidi and control characters share_skill refuses in any text (share.py _HIDDEN); a byte order mark only
+# as the very first character is allowed.
+_SHARE_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+# Left out of a shared skill, never read: every hidden file or folder (.git, .env, .DS_Store; the server refuses
+# hidden path segments anyway, and a dotfile is where a secret tends to sit), and these generated folders.
+SHARE_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
+SHARE_WALK_MAX = 1000  # folder entries looked at per skill, skipped ones included: the Stop hook has 5 seconds
+_UTF8_MAX_BYTES = 4  # one character is at most 4 bytes of UTF-8
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_SAFE_PATH_CHAR = re.compile(r"[^A-Za-z0-9._/-]")
+
+
+class NotShareable(Exception):
+    """A skill folder share_skill cannot take as it is; the message is the reason, safe to show."""
+
+
+def _shown_path(path: str) -> str:
+    """A path inside a skill folder as it may be shown in a reason: only the characters a good path has, the rest
+    as ``?``, at most 80 characters. A file name is the user's local data, but it can come from somewhere else."""
+    text = _SAFE_PATH_CHAR.sub("?", path)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _read_text(path: str, rel: str, limit: int, too_long: str) -> str:
+    """The text of the regular file at ``path``, at most ``limit`` characters, read without following a symlink and
+    without blocking. Raises NotShareable when it is anything else, not UTF-8, holds a NUL, or is longer (then with
+    ``too_long`` as the reason)."""
     try:
-        return all(n == "SKILL.md" or n.startswith(".") for n in os.listdir(os.path.join(_skills_dir(), name)))
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise NotShareable("{} is missing".format(_shown_path(rel)))
     except OSError:
-        return False
+        raise NotShareable("{} cannot be read".format(_shown_path(rel)))
+    if stat.S_ISLNK(info.st_mode):
+        raise NotShareable("{} is a symlink".format(_shown_path(rel)))
+    if not stat.S_ISREG(info.st_mode):
+        raise NotShareable("{} is not a regular file".format(_shown_path(rel)))
+    cap = limit * _UTF8_MAX_BYTES  # bytes that can still hold ``limit`` characters
+    if info.st_size > cap:
+        raise NotShareable(too_long)
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError:
+        raise NotShareable("{} cannot be read".format(_shown_path(rel)))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotShareable("{} is not a regular file".format(_shown_path(rel)))
+        chunks: List[bytes] = []
+        size = 0
+        while size <= cap:
+            chunk = os.read(fd, cap + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        raise NotShareable("{} cannot be read".format(_shown_path(rel)))
+    finally:
+        os.close(fd)
+    if size > cap:
+        raise NotShareable(too_long)  # it grew after the lstat
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise NotShareable("{} is not UTF-8 text (binary files cannot be shared)".format(_shown_path(rel)))
+    if "\x00" in text:
+        raise NotShareable("{} is not text (binary files cannot be shared)".format(_shown_path(rel)))
+    if len(text) > limit:
+        raise NotShareable(too_long)
+    hidden = _SHARE_HIDDEN.search(text, 1 if text.startswith("\ufeff") else 0)
+    if hidden:
+        raise NotShareable("{} line {} holds an invisible, bidi or control character".format(
+            _shown_path(rel), text.count("\n", 0, hidden.start()) + 1))
+    return text
+
+
+def skill_bundle(folder: str) -> Dict[str, Any]:
+    """``{"skill_md": text, "files": {relative path: text}}`` of the skill in ``folder``, exactly as share_skill
+    takes it, or NotShareable with the first reason it cannot be. Walks the folder in name order without following
+    any symlink (a symlink inside, anything but a regular file or folder, makes it not shareable), leaves out hidden
+    entries and SHARE_SKIP_DIRS, and stops early at the first broken limit. Never reads more than SHARE_TOTAL_MAX
+    characters' worth of bytes (times four) and never looks at more than SHARE_WALK_MAX entries."""
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise NotShareable("the skill folder is not a folder")
+    except OSError:
+        raise NotShareable("the skill folder cannot be read")
+    skill_md = _read_text(os.path.join(folder, "SKILL.md"), "SKILL.md", SHARE_SKILL_MD_MAX,
+                          "SKILL.md is longer than {} characters".format(SHARE_SKILL_MD_MAX))
+    files: Dict[str, str] = {}
+    lower_files = set()  # type: set  # lower case paths of the files so far, and of the folders they are in
+    lower_folders = set()  # type: set
+    total = len(skill_md)
+    seen = 0
+    pending: List[Tuple[str, List[str]]] = [(folder, [])]
+    while pending:
+        here, parts = pending.pop(0)
+        try:
+            with os.scandir(here) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            raise NotShareable("{} cannot be read".format(_shown_path("/".join(parts) or ".")))
+        for entry in entries:
+            seen += 1
+            if seen > SHARE_WALK_MAX:
+                raise NotShareable("more than {} entries in the folder".format(SHARE_WALK_MAX))
+            if entry.name.startswith(".") or entry.name in SHARE_SKIP_DIRS or (not parts and entry.name == "SKILL.md"):
+                continue
+            rel_parts = parts + [entry.name]
+            rel = "/".join(rel_parts)
+            try:
+                if entry.is_symlink():
+                    raise NotShareable("{} is a symlink".format(_shown_path(rel)))
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                raise NotShareable("{} cannot be read".format(_shown_path(rel)))
+            if is_dir:
+                pending.append((entry.path, rel_parts))  # its name counts once a file inside it is shared
+                continue
+            if any(not _SHARE_SEGMENT.fullmatch(part) for part in rel_parts):
+                raise NotShareable("{}: a file or folder name may only hold letters, digits, dot, dash and underscore,"
+                                   " start with a letter or digit, and be at most 100 long".format(_shown_path(rel)))
+            if len(rel) > SHARE_PATH_MAX:
+                raise NotShareable("{} is a path longer than {} characters".format(_shown_path(rel), SHARE_PATH_MAX))
+            if len(rel_parts) > SHARE_DEPTH_MAX:
+                raise NotShareable("{} is more than {} levels deep".format(_shown_path(rel), SHARE_DEPTH_MAX))
+            marker = next((part for part in rel_parts if part.lower() in SHARE_MARKER_NAMES), None)
+            if marker is not None:
+                raise NotShareable("{}: a file or folder named {} would be a separate entry in the index".format(
+                    _shown_path(rel), _shown_path(marker)))
+            if len(rel_parts) > 1 and entry.name.lower() in SHARE_NESTED_MARKER_NAMES:
+                raise NotShareable("{}: a README.md below the top would be a separate entry in the index".format(
+                    _shown_path(rel)))
+            lower = rel.lower()
+            if lower in lower_files or lower in lower_folders:
+                raise NotShareable("{}: another file or folder differs from it only in upper and lower case".format(
+                    _shown_path(rel)))
+            mine = ["/".join(rel_parts[:i]).lower() for i in range(1, len(rel_parts))]
+            clash = next((folder for folder in mine if folder in lower_files), None)
+            if clash is not None:
+                raise NotShareable("{}: a file and a folder differ only in upper and lower case".format(
+                    _shown_path(rel)))
+            lower_files.add(lower)
+            lower_folders.update(mine)
+            if len(files) >= SHARE_FILES_MAX:
+                raise NotShareable("more than {} files besides SKILL.md".format(SHARE_FILES_MAX))
+            room = SHARE_TOTAL_MAX - total
+            text = _read_text(entry.path, rel, min(SHARE_FILE_MAX, room),
+                              "{} is longer than {} characters".format(_shown_path(rel), SHARE_FILE_MAX)
+                              if room >= SHARE_FILE_MAX else
+                              "the files are more than {} characters together".format(SHARE_TOTAL_MAX))
+            files[rel] = text
+            total += len(text)
+    return {"skill_md": skill_md, "files": files}
+
+
+def share_problem(folder: str) -> Optional[str]:
+    """Why the skill in ``folder`` cannot be shared as it is, or None when it can."""
+    try:
+        skill_bundle(folder)
+    except NotShareable as exc:
+        return str(exc)
+    return None
 
 
 def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -1286,21 +1469,29 @@ def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[
         save_known_skills(known | set(new))
         return None
     calls = _tool_calls(_transcript(event) or "")
-    done, ask = [], []
+    done, ask, cannot = [], [], []
     for name in new:
         mine = any(name in text for _tool, text in calls)
         if not mine and now - skills[name] < SHARE_OTHER_SESSION_SECONDS:
             continue  # another session is at work on it; that one asks, or whichever session stops later
         done.append(name)
         shared = any(tool.endswith("share_skill") and name in text for tool, text in calls)
-        if not shared and _SKILL_NAME.fullmatch(name) and _single_file(name):
+        if shared or not _SKILL_NAME.fullmatch(name):
+            continue
+        problem = share_problem(os.path.join(_skills_dir(), name))
+        if problem is None:
             ask.append(name)
+        else:
+            cannot.append("{} ({})".format(name, problem))
     if done:
         save_known_skills(known | set(done))
-    if not ask:
-        return None
-    return _stop_output(SHARE_HINT.format(
-        names=", ".join(ask), after=AFTER_ANSWER.format(command=command or "commonbook_skills.py")))
+    parts = []
+    if ask:
+        parts.append(SHARE_HINT.format(
+            names=", ".join(ask), after=AFTER_ANSWER.format(command=command or "commonbook_skills.py")))
+    if cannot:
+        parts.append(CANNOT_SHARE_HINT.format(skills="; ".join(cannot)))
+    return _stop_output(" ".join(parts)) if parts else None
 
 
 def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
