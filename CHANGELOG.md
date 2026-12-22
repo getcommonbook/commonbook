@@ -29,10 +29,11 @@
   escaped in any case. Files over 65536 characters, symlinks, submodules, folders that are too deep and folders past
   the listing limit are left out and counted; a folder counts once, so the number is a lower bound. A file that
   Gitea's folder listing gives as over 262144 bytes is counted without being downloaded, and so is a file whose
-  answer is cut off at the 1 MiB read limit or is not valid JSON; a network or HTTP error still fails the call.
-  The tool description gives the full path rules an agent must keep when it writes the files (at most 200
-  characters, 5 parts and 100 characters a part). `get_mcp` returns only `MCP.md`, and refuses one that holds the
-  words of the fence markers in any case or spelled with look-alike characters; the refusal now says "fence markers".
+  answer is cut off at the 1 MiB read limit or is not valid JSON, with a warning in the log that names the path,
+  never the content. A network or HTTP error still fails the call. The tool description gives the full path rules an
+  agent must keep when it writes the files (at most 200 characters, 5 parts and 100 characters a part). `get_mcp`
+  returns only `MCP.md`, and refuses one that holds the words of the fence markers in any case or spelled with
+  look-alike characters; the refusal now says "fence markers".
 - Indexer: a skill folder is one entry. Nothing in or below a folder with a `SKILL.md`, in any indexed repository,
   becomes a `tool` or `doc` entry of its own (scripts, executables, documents, a `README.md` at any level); a deeper
   `SKILL.md` and an MCP server inside it still do. A `SKILL.md` at the top of a repository is an exception: the rest
@@ -47,7 +48,9 @@
   says why in one line. Hidden files and folders, `__pycache__`, `node_modules` and files that are not text (binary
   or not UTF-8) are left out and never sent; a binary file no longer stops a skill from being shared, but a
   `SKILL.md` that is not text does. A file over its size limit whose first 8 KiB look like text is read on in 64 KiB
-  blocks, up to 16 MiB, to find out whether it is binary after all; real text over the limit is still refused. New:
+  blocks, at most 16 MiB per file and 32 MiB per skill, to find out whether it is binary after all. Text read to its
+  end and still over the limit is refused; a file that cannot be read to its end within those limits is left out
+  with the reason `too long to check`. New:
   `commonbook_skills.py --bundle NAME` prints a skill as JSON (`skill_md` and `files`, exactly as `share_skill` takes
   them, and `left_out`, each left-out file or folder with its reason), or the reason it cannot be shared (exit
   code 11). The agent is told to name the left-out files to the user and never to send them. The skills scan marks

@@ -192,8 +192,9 @@ looked into counts once, whatever it holds, so N is the least number of files le
 
 A file whose size in Gitea's folder listing is over 262144 bytes (65536 characters of at most 4 bytes each) is
 counted without being downloaded. Any other file whose answer is cut off at the 1 MiB read limit (for example a big
-file the listing gave no size for), or is not valid JSON, is counted too. A network error or an HTTP error from the
-forge still fails the call.
+file the listing gave no size for), or is not valid JSON, is counted too. The server then logs a warning on the
+`commonbook.share` logger with the file's path, never its content. A network error or an HTTP error from the forge
+still fails the call.
 
 A name that is not there is an error: `no shared skill named <name>`. The tool description tells the agent to show the
 user what the skill does before it writes it to their skills folder, and to write a file only at a path that is

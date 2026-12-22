@@ -154,12 +154,17 @@ reason:
 | `generated` | a `__pycache__` or `node_modules` folder; never read |
 | `binary` | a file with a NUL byte, such as an image |
 | `not UTF-8 text` | any other file that is not UTF-8 text |
+| `too long to check` | a file over its size limit that the hook could not read to its end to tell whether it is text |
 
 The hook looks at the first 8 KiB of each file to tell text from binary. A file within its size limit is then read
 whole, so a NUL byte or invalid UTF-8 anywhere in it leaves it out. A file over its size limit whose first 8 KiB look
-like text is read on in blocks of 64 KiB, up to 16 MiB, without keeping them: a NUL byte or invalid UTF-8 leaves it
-out as `binary` or `not UTF-8 text`. Text that really is too long, or a file still undecided after 16 MiB, stays a
-reason the skill cannot be shared (see the list below).
+like text is read on to check, in blocks of 64 KiB that it does not keep: at most 16 MiB of each file, and at most
+32 MiB more for all such files of one skill together. Then:
+
+- a NUL byte leaves the file out as `binary`, and invalid UTF-8 as `not UTF-8 text`;
+- text read to its end that is still over the limit is a reason the skill cannot be shared (see the list below);
+- a file it cannot read to its end within those limits is left out as `too long to check`. It is never sent and does
+  not stop the skill from being shared.
 
 A left-out folder is listed once, not file by file. A binary file is left out whatever its name, and it does not
 count towards the 50 files. In `left_out`, a character other than a letter, digit, `.`, `_`, `-` or `/` in a path
