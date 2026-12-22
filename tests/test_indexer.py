@@ -427,6 +427,30 @@ def test_a_lost_state_file_drops_no_repository_that_fails_or_is_filtered_out(two
     assert set(loaded.have) == {BETA}
 
 
+@pytest.mark.parametrize("between", [{"down": ["alpha"]}, {"down": ["alpha"], "only": "alpha"}])
+def test_a_repository_never_read_since_the_state_was_lost_goes_with_its_own_source(two_sources, loaded, monkeypatch, between):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    two_sources.state.unlink()
+    index_repo = runmod.index_repo
+
+    def beta_fails(repo, *args):
+        if repo.key == BETA:
+            raise RuntimeError("git fetch failed")
+        return index_repo(repo, *args)
+
+    monkeypatch.setattr(runmod, "index_repo", beta_fails)
+    two_sources(down=["alpha"])  # beta is listed and cannot be read
+    loaded()
+    two_sources(**between)
+    loaded()
+    assert loaded.have == before
+    two_sources(down=["alpha"], gone=["beta"])  # alpha never comes back, and beta's own source does not list it now
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+
+
 def test_rows_that_may_come_from_a_symlink_do_not_stay_on_a_lost_state_file(two_sources, loaded):
     two_sources()
     loaded()

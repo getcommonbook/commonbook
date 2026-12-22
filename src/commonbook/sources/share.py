@@ -171,16 +171,25 @@ def _mixed(m: re.Match[str]) -> bool:
 
 
 # The end of a name that says something about a secret and does not hold it: token_endpoint, password_hasher, secretName.
-_ABOUT = re.compile(r"(?i)(?:endpoint|ur[il]|path|file|dir|hasher|alg|algorithm|method|type|name|ref|class|model|env|header"
-                    r"|account|arn|izer)$")
+# A whole word of the name, so PASSWORD_PROFILE does not end in "file".
+_PLACES = "endpoint|ur[il]|path|file|dir"
+_KINDS = "hasher|alg|algorithm|method|type|name|ref|class|model|header|arn"
+_ABOUT = re.compile(rf"(?:^|_)(?i:{_PLACES}|{_KINDS})$|(?<=[a-z0-9])(?=[A-Z])(?i:{_PLACES}|{_KINDS})$|^izer$")
+_ABOUT_PLACE = re.compile(rf"(?:^|_)(?i:{_PLACES})$|(?<=[a-z0-9])(?=[A-Z])(?i:{_PLACES})$")
 # One part of a readable name: words in one case or in camelCase, with at most one number (sha256, b64encode, PBKDF2Hasher).
 # A random value changes case and has digits all over. Every run of letters can be read in one way only, so this is linear.
 _LETTERS = r"(?:(?:[A-Z]+(?![A-Za-z])|[A-Z]?[a-z]{2,}(?![a-z]))+|[A-Za-z])?"
 _WORD = re.compile(rf"{_LETTERS}\d{{0,4}}{_LETTERS}|\d{{1,12}}")
+# Digits that belong to a term or a version. Any other digit in readable words can be a year or number in a password.
+_TERM = re.compile(r"(?i:(?<![a-z])(?:sha(?:1|224|256|384|512)|md5|oauth2|saml2|base64|b64|utf8|pbkdf2|argon2|s3|k8s"
+                   r"|v\d{1,2}|(?:db|app|key|token)\d))(?!\d)|(?<=[a-z])V\d{1,2}(?![\da-z])")
 _DATE = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-][\d:]+)?")
-_PLACE = re.compile(r"https?://|(?:~|\.{0,2})/[^/]+/|your[_-]")  # a web address, a path or a placeholder
+_PLACE = re.compile(r"https?://[^/]+/|(?:~|\.{1,2})/|/(?:app|etc|home|mnt|opt|root|run|secrets|srv|tmp|usr|var|vault)/")
+_PLACEHOLDER = re.compile(r"your[-_](?:[a-z]+[-_])*(?:key|token|secret|password)(?:[-_]\d+)?")
 _SETTING = re.compile(r"(?:settings|config|cfg|conf|self|this|process|import|os|env|environ|args|opts|options|params|props"
-                      r"|ctx|context|var|local|module|secrets|credentials|creds)\.")
+                      r"|ctx|context|var|local|module|secrets|credentials|creds)\.(?:\w+\.)*\w*(?i:key|token|secret|password)\w*")
+_ENV_LINE = re.compile(r"[A-Z0-9_]+[=:]")
+_NAMED_INSIDE = re.compile(r"(?i)(?:password|passwd|secret|token|api[_-]?key)\w{0,40}:")  # a value with a name of its own
 _LITERAL = re.compile(r"['\"]([^\s'\"]{12,200})['\"]")
 
 
@@ -188,28 +197,37 @@ def _words(value: str) -> bool:
     return all(_WORD.fullmatch(part) for part in re.split(r"[-_./:]", value))
 
 
-def _code(m: re.Match[str], value: str) -> bool:
-    """Whether a readable value without quotes is code: a call or lookup, a setting, or any variable behind a name in
-    quotes ({"api_key": openai_v1_key}). Not when a text that can be a secret follows it on the line."""
-    after = m.string[m.end():m.end() + 200]
-    if m.group("quote") or any(_mixed_text(t) and (t.isalnum() or not _words(t)) for t in _LITERAL.findall(after)):
+def _code(m: re.Match[str], value: str, after: str) -> bool:
+    """Whether a readable value without quotes is code: a call or lookup (hashlib.sha256(data)), a setting that names
+    what it holds (settings.openai_v1_key), or any variable behind a name in quotes ({"api_key": openai_v1_key}). Not
+    in NAME=value or NAME: value, which is how an env file looks, and not with a number between the brackets."""
+    if m.group("quote") or _ENV_LINE.match(m.group(0)) or not ("." in value or "_" in value):
         return False
-    joined = "." in value or "_" in value
     if after[:1] in ("(", "["):
-        closed = (")" if after[0] == "(" else "]") in after or not after[1:].strip()
-        return closed and (joined or value[0].islower())
-    return _SETTING.match(value) is not None or (m.group("named") is not None and joined)
+        return not after[1:2].isdigit() and ((")" if after[0] == "(" else "]") in after or not after[1:].strip())
+    return _SETTING.fullmatch(value) is not None or m.group("named") is not None
 
 
 def _secret(m: re.Match[str]) -> bool:
-    """Whether the value behind a name like password or api_key can be a secret. Anything with a digit and a letter
-    can, except a date and what is made of readable words and is an address, a path, a placeholder, code, or the value
-    of a name that is only about a secret."""
+    """Whether the value behind a name like password or api_key can be a secret. When in doubt it is: the sender can
+    write a line differently, and a password that was shared cannot be taken back. Only a value of readable words is
+    let through, with no digits but those of a term or version, when it is code, a web address or a path. Behind a name
+    in quotes (JSON) also a date, a placeholder, and any readable value of a name that is only about a secret."""
     value = m.group("value").rstrip("\\,;")
-    if not _mixed(m) or _DATE.fullmatch(value):
+    if not _mixed(m):
         return False
-    place = _PLACE.match(value)
-    return not (_words(value.removeprefix("~")) and (place or _ABOUT.search(m.group("about")) or _code(m, value)))
+    named, about = m.group("named") is not None, m.group("about")
+    if named and (_DATE.fullmatch(value) or _PLACEHOLDER.fullmatch(value)):
+        return False
+    if len(value) > 200 or not _words(value.removeprefix("~")) or _NAMED_INSIDE.search(value):
+        return True
+    if named and _ABOUT.search(about):
+        return False
+    after = m.string[m.end():m.end() + 200]
+    if any(_mixed_text(t) and (t.isalnum() or not _words(t)) for t in _LITERAL.findall(after)):
+        return True  # a text that can be a secret follows it on the line
+    place = _PLACE.match(value) or (value[0] == "/" and _ABOUT_PLACE.search(about))
+    return any(c.isdigit() for c in _TERM.sub("", value)) or not (place or _code(m, value, after))
 
 
 # (kind, pattern, extra test). Kinds are what the caller is told; the matched text is never returned.

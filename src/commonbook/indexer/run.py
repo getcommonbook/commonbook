@@ -318,6 +318,7 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     if isinstance(saved_kept, dict):  # found safe to keep earlier, each with the version that wrote its rows
         kept = {str(k): _version(v) for k, v in saved_kept.items()}
     named = {*state, *kept, *old}
+    tracked = set(listed_by)  # also those listed since state.json was lost and not read yet
     secret_envs = token_envs(cfg)
     t0 = time.time()
     down: dict[str, str] = {}  # the sources that could not be listed, and why
@@ -384,10 +385,12 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     held = {*state, *kept}
     away = {k for k in listed_by if k not in seen and (only or unlisted(k))}
     unknown = _unknown(saved.get("unknown"), "_version" not in saved, not down and not only, listed, seen - held,
-                       away - held, set() if only else named - seen - held)
+                       away - held,
+                       set() if only else (named | {k for k in tracked if not unlisted(k)}) - seen - held)
     if unknown:
         doc["unknown"] = unknown
-        held.update(unknown.get("among", []))
+        # Remember who listed them: a source that answers and no longer lists one tells that it is gone.
+        held.update(unknown["among"] if "among" in unknown else listed_by.keys() - set(unknown["except"]))
     sources = {k: v for k, v in listed_by.items() if v and k in held}
     if sources:
         doc["sources"] = sources

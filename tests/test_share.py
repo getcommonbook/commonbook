@@ -457,7 +457,7 @@ def test_find_private_names_the_line_and_kind_never_the_value(line, kind):
     "token: the value from your admin",
     'token = os.environ["GITEA_TOKEN_V2"]', '"password": "<your password>"', '{"api_key": "${API_KEY_2}"}',
     "token = base64.b64encode(raw)", "secret=hashlib.sha256(data).hexdigest()", "const token = process.env.GITEA_TOKEN;",
-    "'token': 'your-token-123456'", "token_url: https://id.example/oauth2/token", "tokenizer: bert-base-uncased-v2",
+    "'token': 'your-token-123456'", "token_url: https://id.example/oauth2/token",
     '"max_tokens": 4096, "temperature": 0', "password: ********", "Files are in /home/user.", "/home/your-name/x",
     "See section 10.2.3 and version 10.2.3.4.5.", "Names that start with npm_ or AIza are keys",
     "curl https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X" * 24,
@@ -482,6 +482,18 @@ SECRET_LINES = [
     "PASSWORD_PROD=correct-horse-" + "battery-42", "password: correct.horse." + "battery42", "password=hunter2" + "hunter2",
     "password=Summer" + "2024Pass(x", "password=letmein" + "_please_42", "secret: 3f2a9c1e-77b0-4d1e-9a55-" + "0c1d2e3f4a5b",
     'api_key = base64.b64decode("' + _R + _R + '")', f'token = settings.openai_v1_key or "{_R}"',
+    f'token_url: https://id.example/oauth2/token secret "{_R}"',
+    # readable ones that look a little like code, a path, a placeholder or the value of another kind of name
+    "DB_PASSWORD=welkom2024" + "thuis(1)", "password=summer2024" + "pass[1]", "DB_PASSWORD=local." + "admin2024",
+    "password = config.Summer" + "2024Pass", "password=Summer_2024" + "x(now)", "SERVICE_PASSWORD_ACCOUNT=Summer" + "2024Pass",
+    "PASSWORD_PER_ENV=Winter" + "2025Pass", "PASSWORD_PROFILE=Summer" + "2024Pass", "SECRET_NAME=correct-horse-" + "battery-42",
+    "API_KEY_HEADER=Summer" + "2024Pass", "token_endpoint: Summer" + "2024Pass", "PASSWORD_FILE=Summer" + "2024Pass",
+    "password=/Summer/" + "2024Pass", "password=~/Summer/" + "2024Pass", "token=your_Summer" + "2024Pass",
+    "password=https://Summer" + "2024Pass", '"password": summer_2024' + "_pass", '"token": "your_Summer' + '2024Pass"',
+    "DB_PASSWORD=welkom_thuis_v2(nu)", "DB_PASSWORD: welkom_thuis_v2(nu)", "password: welkom_thuis_v2(1)", '"password": "/Summer/' + '2024Pass"', '"token_url": "x/password:Summer' + '2024Pass"',
+    # refused since the first version, and the sender can write them differently
+    "token: your-token-123456", "PASSWORD_HASHER=pbkdf2_sha256", "tokenizer: bert-base-uncased-v2", "secretName: web-tls-v2-cert",
+    "const token = decodeBase64Url(raw);", "TOKEN_EXPIRES=2026-12-22T10:00:00+01:00",
     f"password=hashlib.sha256('{_R}')", f"AWS_SECRET_ACCESS_KEY={_R}/{_R}+{_R}", f"token = {_R}  # rotate in 2027",
 ]
 
@@ -496,24 +508,24 @@ ORDINARY_LINES = [
     '{"token_endpoint": "/oauth2/v1/token"}', '"password_hasher": "pbkdf2_sha256"', '{"token_url": "https://id.example/oauth2/v1/token"}',
     '"token_endpoint_auth_method": "client_secret_basic_v2",', '"tokenizer": "cl100k_base_v2"', '"tokenizer_class": "LlamaTokenizerFast2",',
     '"requested_token_type": "urn:ietf:params:oauth:token-type:saml2"', '"token_expires_at": "2026-12-22T10:00:00Z"',
-    '"passwordFile": "/run/secrets/db_password_v2"', '"secretName": "web-tls-v2-cert"', '"api_key_env": "OPENAI_API_KEY_V2"',
+    '"passwordFile": "/run/secrets/db_password_v2"', '"secretName": "web-tls-v2-cert"',
     '{\\"token_endpoint\\": \\"/oauth2/v1/token\\"}',
     # Python
     '{"api_key": settings.openai_v1_key}', "client = Client(api_key=settings.openai_v1_key, timeout=5)", '{"token": oauth2_access_token}',
-    "PASSWORD_HASHER = 'django.contrib.auth.hashers.PBKDF2PasswordHasher'", "token = self.oauth2_session.token_v2",
+    "token = self.oauth2_session.token_v2",
     'token = os.environ["GITEA_TOKEN_V2"]', "secret = hashlib.sha256(data).hexdigest()", "password = decode_base64_text(",
     'api_key = config.lookup_v2("openai_key_2")', "token = oauth2_client.fetch_token(code)", "def login(password: str, token: str = None):",
     # TypeScript
     "const token = process.env.GITEA_TOKEN_V2;", "const apiKey = import.meta.env.VITE_API_KEY_V2;", "  apiKey: config.openaiV1Key,",
-    "const token = decodeBase64Url(raw);", "  secret: this.config.webhookV2Secret,",
+    "  secret: this.config.webhookV2Secret,",
     # YAML
-    "secretName: web-tls-v2-cert", "tokenUrl: https://id.example/oauth2/token", "tokenizer: bert-base-uncased-v2",
+    "tokenUrl: https://id.example/oauth2/token", "token_endpoint: /oauth2/v1/token",
     "password_file: ./secrets/db1/password.txt", "token: ${{ secrets.DEPLOY_TOKEN_V2 }}", 'password: "{{ vault_db1_password }}"',
     # env files and shell
-    "DB_PASSWORD_FILE=/run/secrets/db1-password", "PASSWORD_HASHER=pbkdf2_sha256", "TOKEN_EXPIRES=2026-12-22T10:00:00+01:00",
+    "DB_PASSWORD_FILE=/run/secrets/db1-password", "PASSWORD_FILE=./secrets/password-v2.txt",
     'TOKEN="$(cat /run/secrets/token1)"', "API_KEY=${OPENAI_API_KEY_V2}", "TOKEN_PATH=~/.config/app1/token.txt", "API_KEY=<your-key-123456>",
     # docs
-    "API key: https://console.example/settings/v1/keys", "token: your-token-123456", "| token_endpoint | /oauth2/v1/token |",
+    "API key: https://console.example/settings/v1/keys", "| token_endpoint | /oauth2/v1/token |",
     "Passwords: at least 12 characters, one digit", "secret: /run/secrets/db1_password",
 ]
 
@@ -523,9 +535,24 @@ def test_an_ordinary_line_about_a_secret_is_left_alone(line):
     assert share.find_private(line) == []
 
 
+def test_a_readable_password_the_first_pattern_found_is_still_found_in_every_notation():
+    names = ("PASSWORD", "DB_PASSWORD", "password", "db_password", "SERVICE_PASSWORD_ACCOUNT", "PASSWORD_PER_ENV", "PASSWORD_PROFILE",
+             "PASSWORD_FILE", "token", "token_url", "tokenEndpoint", "secretName", "API_KEY_HEADER", "client-secret", "apiKeyType")
+    words = ("summer2024pass", "Summer2024Pass", "Summer_2024_pass", "summer.2024.pass", "summer-2024-pass", "welkomthuis24", "local.admin2024",
+             "config.admin2024", "self.Summer2024Pass", "your_Summer2024Pass", "/Summer/2024Pass", "~/Summer/2024Pass", "./summer2024pass",
+             "/etc/summer2024pass", "https://summer2024pass", "https://id.example/summer2024", "correct-horse-battery-42", "Winter25Winter")
+    tails = ("", "(1)", "[1]", "(x", "(now)", ";", ",", "!", ")", " # note")
+    shapes = ("{}={}{}", "export {}={}{}", "{}='{}{}'", '{}="{}{}"', "{}: {}{}", '  {}: "{}{}"', "{} = {}{}", "const {} = '{}{}';",
+              "f({}={}{})", "- {}: {}{}", "--{}={}{}", "{{{}: '{}{}'}}")
+    lines = [shape.format(n, w, tail) for n in names for w in words for tail in tails for shape in shapes]
+    found = [line for line in lines if any(re.search(r"\d", m["value"]) and re.search(r"[A-Za-z]", m["value"])
+                                           for m in _FIRST_SECRET_VALUE.finditer(line))]
+    assert len(found) > 20_000 and [line for line in found if not share.find_private(line)] == []
+
+
 @pytest.mark.parametrize("names, most", [
     (("PASSWORD", "db_password", "api-key", "apikey", "client_secret", "TOKEN", "secret_v2"), 0),
-    (("token_url", "secretName", "passwd_file"), 5),  # not where a secret belongs: a few random ones read like a name
+    (("token_url", "secretName", "passwd_file"), 0),
 ])
 def test_a_random_secret_the_first_pattern_found_is_still_found(names, most):
     import random
@@ -560,6 +587,7 @@ def test_find_private_sees_no_secret_in_the_skills_and_docs_of_this_repository()
 @pytest.mark.parametrize("line", ["a" * 65536, "a." * 32768, "token" * 13000, "a:" * 32768, "eyJ" * 21000, "1." * 32768,
                                   "AIza" * 16384, "npm_" * 16384, "hooks.slack" + ".com/services/a/" * 4000, '"token":"' * 7000,
                                   "secret=" * 9000, "token=a.b2_cccccccc('" * 3200, "token_url=/a/" + "aB" * 32000 + "1", "secret=" + "a-" * 32000 + "1!",
+                                  "secret=config." + "key" * 21000 + "1-", "secret=config." + "a." * 32000 + "v1",
                                   "-eyJ" * 16384, ".eyJaaaaaaaaaaa" * 4000, "sk-" * 21000, "a@" * 32768, "x://a:" * 10000])
 def test_find_private_is_fast_on_a_long_hostile_line(line):
     started = time.monotonic()

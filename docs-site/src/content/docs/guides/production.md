@@ -106,6 +106,11 @@ half-way, is made again. A `state.json` that is missing or cannot be read counts
 repository again. A repository that cannot be read in that cycle, for example because its source is down, stays in search
 until it can be read or its source no longer lists it. Only rows from before index format 3 are removed.
 
+One case needs you. When `state.json` was lost and a repository was removed or made private before the next cycle,
+nobody can tell which source it came from. It then stays in search until a cycle in which every source answers. `stale`
+names it. If a source that is down will not come back, remove it from `repos.yaml`: the next cycle in which all the
+other sources answer removes what no source lists, the repositories of the removed source too.
+
 ## When the database is down
 
 The server keeps running and works again by itself when the database is back.

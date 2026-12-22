@@ -83,6 +83,10 @@ and the answer says why. The full list of path and character rules is in the
 A proposal is one commit with all its files on a new branch, made with Gitea's "Modify multiple files in a
 repository" call, plus one pull request.
 
+A value after `password`, `secret`, `token` or `api_key` that has a digit and a letter is refused when in doubt. A path
+(`./secrets/password-v2.txt`), a web address or code (`settings.openai_v1_key`) made of readable words passes. A refused
+line that holds no secret has to be written differently, for example with `<your token>` as the value.
+
 The pattern check has limits. It does not know a host name, a person or a customer, so it cannot catch them. That is
 why the agent is told to remove them first and to show the user the text, and why the administrator reads the
 proposal before approving it.
