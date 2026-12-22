@@ -15,6 +15,7 @@ sanitize_hit() one hit with every indexed field cleaned and capped; present(), t
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import os
@@ -84,7 +85,6 @@ HINT_SKIP_FOLDERS = tuple(
 # Tags around a pasted or forwarded text; a notification or message tag says that a program wrote it.
 _LEADING_TAGS = re.compile(r"(?:<[^<>]{1,200}>\s*)+")
 _MACHINE_TAG = re.compile(r"<(?:task|agent|teammate|cross-session|session)[-_](?:notification|message)\b", re.I)
-_NOTICE_TAG = re.compile(r"<(?:task|agent|teammate|cross-session|session)[-_]notification\b", re.I)
 # A notice that a program writes about a session, not a message somebody wrote.
 _NOTICE_HEADER = re.compile(r"\[cross-session\b[^\[\]]{0,80}\bnotice\](?!\()", re.I)
 # "[from billing-agent]" (nothing but one name, that opens with a small letter) or "[relay van ops, pane 2]" (a name and
@@ -92,57 +92,62 @@ _NOTICE_HEADER = re.compile(r"\[cross-session\b[^\[\]]{0,80}\bnotice\](?!\()", r
 _SENDER_HEADER = re.compile(
     r"\[(?:(?:from|van) (?-i:[a-z])[\w.:@/-]*"
     r"|[^\[\]]{0,80}?\b(?:from|van) [\w.:@/-]+, (?:pane|session|sessie) [^\[\]]{1,80})\](?!\()", re.I)
-# What a message says when it asks for nothing, at the start of a part of it. "No action needed for the export" is about
-# the export only, so that does not count.
+# A message that says this is held, unless something else in it asks for work.
 _NO_WORK = re.compile(
-    r"(?:^|[.:;!,)\]>(]\s*|\s[-\u2013\u2014]\s)(?:(?:there|this|it) is |(?:er|dit) is )?"
-    r"(?:fyi|for your information|ter info(?:rmatie)?|nothing (?:for you )?to do|niets te doen"
-    r"|no action (?:is )?(?:needed|required|necessary)|geen actie (?:nodig|vereist)"
-    r"|you (?:don't|do not) (?:need|have) to do anything|(?:je|jij|jullie|u) hoef(?:t|ven)? (?:nu |verder )?niets te doen)"
-    r"\b(?!\W*(?:for(?! now\b)|on|with|in|voor|op|met|bij)\b)", re.I)
-# A sentence with one of these reports what was done, answers or gives thanks. The word opens a part of the sentence or is
-# said of something: "Done, no errors", "the export is done". Not "get the export done" or "thanks in advance".
-_DONE = re.compile(
-    r"(?:(?:^|[.:;!,)\]>]\s+)|\b(?:is|are|was|were|been|zijn|waren|werd) (?:now |all |nu |al |weer )?)"
-    r"(?:(?:done(?! by\b)|finished|completed?|resolved|fixed|klaar|gereed|afgerond|voltooid|opgelost|gelukt)"
-    r"|(?:thanks|thank you|dank|bedankt)(?! (?:in advance|alvast)\b)|in (?:answer|reply|response) to"
-    r"|(?:in )?antwoord op)\b", re.I)
-# Asks for something without a question mark or an order: "We need a script", "Er moet een back-up komen".
-_NEEDS = re.compile(
-    r"\b(?:needs?|needed|must|should|(?:have|has|is|are) to|wants?|(?:would|'d) like|(?:can|could|would|will) you|you (?:can|may)"
-    r"|nodig|moet|moeten|mag|mogen|wil|willen|zou|zouden|(?:kun|kunt|kan|kunnen) (?:je|jij|jullie|u)"
-    r"|(?:je|jij|jullie|u) (?:kunt|kan|kunnen))\b", re.I)
-# Takes something back from "it is done" or "no action needed", or says when it will be true.
-_NOT_YET = re.compile(
-    r"\b(?:not|never|yet|but|however|except|unless|until|when|once|if|before|after"
-    r"|niet|nooit|nog|maar|echter|behalve|tenzij|tot|totdat|wanneer|zodra|als|indien|voordat|nadat)\b", re.I)
-_SENTENCES = re.compile(r"[.;!](?:\s+|$)")
-_PARTS = re.compile(r"[.:;!,)\]>]+(?:\s+|$)|\s*\(|\s[-\u2013\u2014]\s|\b(?:and|so|then|now|next|also|en|dus|dan|nu|daarna|ook)\b", re.I)
-# How a part opens that tells something: a small word that no order opens with, a number, or what was done.
-_TELLS = re.compile(
-    r"\W*(?:$|\d|(?:the|an?|this|that|these|those|its?|i|we|they|he|she|there|all|both|everything|nothing|no"
-    r"|de|het|een|dit|dat|deze|die|er|ik|wij|we|zij|ze|hij|alle|alles|beide|niets|geen)\b"
-    r"|(?!embed\b|\w*eed\b)\w+ed\b|ge\w+[dt]\b)", re.I)
+    r"\b(?:no action (?:is )?(?:needed|required|necessary)|geen actie (?:nodig|vereist)"
+    r"|you (?:don't|do not) (?:need|have) to do anything|(?:je|jij|jullie|u) hoef(?:t|ven)? (?:nu |verder )?niets te doen)\b", re.I)
+_QUESTION = re.compile(r"\?(?!\w)")
 # Where a sentence opens, also behind a yes or a "then": "Approved, now rotate the token".
 _OPENS = (r"(?:^|[.:;!)\]>-]\s+)(?:(?:yes|ok|okay|approved|agreed|go ahead|ja|oke|akkoord)\b\W*)?"
           r"(?:(?:and|then|now|next|en|dan|nu|daarna)\b\W*){0,2}")
 _ASKS = re.compile(
-    r"\?(?!\w)|\b(?:please|(?:can|could|would|will) you|(?:kun|kan|wil|zou) je|(?:kunt|wilt|zou) u|graag)\b"
+    r"\b(?:please|graag|(?:can|could|would|will) you|(?:kun|kan|wil|zou) (?:je|jij)|(?:kunt|kan|wilt|wil|zou) u"
+    r"|(?:kunnen|willen|zouden) jullie|you (?:must|should|need to|have to)|(?:je|jij|jullie|u) (?:moet|moeten|dient))\b"
+    # The sender says what is needed. Not that somebody else needs it, or that nothing is needed.
+    r"|\b(?:(?:we|i) (?:also |now |still |really )?need|(?:we|i) want (?:an?|you|this|that|it)|(?:would|'d) like (?:an?|you)"
+    r"|there (?:must|should|has to|needs to) be|er (?:moet|moeten)|your task is|(?:je|jouw) taak is"
+    r"|(?:(?:ik|we|wij) (?:heb|hebben)|(?:heb|hebben) (?:ik|we|wij)) (?:(?!\b(?:geen|niet|niets)\b)[^.:;!?]){0,80}?\bnodig)\b"
     # A sentence that opens as a task: "Check the export", "Taak: ...", "1) Voer de controle uit". Not "Update: done".
     r"|" + _OPENS + r"(?:(?:task|request|question|taak|opdracht|verzoek|vraag)\b|(?:check|run|do|make|create|build|write"
     r"|fix|update|find|look|read|test|review|add|remove|install|start|stop|controleer|voer|doe|maak|bouw|schrijf|herstel"
     r"|zoek|kijk|lees|beoordeel|voeg|verwijder|installeer|zet|geef|haal)\b(?![-_/:]))", re.I)
-# Any other order, seen from its form: a sentence that opens with one word and then what to do it to ("Rotate the token",
-# "Verplaats nu alle facturen"), or that says what you must do. Not one that opens with a small word ("In the", "Is de")
-# or with what was done ("Rotated the token").
-_ORDERS = re.compile(
-    r"\b(?:you (?:must|should|need to|have to)|(?:je|jij|jullie|u) (?:moet|moeten|dient))\b|" + _OPENS +
-    r"(?!(?:\w+ed|\w+ing|ge\w+[dtn]|and|or|but|so|if|when|while|then|now|next|also|only|both|all|in|on|at|of|for|to|by"
-    r"|from|with|after|before|since|under|over|as|is|are|was|were|has|have|had|not|no|yes|that|this|it|i|we|you|they"
-    r"|what|which|who|en|maar|dus|als|toen|dan|nu|daarna|ook|alleen|beide|alle|op|aan|bij|voor|naar|van|met|na|sinds"
-    r"|onder|door|uit|tot|zijn|waren|heeft|heb|hebben|niet|geen|ja|nee|dat|dit|die|deze|het|ik|wij|je|jij|jullie|zij|ze"
-    r"|hij|wat|wie|omdat|zodat|want|per|via|the|de|een|a|an)\b)[^\W\d_]+ (?:(?:now|then|also|nu|dan|daarna|ook) )?"
-    r"(?:the|a|an|your|my|our|this|these|that|all|every|de|het|een|je|jouw|mijn|onze|deze|dit|die|alle|elke)\b", re.I)
+
+# Any other order is seen from its form (_is_order), so that the verb need not be known.
+# A sentence starts after the end of another, a label ("Next:") or a number in a list. Not after a bracket or a semicolon:
+# what follows those can go on with a report.
+_SENTENCE_END = re.compile(r"(?<=[.:!?>])\s+|(?:^|\s)\(?\d{1,2}[.)]\s+|\s[-\u2013\u2014]\s")
+# "Onderzoek of de export draait": this "of" is not the English one in "Migration of db-2 completed".
+_DUTCH_OF = re.compile(r"\bof(?= (?:de|het|een|er|je|jullie|we|dit|dat|die|alle)\b)", re.I)
+# Words that can stand before the order: "Thanks, now rotate the token".
+_BEFORE_ORDER = frozenset(
+    "yes ok okay approved agreed thanks thank you done and then now next also first fyi"
+    " ja oke akkoord dank dankjewel bedankt klaar en graag".split())
+_BETWEEN = frozenset("now then also first nu dan daarna ook eerst".split())  # "Verplaats daarna alle facturen"
+# Small words that a sentence can open with, but an order does not.
+_NO_VERB = frozenset(
+    "or but so if when while only both all each some many most more in on at of for to by from with without after before"
+    " since under over during per via as because is are was were be been has have had will can may not no nothing never"
+    " that this these those there here it its i we you they he she my your our their his her what which who how why where"
+    " the a an still already again just probably maybe sorry hello hi today yesterday tomorrow last new good great"
+    " maar dus als toen terwijl alleen beide alles elke sommige meer op aan bij voor naar van met zonder na sinds onder"
+    " door uit tot tijdens volgens omdat zodat want zijn waren heeft heb hebben had wordt worden werd zal kan niet geen"
+    " niets nooit nee dat dit die deze daar hier het ik wij je jij jullie u zij ze hij er mijn jouw uw onze ons hun wat"
+    " welke wie hoe waarom waar de een nog al weer toch wel misschien waarschijnlijk hallo hoi vandaag gisteren morgen"
+    " laatste nieuwe nieuw goed mooi ter alle dan nu daarna ook eerst".split())
+_OBJECT = frozenset(
+    "the a an your my our this these that all every de het een je jouw mijn onze deze dit die alle elke".split())
+# With one of these the sentence tells how something is or went ("Exporter runs on db-3"), or says to leave it.
+_REPORTS = frozenset(
+    "is are was were has have had will can did does runs works fails gives shows says stays looks seems needs went came"
+    " staat staan stond loopt lopen draait draaien werkt werken geeft geven krijgt krijgen komt komen gaat gaan blijft"
+    " blijven ziet zegt lijkt faalt heeft hebben had zijn waren wordt worden werd werden zal zullen kan kunnen moet"
+    " moeten mag wil willen wants said zei klopt kloppen slaagt stopt i we he she they ik wij hij"
+    " not nothing never niet niets nooit geen".split())
+# What was done: "completed", "gedaan", "teruggezet". Not "need" or "feed".
+_DONE = re.compile(r"(?!\w*eed$|embed$)\w+ed|(?:aan|af|bij|door|in|mee|om|op|over|terug|uit|weg)?ge\w{2,}[dtn]")
+# After such a word comes what the order is about: "Explain how the exporter runs".
+_SUBCLAUSE = frozenset("why how what which that whether where when if until because so"
+                       " waarom hoe wat welke dat waar wanneer als tot totdat omdat zodat die".split())
 # Asks to make or work out something, in words that are all in _GO_VOCABULARY: "make an agent for this".
 _NEW_WORK = re.compile(
     r"\bmake\b(?! (?:no |any )?assumptions?\b)|\bstel\b(?! (?:geen |meer |veel )?vragen\b)|\bwerk\b.*\buit\b"
@@ -179,33 +184,41 @@ def agent_prefixes() -> tuple[str, ...]:
     return tuple(p for p in (_one_line(x).casefold() for x in (os.environ.get(AGENT_PREFIXES_ENV) or "").split(",")) if p)
 
 
-def _tells(text: str) -> bool:
-    """Whether every part of the text opens as something that is told. An unknown word can be an order."""
-    return all(_TELLS.match(part) or _DONE.match(part.strip()) for part in _PARTS.split(text))
-
-
-def _only_reports(body: str, notice: bool) -> bool:
-    """Whether a message shows that it asks for nothing. It has to say so, with only things told after that, or every
-    sentence in it has to report something as done, answer or give thanks. A notice from a program needs no such sign."""
-    rest = _NO_WORK.sub(". ", body)
-    if _ASKS.search(rest) or _ORDERS.search(rest) or _NEEDS.search(rest):
+def _is_order(sentence: str) -> bool:
+    """Whether a sentence looks like an order, also with an unknown verb: "Rotate tokens on db-2". It opens with a plain
+    word that is no small word, and has an object right after it, or at least three words and no sign of a report."""
+    if sentence.endswith(":"):  # a label: "Answer to your question:"
         return False
-    if notice:
+    words = [w.strip(".,;!?()[]\"'").casefold() for w in _DUTCH_OF.sub("whether", sentence).split()]
+    while words and words[0] in _BEFORE_ORDER:
+        del words[0]
+    if len(words) < 3 or not words[0].isalpha() or words[0] in _NO_VERB or _DONE.fullmatch(words[0]):
+        return False
+    if words[1] in _OBJECT or (words[1] in _BETWEEN and words[2] in _OBJECT):
+        return not _REPORTS.intersection(words[2:3])
+    main = list(itertools.takewhile(lambda w: w not in _SUBCLAUSE, words[1:]))
+    if _REPORTS.intersection(main):
+        return False
+    # "Tests passed", but not "Deploy the fixed exporter"
+    return not any(_DONE.fullmatch(w) and before not in _OBJECT for before, w in zip(words, main))
+
+
+def _asks_for_work(message: str, notice: bool) -> bool:
+    """Whether a message from another agent asks for work. Every question counts, but after "no action needed" only one
+    that asks to do something. A notice from a program holds names and titles, so an order is not looked for there."""
+    rest = _NO_WORK.sub(". ", message)
+    if _ASKS.search(rest) or (rest == message and _QUESTION.search(message)):
         return True
-    if none := _NO_WORK.search(body):
-        after = _NO_WORK.sub(". ", body[none.end():])
-        return _tells(after) and not _NOT_YET.search(after)
-    sentences = [x for x in _SENTENCES.split(body) if x.strip()]
-    return bool(sentences) and not _NOT_YET.search(body) and all(_DONE.search(x) and _tells(x) for x in sentences)
+    return not notice and any(_is_order(x.strip()) for x in _SENTENCE_END.split(rest))
 
 
 def hold_reason(intent: str, prefixes: Sequence[str] = (), cut_at: int | None = None) -> str | None:
     """Why this prompt gets no hint, or None: then it asks for work, or may do so. Reads words only, in English and Dutch.
 
-    A message from another agent or a program is held only when it shows that it asks for nothing (_only_reports).
-    `cut_at` is the length the caller cuts prompts to: a message of that length may ask for something further on. From a
-    person, a prompt is held only when every word in it approves, chooses or says how to work, and it does not ask to
-    make or work out something: any other word next to the yes can be new work."""
+    A message from another agent or a program is held unless it asks for work (_asks_for_work). `cut_at` is the length
+    the caller cuts prompts to: a message of that length may ask for something further on, unless it says that no action
+    is needed. From a person, a prompt is held only when every word in it approves, chooses or says how to work, and
+    it does not ask to make or work out something: any other word next to the yes can be new work."""
     text = _one_line(intent)
     tags = _LEADING_TAGS.match(text)
     bare = text[tags.end():] if tags else text
@@ -213,11 +226,11 @@ def hold_reason(intent: str, prefixes: Sequence[str] = (), cut_at: int | None = 
     header = notice or _SENDER_HEADER.match(bare)
     prefix = next((p for p in prefixes if bare.casefold().startswith(p)), None)
     if header or prefix or (tags and _MACHINE_TAG.search(tags.group())):
-        if cut_at is not None and len(text) >= cut_at - 1:  # the cut can leave a space at the end, which is gone here
-            return None
         body = bare[header.end() if header else len(prefix or ""):].strip()
-        by_program = bool(notice or (tags and _NOTICE_TAG.search(tags.group())))
-        return HELD_AGENT if _only_reports(body, by_program) else None
+        cut = cut_at is not None and len(text) >= cut_at - 1  # the cut can leave a space at the end, which is gone here
+        if (cut and not _NO_WORK.search(body)) or _asks_for_work(body, bool(notice)):
+            return None
+        return HELD_AGENT
     if "?" not in text and not _NEW_WORK.search(text):
         words = re.findall(r"[^\W\d_]+", text.casefold())
         if words and _GO_VOCABULARY.issuperset(words):
