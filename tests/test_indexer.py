@@ -114,12 +114,15 @@ def test_a_nested_skill_or_mcp_server_inside_a_skill_folder_is_still_its_own_ent
     assert arts == {("skill", "skills/garden"), ("skill", "skills/garden/sub"), ("mcp", "skills/garden/server")}
 
 
-def test_a_skill_at_the_top_of_a_repository_owns_the_whole_repository(tmp_path):
+def test_a_skill_at_the_top_of_a_repository_does_not_swallow_the_repository(tmp_path):
     _w(tmp_path, "SKILL.md", "---\nname: whole\ndescription: The repository is one skill.\n---\n")
     _w(tmp_path, "README.md", "# Whole\n\nAbout the skill.\n")
-    _w(tmp_path, "scripts/run.sh", "#!/bin/sh\n# Part of the skill.\n")
-    _w(tmp_path, "docs/x.md", "# X\n\nPart of the skill.\n")
-    assert {(a.kind, a.path) for a in detect(tmp_path)} == {("skill", ".")}
+    _w(tmp_path, "scripts/run.sh", "#!/bin/sh\n# A script of the repository.\n")
+    _w(tmp_path, "docs/x.md", "# X\n\nA document of the repository.\n")
+    _w(tmp_path, "skills/inner/SKILL.md", "---\nname: inner\ndescription: A skill below the top.\n---\n")
+    _w(tmp_path, "skills/inner/scripts/go.sh", "#!/bin/sh\n# Part of inner.\n")
+    assert {(a.kind, a.path) for a in detect(tmp_path)} == {
+        ("skill", "."), ("tool", "scripts/run.sh"), ("doc", "docs/x.md"), ("skill", "skills/inner")}
 
 
 def test_files_inside_an_mcp_server_folder_stay_entries_of_their_own(tmp_path):
