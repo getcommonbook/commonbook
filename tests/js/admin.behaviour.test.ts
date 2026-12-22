@@ -195,7 +195,7 @@ describe("proposals", () => {
     expect(card.querySelector("img")).toBeNull();
     expect(shown[1].querySelector("pre")!.getAttribute("aria-label")).toBe("scripts/run.sh text of disk-report");
     // The buttons come after every file.
-    const approve = card.querySelector("button")!;
+    const approve = card.querySelector(".actions button")!;
     expect(shown[1].compareDocumentPosition(approve) & 4).toBe(4);
   });
 
@@ -220,7 +220,7 @@ describe("proposals", () => {
       posts.push(init.body!); return { status: 200, body: { ok: true } };
     } }), "t");
     await settle();
-    const approve = d.querySelector("article.proposal button") as HTMLButtonElement;
+    const approve = d.querySelector("article.proposal .actions button") as HTMLButtonElement;
     expect(approve.getAttribute("aria-label")).toBe("Approve disk-report");
     approve.click();
     const dialog = $("#confirm-dialog") as any;
@@ -246,7 +246,7 @@ describe("proposals", () => {
   test("a refused approve keeps the card and puts focus back on the button", async () => {
     const { d, $ } = page(adminRoutes({ "POST /admin/api/proposals/7/approve": () => ({ status: 409, body: { error: "the proposal changed" } }) }), "t");
     await settle();
-    const approve = d.querySelector("article.proposal button") as HTMLButtonElement;
+    const approve = d.querySelector("article.proposal .actions button") as HTMLButtonElement;
     approve.click();
     $("#confirm-yes").click();
     await settle();
@@ -505,5 +505,38 @@ describe("AI review", () => {
     await settle(40);
     expect(calls.some((c) => c.path.endsWith("/off"))).toBe(true);
     expect($("#review-status").textContent).toBe("The saved key is deleted.");
+  });
+});
+
+describe("review a proposal with AI", () => {
+  test("the button gives a waiting proposal its review, bound to the commit shown", async () => {
+    const { $, d, calls } = page(adminRoutes({
+      ["POST /admin/api/proposals/" + PROPOSAL.id + "/review"]: () => ({ status: 200, body: { ok: true, review: { verdict: "doubt", summary: "Unclear.", points: ["<b>x</b>"] } } }),
+    }), "t");
+    await settle();
+    const button = () => [...d.querySelectorAll("article.proposal button")].find((b) => /with AI/.test(b.textContent!)) as HTMLElement;
+    button().click();
+    await settle();
+    const call = calls.find((c) => c.path.endsWith("/review") && c.method === "POST")!;
+    expect(JSON.parse(call.body!)).toEqual({ sha: PROPOSAL.sha });
+    const card = d.querySelector("article.proposal")!;
+    expect(card.textContent).toContain("AI review: doubt");
+    expect(card.textContent).toContain("<b>x</b>");
+    expect(button().textContent).toBe("Review again with AI");
+    expect(d.querySelectorAll("article.proposal").length).toBe(1);
+    expect($("#status").textContent).toContain(": doubt.");
+  });
+
+  test("without a provider it says so, and the button works again", async () => {
+    const { $, d } = page(adminRoutes({
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [{ ...PROPOSAL, review: null }] } }),
+      ["POST /admin/api/proposals/" + PROPOSAL.id + "/review"]: () => ({ status: 409, body: { error: "the AI review is off; choose a provider first under AI review" } }),
+    }), "t");
+    await settle();
+    const button = [...d.querySelectorAll("article.proposal button")].find((b) => b.textContent === "Review with AI") as HTMLElement;
+    button.click();
+    await settle();
+    expect($("#status").textContent).toContain("choose a provider first");
+    expect(button.getAttribute("aria-disabled")).toBeNull();
   });
 });

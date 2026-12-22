@@ -1394,3 +1394,76 @@ async def test_the_tool_schema_refuses_more_files_than_the_limit(gitea):
         r = await client.call_tool("share_skill", {"skill_md": SKILL,
                                                    "files": {f"f{i}.md": "x" for i in range(share.FILES_MAX + 1)}})
     assert r.is_error and gitea.calls == []
+
+
+# ---------- an AI review on request, from the admin page ----------
+GOOD = {"verdict": "doubt", "summary": "Unclear.", "points": ["no owner"]}
+
+
+def _review(client, token=ALICE, sha=f"{7:040x}", number=7):
+    return client.post(f"{srv.ADMIN_API}/{number}/review", headers=_as(token), json={"sha": sha})
+
+
+def test_an_administrator_lets_the_ai_judge_a_waiting_proposal(gitea, caplog):
+    caplog.set_level("INFO", logger="commonbook.mcp")
+    share.propose(gitea.target, SKILL, files=FILES)
+    reviewer = FakeReviewer(GOOD)
+    with _admin_client(gitea, reviewer=reviewer) as client:
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"] is None
+        assert _review(client).json() == {"ok": True, "review": GOOD}
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"] == GOOD
+        reviewer.answer = GOOD | {"verdict": "ok"}  # once more: the new answer replaces the old one
+        assert _review(client).json()["review"]["verdict"] == "ok"
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"]["verdict"] == "ok"
+    assert reviewer.seen == [SKILL, SKILL] and dict(reviewer.seen_files[0]) == FILES
+    assert "admin=alice via=token review proposal=7" in caplog.text and "verdict=ok" in caplog.text
+
+
+def test_a_review_on_request_is_refused_when_it_should_be(gitea):
+    share.propose(gitea.target, SKILL)
+    reviewer = FakeReviewer(GOOD)
+    with _admin_client(gitea, reviewer=reviewer) as client:
+        assert client.post(f"{srv.ADMIN_API}/7/review", json={"sha": f"{7:040x}"}).status_code == 401
+        assert _review(client, token=BOB).status_code == 403
+        assert client.post(f"{srv.ADMIN_API}/7/review", headers=_as(ALICE), json={}).status_code == 400
+        changed = _review(client, sha="e" * 40)
+        assert changed.status_code == 409 and "changed after you opened it" in changed.json()["error"]
+        assert _review(client, number=99).status_code == 404
+    assert reviewer.seen == [] and "commonbook-review" not in gitea.pulls[7]["body"]
+    with _admin_client(gitea) as client:
+        off = _review(client)
+    assert off.status_code == 409 and "the AI review is off" in off.json()["error"]
+    assert srv.ADMIN_SESSION_PATHS.fullmatch(f"{srv.ADMIN_API}/7/review")
+
+
+def test_a_failed_review_on_request_says_why_and_can_be_tried_again(gitea):
+    from commonbook.review import ReviewError
+
+    share.propose(gitea.target, SKILL)
+    reviewer = FakeReviewer(GOOD, ReviewError("the review endpoint did not answer in time"))
+    with _admin_client(gitea, reviewer=reviewer) as client:
+        r = _review(client)
+        assert r.status_code == 200 and r.json() == {"ok": False, "error": "the review endpoint did not answer in time"}
+        reviewer.error = None
+        assert _review(client).json()["ok"] is True
+
+
+def test_one_review_on_request_at_a_time_per_proposal(gitea):
+    share.propose(gitea.target, SKILL)
+    started, finish = threading.Event(), threading.Event()
+
+    class Slow(FakeReviewer):
+        def review(self, skill_md, files=None):
+            started.set()
+            assert finish.wait(5)
+            return super().review(skill_md, files)
+
+    with _admin_client(gitea, reviewer=Slow(GOOD)) as client:
+        first = {}
+        t = threading.Thread(target=lambda: first.update(_review(client).json()))
+        t.start()
+        assert started.wait(5)
+        second = _review(client)
+        finish.set()
+        t.join(5)
+    assert second.status_code == 409 and "already reading" in second.json()["error"] and first["ok"] is True

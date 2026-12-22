@@ -593,6 +593,9 @@ dialog .actions{margin-block-start:var(--s5)}
     card.appendChild(summaryLine(proposal, isMcp));
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
     renderReview(card, proposal.review);
+    var judge = actionButton(proposal.review ? "Review again with AI" : "Review with AI", "btn sm soft", name);
+    judge.addEventListener("click", function () { reviewProposal(judge, proposal, name, card); });
+    card.appendChild(judge);
 
     var file = isMcp ? "MCP.md" : "SKILL.md";
     card.appendChild(make("h4", "", file));
@@ -675,6 +678,35 @@ dialog .actions{margin-block-start:var(--s5)}
       if (focusable(trigger)) { trigger.focus(); }
     }, function (err) {
       busy(false);
+      setStatus(err.message, "bad");
+      if (focusable(trigger)) { trigger.focus(); }
+    });
+  }
+
+  // The AI judges one proposal; the card is drawn again with the answer. The text goes to the provider only here, on
+  // a click. It may take a while, so the other buttons stay usable, and the card may be gone when the answer comes.
+  var REVIEW_MS = 55000;  // the server gives up on the model after 45 seconds
+  function reviewProposal(trigger, proposal, name, card) {
+    if (isBusy(trigger)) { return; }
+    var serial = loadSerial;
+    setBusy(trigger, true);
+    setStatus("The AI is reading " + name + ". This can take up to a minute.", "");
+    request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + "/review",
+            { sha: String(proposal.sha || "") }, REVIEW_MS).then(function (result) {
+      if (serial !== loadSerial || !card.isConnected || handleAuth(result.status, result.body)) { return; }
+      setBusy(trigger, false);
+      if (result.status === 200 && result.body && result.body.ok === true && result.body.review) {
+        proposal.review = result.body.review;
+        card.replaceWith(renderProposal(proposal));
+        setStatus("AI review of " + name + ": " + String(proposal.review.verdict) + ".", "ok");
+        el.status.focus();
+        return;
+      }
+      setStatus(errorText(result.status, result.body), "bad");
+      if (focusable(trigger)) { trigger.focus(); }
+    }, function (err) {
+      if (serial !== loadSerial || !card.isConnected) { return; }
+      setBusy(trigger, false);
       setStatus(err.message, "bad");
       if (focusable(trigger)) { trigger.focus(); }
     });

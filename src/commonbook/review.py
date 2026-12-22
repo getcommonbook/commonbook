@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -360,6 +360,11 @@ class SettingsStore(Protocol):
     def clear_review_settings(self, actor: dict) -> bool: ...
 
 
+def within(judge: Reviewer, timeout: int | None) -> Reviewer:
+    """The same reviewer with another time limit, for a page that waits for the answer."""
+    return replace(judge, timeout=timeout) if timeout and isinstance(judge, Reviewer) else judge
+
+
 class ReviewSettings:
     """Where the reviewer comes from, for one process. `from_env` is the reviewer of the environment, or None."""
 
@@ -390,7 +395,7 @@ class ReviewSettings:
     def current(self, timeout: int | None = None) -> Reviewer | None:
         """The reviewer to use now, None when the review is off. ReviewError when it is on but cannot be used."""
         if self.from_env is not None:
-            return self.from_env
+            return within(self.from_env, timeout)
         row = self.store().review_settings()
         if row is None:
             return None

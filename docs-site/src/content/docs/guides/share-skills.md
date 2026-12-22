@@ -134,6 +134,10 @@ to steer it. The skill text goes to the review endpoint, so choose an endpoint y
 on your own network is the safest choice. If the review fails (the endpoint is down, or its answer is not usable), the
 proposal has no review and the page says "No AI review". The reason goes to the server log.
 
+**Review with AI** on a waiting proposal asks the model then and there: for a proposal made before the review was set
+up, or one whose review failed. **Review again with AI** replaces an earlier review. The page waits up to 45 seconds for
+the model and says what went wrong if it does not answer.
+
 ## How the administrator approves or rejects
 
 The admin page is `/admin` on the Commonbook server. It is only there when sharing is set up and at least one

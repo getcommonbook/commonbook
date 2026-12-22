@@ -134,7 +134,7 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 # Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
-ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?|" + accounts_mod.SESSION_PATHS
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject|review))?|" + accounts_mod.SESSION_PATHS
                                  + "|" + confirmations_mod.SESSION_PATHS + "|" + review_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
@@ -654,6 +654,13 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             log.warning("skill share: no AI review for proposal %d: %s", number, e)
         except Exception:
             log.exception("skill share: the AI review of proposal %d failed", number)
+
+    def current_judge(timeout: int):  # type: ignore[no-untyped-def]
+        """The AI reviewer to use now, or None when the review is off."""
+        if review_settings is not None:
+            return review_settings.current(timeout)
+        return None if reviewer is None else review_mod.within(reviewer, timeout)  # type: ignore[arg-type]
+
     share_times: dict[str, list[float]] = {}
     share_lock = threading.Lock()
 
@@ -877,6 +884,49 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         @server.custom_route(ADMIN_API + "/{number:int}/reject", methods=["POST"], include_in_schema=False)
         async def admin_reject(request: Request) -> JSONResponse:
             return await admin_do(request, share.reject, request.path_params["number"])
+
+        reviewing: set[int] = set()  # proposals the model is reading now; only touched in the event loop
+
+        def review_now(number: int, sha: str) -> tuple[str, dict]:
+            """Let the AI judge the proposal at the commit the administrator was shown, and keep the answer with it."""
+            judge = current_judge(review_mod.TEST_TIMEOUT)
+            if judge is None:
+                raise share.ShareError("the AI review is off; choose a provider first" + (
+                    " under AI review" if review_settings is not None else ""), 409)
+            name, text, files = share.proposal_texts(share_target, number, sha)  # type: ignore[arg-type]
+            review = judge.review(text, files)
+            share.attach_review(share_target, number, review, sha)  # type: ignore[arg-type]
+            return name, review
+
+        @server.custom_route(ADMIN_API + "/{number:int}/review", methods=["POST"], include_in_schema=False)
+        async def admin_review(request: Request) -> JSONResponse:
+            """Judge one open proposal, for one made before the review was on, or once more. Waits for the model. What
+            the provider refused is a 200 with ok false, as in the AI review settings."""
+            caller = admin_caller(request)
+            if isinstance(caller, JSONResponse):
+                return caller
+            sha = await seen_sha(request)
+            if sha is None:
+                return JSONResponse({"error": "send the commit you were shown as {\"sha\": ...}"}, status_code=400)
+            number = request.path_params["number"]
+            if number in reviewing:
+                return JSONResponse({"error": "the AI is already reading this proposal"}, status_code=409, headers=NO_STORE)
+            reviewing.add(number)
+            try:
+                name, review = await run_in_threadpool(review_now, number, sha)
+            except share.ShareError as e:
+                return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
+            except review_mod.ReviewError as e:
+                log.warning("skill share: no AI review for proposal %d: %s", number, e)
+                return JSONResponse({"ok": False, "error": review_mod.explain(e)}, headers=NO_STORE)
+            except Exception as e:  # the settings are in the database
+                log.warning("skill share: the AI review of proposal %d failed (%s)", number, type(e).__name__)
+                return JSONResponse({"error": review_mod.UNAVAILABLE}, status_code=503, headers=NO_STORE)
+            finally:
+                reviewing.discard(number)
+            log.info("skill share: admin=%s via=%s review proposal=%d name=%s verdict=%s", *caller, number, name,
+                     review["verdict"])
+            return JSONResponse({"ok": True, "review": review}, headers=NO_STORE)
 
         if accounts is not None:
             actor_of = accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)

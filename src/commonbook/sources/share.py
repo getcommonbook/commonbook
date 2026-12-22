@@ -722,6 +722,23 @@ def reject(target: Target, number: int) -> str:
     return name
 
 
+@_forge("read the proposal")
+def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]]]:
+    """(folder name, SKILL.md or MCP.md text, extra files) of one open proposal at commit `sha`, the one the
+    administrator was shown, read with the same checks as approve()."""
+    pull = _call(target, "GET", f"/pulls/{number}")
+    what = _proposal(pull, target, _default_branch(target))
+    current = _head_sha(pull)
+    if what is None or not current:
+        raise ShareError("this proposal is no longer there", 404)
+    if sha != current:
+        raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
+    texts = _proposal_texts(target, pull, *what, sha)
+    if texts is None:
+        raise ShareError("this proposal is no longer there", 404)
+    return what[1], *texts
+
+
 @_forge("store the review")
 def attach_review(target: Target, number: int, review: dict, sha: str) -> None:
     """Keep the AI review with the proposal (in the text of the pull request), for the admin page. It is signed
