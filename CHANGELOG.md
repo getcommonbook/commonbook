@@ -5,6 +5,10 @@
 - Admin page: **Review with AI** on a waiting proposal asks the AI reviewer for a judgement, also for a proposal made
   before the review was set up, and **Review again with AI** replaces an earlier one. It reads the commit shown on the
   page and refuses when the proposal changed since. API: `POST /admin/api/proposals/<id>/review`.
+- An AI review of a proposal runs in the background and gives the model five minutes. It was 60 seconds, too short for a
+  thinking model with a large skill, so such proposals stayed without a review. The admin page shows next to the button
+  that the AI is reading and for how long, and why a review failed.
+- Admin page: messages of a section stay in view while you scroll through it.
 
 ## 0.2.0 (2026-12-22)
 

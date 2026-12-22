@@ -641,25 +641,70 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         portal_site = portal_mod.Portal(site, get_store, login, share_target, admins, AGENT_SCOPE_KEY, accounts)
         portal_site.add_to(server)
 
-    def review_proposal(number: int, skill_md: str, files: list[tuple[str, str]], sha: str) -> None:
-        """Ask the AI reviewer about the SKILL.md (or MCP.md) and every extra file, and keep its answer with the
-        proposal. Runs beside the call that proposed it; a failure leaves the proposal without a review, which the
-        admin page shows. Without a reviewer it does nothing."""
-        try:
-            judge = reviewer if review_settings is None else review_settings.current()
-            if judge is None:
-                return
-            share.attach_review(share_target, number, judge.review(skill_md, files), sha)  # type: ignore[union-attr, attr-defined]
-        except (review_mod.ReviewError, share.ShareError) as e:
-            log.warning("skill share: no AI review for proposal %d: %s", number, e)
-        except Exception:
-            log.exception("skill share: the AI review of proposal %d failed", number)
+    # The AI reviews of this process, by proposal: {"sha", "state": "running"|"done"|"failed", "started", "error", "review"}. The
+    # answer itself is kept with the proposal; this is what the admin page shows while it waits, and why one failed.
+    reviews: dict[int, dict] = {}
+    reviews_lock = threading.Lock()
 
-    def current_judge(timeout: int):  # type: ignore[no-untyped-def]
+    def current_judge():  # type: ignore[no-untyped-def]
         """The AI reviewer to use now, or None when the review is off."""
         if review_settings is not None:
-            return review_settings.current(timeout)
-        return None if reviewer is None else review_mod.within(reviewer, timeout)  # type: ignore[arg-type]
+            return review_settings.current(review_mod.PROPOSAL_TIMEOUT)
+        return None if reviewer is None else review_mod.within(reviewer, review_mod.PROPOSAL_TIMEOUT)  # type: ignore[arg-type]
+
+    def review_begin(number: int, sha: str) -> bool:
+        """Note that a review of this proposal starts; False when one is running already."""
+        with reviews_lock:
+            if reviews.get(number, {}).get("state") == "running":
+                return False
+            reviews.pop(number, None)
+            for old in [n for n, r in reviews.items() if r["state"] != "running"][:max(0, len(reviews) - 199)]:
+                del reviews[old]  # the oldest first: this is a note for the page, not a record
+            reviews[number] = {"sha": sha, "state": "running", "started": time.monotonic(), "error": ""}
+            return True
+
+    def review_state(number: int, sha: str) -> dict | None:
+        """What the admin page shows about the review of this proposal at commit `sha`; None when there is none."""
+        with reviews_lock:
+            found = reviews.get(number)
+            if found is None or found["sha"] != sha:
+                return None
+            if found["state"] == "running":
+                return {"state": "running", "seconds": int(time.monotonic() - found["started"])}
+            return {k: found[k] for k in ("state", "error", "review") if found.get(k)}
+
+    def review_run(judge, number: int, skill_md: str, files: list[tuple[str, str]], sha: str) -> None:  # type: ignore[no-untyped-def]
+        """Ask the AI reviewer about the SKILL.md (or MCP.md) and every extra file, and keep its answer with the
+        proposal. Runs in a thread of its own, after review_begin; a failure leaves the proposal as it was, and the
+        admin page shows why."""
+        error, review = "the review failed; the server log says more", None
+        started = time.monotonic()
+        try:
+            review = judge.review(skill_md, files)
+            share.attach_review(share_target, number, review, sha)  # type: ignore[arg-type]
+            error = ""
+            log.info("skill share: AI review of proposal %d: %s after %.0f s", number, review["verdict"],
+                     time.monotonic() - started)
+        except (review_mod.ReviewError, share.ShareError) as e:
+            error = review_mod.explain(e) if isinstance(e, review_mod.ReviewError) else str(e)
+            log.warning("skill share: no AI review for proposal %d after %.0f s: %s", number,
+                        time.monotonic() - started, e)
+        except Exception:
+            log.exception("skill share: the AI review of proposal %d failed", number)
+        finally:
+            with reviews_lock:
+                reviews[number] |= {"state": "failed", "error": error} if error else {"state": "done", "review": review}
+
+    def review_proposal(number: int, skill_md: str, files: list[tuple[str, str]], sha: str) -> None:
+        """The review of a new proposal, beside the call that proposed it. Without a reviewer it does nothing."""
+        try:
+            judge = current_judge()
+        except Exception as e:  # a key that cannot be read, or the database
+            log.warning("skill share: no AI review for proposal %d: %s", number,
+                        e if isinstance(e, review_mod.ReviewError) else type(e).__name__)
+            return
+        if judge is not None and review_begin(number, sha):
+            review_run(judge, number, skill_md, files, sha)
 
     share_times: dict[str, list[float]] = {}
     share_lock = threading.Lock()
@@ -860,7 +905,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         @server.custom_route(ADMIN_API, methods=["GET"], include_in_schema=False)
         async def admin_list(request: Request) -> JSONResponse:
-            return await admin_do(request, share.proposals)
+            def listed(target: share.Target) -> list[dict]:
+                return [p | {"review_state": review_state(p["id"], p["sha"])} for p in share.proposals(target)]
+
+            return await admin_do(request, listed)
 
         @server.custom_route(ADMIN_CONFIG, methods=["GET"], include_in_schema=False)
         async def admin_config(_: Request) -> JSONResponse:
@@ -885,23 +933,31 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         async def admin_reject(request: Request) -> JSONResponse:
             return await admin_do(request, share.reject, request.path_params["number"])
 
-        reviewing: set[int] = set()  # proposals the model is reading now; only touched in the event loop
-
-        def review_now(number: int, sha: str) -> tuple[str, dict]:
-            """Let the AI judge the proposal at the commit the administrator was shown, and keep the answer with it."""
-            judge = current_judge(review_mod.TEST_TIMEOUT)
+        def review_start(number: int, sha: str) -> str:
+            """Start the AI review of the proposal at the commit the administrator was shown; its folder name."""
+            judge = current_judge()
             if judge is None:
                 raise share.ShareError("the AI review is off; choose a provider first" + (
                     " under AI review" if review_settings is not None else ""), 409)
             name, text, files = share.proposal_texts(share_target, number, sha)  # type: ignore[arg-type]
-            review = judge.review(text, files)
-            share.attach_review(share_target, number, review, sha)  # type: ignore[arg-type]
-            return name, review
+            if review_begin(number, sha):
+                threading.Thread(target=review_run, args=(judge, number, text, files, sha), daemon=True).start()
+            return name
+
+        @server.custom_route(ADMIN_API + "/{number:int}/review", methods=["GET"], include_in_schema=False)
+        async def admin_review_state(request: Request) -> JSONResponse:
+            """How the review of one proposal is going; the page asks every few seconds while one runs."""
+            caller = admin_caller(request)
+            if isinstance(caller, JSONResponse):
+                return caller
+            state = review_state(request.path_params["number"], request.query_params.get("sha", ""))
+            return JSONResponse(state or {"state": "none"}, headers=NO_STORE)
 
         @server.custom_route(ADMIN_API + "/{number:int}/review", methods=["POST"], include_in_schema=False)
         async def admin_review(request: Request) -> JSONResponse:
-            """Judge one open proposal, for one made before the review was on, or once more. Waits for the model. What
-            the provider refused is a 200 with ok false, as in the AI review settings."""
+            """Have the AI judge one open proposal, for one made before the review was on, or once more. The answer is
+            202: the model may need minutes, longer than a proxy keeps a request open. When a review of the proposal is
+            running already, that one goes on."""
             caller = admin_caller(request)
             if isinstance(caller, JSONResponse):
                 return caller
@@ -909,24 +965,17 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             if sha is None:
                 return JSONResponse({"error": "send the commit you were shown as {\"sha\": ...}"}, status_code=400)
             number = request.path_params["number"]
-            if number in reviewing:
-                return JSONResponse({"error": "the AI is already reading this proposal"}, status_code=409, headers=NO_STORE)
-            reviewing.add(number)
             try:
-                name, review = await run_in_threadpool(review_now, number, sha)
+                name = await run_in_threadpool(review_start, number, sha)
             except share.ShareError as e:
                 return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
-            except review_mod.ReviewError as e:
-                log.warning("skill share: no AI review for proposal %d: %s", number, e)
-                return JSONResponse({"ok": False, "error": review_mod.explain(e)}, headers=NO_STORE)
+            except review_mod.ReviewError as e:  # the saved key cannot be read, for one
+                return JSONResponse({"error": str(e)}, status_code=409, headers=NO_STORE)
             except Exception as e:  # the settings are in the database
-                log.warning("skill share: the AI review of proposal %d failed (%s)", number, type(e).__name__)
+                log.warning("skill share: the AI review of proposal %d did not start (%s)", number, type(e).__name__)
                 return JSONResponse({"error": review_mod.UNAVAILABLE}, status_code=503, headers=NO_STORE)
-            finally:
-                reviewing.discard(number)
-            log.info("skill share: admin=%s via=%s review proposal=%d name=%s verdict=%s", *caller, number, name,
-                     review["verdict"])
-            return JSONResponse({"ok": True, "review": review}, headers=NO_STORE)
+            log.info("skill share: admin=%s via=%s review proposal=%d name=%s", *caller, number, name)
+            return JSONResponse({"ok": True}, status_code=202, headers=NO_STORE)
 
         if accounts is not None:
             actor_of = accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)

@@ -56,6 +56,7 @@ ANTHROPIC_MAX_TOKENS = 16000  # required by the Messages API; thinking tokens of
 # The most a proposal can be (sharing's TOTAL_MAX), with a header line and a line break per file.
 TEXT_MAX = TOTAL_MAX + (FILES_MAX + 1) * (PATH_MAX + 50)
 TIMEOUT_SECONDS = 60
+PROPOSAL_TIMEOUT = 300  # for a proposal, judged in the background: a thinking model may need minutes for a large skill
 ANSWER_MAX = 1024 * 1024  # bytes read of one answer of the endpoint
 SUMMARY_MAX = 600
 POINT_MAX = 200
@@ -361,7 +362,7 @@ class SettingsStore(Protocol):
 
 
 def within(judge: Reviewer, timeout: int | None) -> Reviewer:
-    """The same reviewer with another time limit, for a page that waits for the answer."""
+    """The same reviewer with another time limit."""
     return replace(judge, timeout=timeout) if timeout and isinstance(judge, Reviewer) else judge
 
 
