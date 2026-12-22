@@ -24,30 +24,36 @@
   extra file under the `SKILL.md`, open, with its path as a heading, and the admin API returns them as `files`. The AI
   review sees every file, each after a header with its path.
 - `get_skill` and `get_mcp`: `get_skill` returns one JSON object, `{"skill_md": ..., "files": {path: text}}`, the
-  shape `--bundle` prints, and only files that keep the path and character rules. Every character outside ASCII is
+  shape `share_skill` takes, and only files that keep the path and character rules. Every character outside ASCII is
   written as a `\uXXXX` escape, and so are DEL and the C1 controls; the `Q` of the words of the fence markers is
-  escaped in any case. `get_mcp` returns only `MCP.md`, and refuses one that holds the words of the fence markers in
-  any case or spelled with look-alike characters.
+  escaped in any case. Files over 65536 characters, symlinks, submodules, folders that are too deep and folders past
+  the listing limit are left out and counted; a folder counts once, so the number is a lower bound. The tool
+  description gives the full path rules an agent must keep when it writes the files (at most 200 characters, 5 parts
+  and 100 characters a part). `get_mcp` returns only `MCP.md`, and refuses one that holds the words of the fence
+  markers in any case or spelled with look-alike characters; the refusal now says "fence markers".
+- Indexer: a skill folder is one entry. Nothing in or below a folder with a `SKILL.md`, in any indexed repository,
+  becomes a `tool` or `doc` entry of its own (scripts, executables, documents, a `README.md` at any level); a deeper
+  `SKILL.md` and an MCP server inside it still do. A `SKILL.md` at the top of a repository is an exception: the rest
+  of that repository keeps its own entries (in progress on fix-code; check against the merged code). The index format
+  is now 4, so the first sync after the upgrade reads every repository again.
 - Claude Code hook: a new skill with more files than its `SKILL.md` (scripts, references, subfolders) is now asked
-  about too. The question is skipped only for a skill `share_skill` cannot take, for example one with a symlink inside
-  or a file that breaks the path and character rules. The hook checks the same rules as the server, tested against
-  `share.check_files`, and the agent then says why in one line. Hidden files and folders, `__pycache__` and
-  `node_modules` are left out and never read. The agent is told to read, clean and show every file, and to pass them
-  to `share_skill` as `files`. New: `commonbook_skills.py --bundle NAME` prints a skill as JSON (`skill_md`,
-  `files`), exactly as `share_skill` takes it, or the reason it cannot be shared (exit code 11). The skills scan marks
-  only skills that cannot be shared, with the reason (`share_problem` in `--json`), instead of every skill with more
-  than one file. Run `install.sh` again to get it.
+  about too. The question is skipped only for a skill `share_skill` cannot take, for example one with a symlink inside,
+  a file that breaks the path and character rules, or frontmatter the server would refuse (no `---` block, no
+  `name`, a `description` under 20 characters). The hook checks the same rules as the server, tested against
+  `share.check_files`, and the agent then says why in one line. Hidden files and folders, `__pycache__`,
+  `node_modules` and files that are not text (binary or not UTF-8) are left out and never sent; a binary file no
+  longer stops a skill from being shared, but a `SKILL.md` that is not text does. New:
+  `commonbook_skills.py --bundle NAME` prints a skill as JSON (`skill_md` and `files`, exactly as `share_skill` takes
+  them, and `left_out`, each left-out file or folder with its reason), or the reason it cannot be shared (exit
+  code 11). The agent is told to name the left-out files to the user and never to send them. The skills scan marks only skills that cannot be shared, with
+  the reason (`share_problem` in `--json`), instead of every skill with more than one file. Run `install.sh` again to
+  get it.
 - Docs for sharing skills with more than one file: the agent's order is now described correctly (collect the files,
   remove private details, show every file, wait for the OK, only then send), and so is the order of the server's
   checks. The path and character rules are in one place, the MCP reference, and the other pages link to it. The MCP
   reference now gives `share_skill`'s answer with "with N more files", the `path of <file>: kind` form and the cap of
   20 for the admin `checks`, and how `get_skill` escapes text. The portal's item page shows only the `SKILL.md`, and
-  Upgrading says to run `install.sh` again. These pages also describe four code changes that are still in progress:
-  (code change) the hook and `--bundle` leave binary files out and report them, instead of refusing the skill;
-  (code change) the indexer lists a skill folder as one entry, not its scripts and docs as entries of their own;
-  (code change) `get_skill` leaves out files over 65536 characters and counts every file it leaves out, including
-  files deeper than 5 levels, symlinks and submodules; (code change) `--bundle` checks that the description has at
-  least 20 characters.
+  Upgrading says to run `install.sh` again and explains index format 4.
 - Claude Code hook: the agent now asks which of your skills may be shared. A new `Stop` hook asks once about a skill
   that appeared in `~/.claude/skills`, and every 7 days (`COMMONBOOK_HINT_SCAN_DAYS`) has the agent run the skills scan
   and ask about the ones that are not in Commonbook. "Never ask again" is a skip list: `commonbook_skills.py --skip`,

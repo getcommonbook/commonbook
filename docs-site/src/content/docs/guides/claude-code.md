@@ -135,12 +135,36 @@ them all, exactly as `share_skill` takes them, with:
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --bundle pdf-invoices   # prints JSON, sends nothing
 ```
 
-The output is `{"skill_md": "...", "files": {"scripts/run.sh": "...", ...}}`. Hidden files and folders (`.env`,
-`.git`, ...), `__pycache__` and `node_modules` are left out and never read. A binary file, such as an image, is left
-out too, and `--bundle` names it, so the agent can tell you. If `share_skill` cannot take the skill as it is,
-`--bundle` prints the reason instead and exits with code 11. The most common reasons are:
+It prints one JSON object and exits with code 0:
 
-- a symlink, or anything else that is not a plain file or folder, inside the skill folder;
+```json
+{
+  "skill_md": "...",
+  "files": {"scripts/run.sh": "..."},
+  "left_out": [{"path": ".env", "reason": "hidden"}, {"path": "icon.png", "reason": "binary"}]
+}
+```
+
+`skill_md` and `files` are exactly what `share_skill` takes. `left_out` lists what is not shared, each with its
+reason:
+
+| Reason | What it is |
+|---|---|
+| `hidden` | a file or folder whose name starts with a dot (`.env`, `.git`); never read |
+| `generated` | a `__pycache__` or `node_modules` folder; never read |
+| `binary` | a file with a NUL byte in its first 8 KiB, such as an image |
+| `not UTF-8 text` | any other file that is not UTF-8 text |
+
+A left-out folder is listed once, not file by file. A binary file is left out whatever its name or size, and it does
+not count towards the 50 files. In `left_out`, a character other than a letter, digit, `.`, `_`, `-` or `/` in a path
+is shown as `?`, and a path is cut at 80 characters. The agent is told to name these files to you and never to send
+them. A `SKILL.md` that is not text is not left out: then the skill cannot be shared.
+
+If `share_skill` cannot take the skill as it is, `--bundle` prints the reason on stderr instead and exits
+with code 11. The most common reasons are:
+
+- a symlink, or anything else that is not a plain file or folder, inside the skill folder (a binary file is not a
+  reason: it is left out);
 - a file or folder name with characters other than letters, digits, `.`, `-` and `_`, or one that does not start
   with a letter or digit;
 - a path deeper than 5 levels or longer than 200 characters;
@@ -148,12 +172,14 @@ out too, and `--bundle` names it, so the agent can tell you. If `share_skill` ca
   total;
 - a file or folder named like an index entry of its own, such as a second `SKILL.md` or a `README.md` in a subfolder;
 - an invisible, bidi or control character in a text;
-- a `description` in the frontmatter shorter than 20 characters;
+- frontmatter the server would refuse: a `SKILL.md` that does not start with `---`, a block that is not closed with
+  `---`, no `name`, or a `description` shorter than 20 characters;
 - more than 1000 entries in the skill folder (files and folders, the left-out ones included).
 
 The full rules are in the [MCP reference](../../reference/mcp/#path-and-character-rules). Exit code 2 means there is
-no local skill of that name. `--bundle` checks only what can be checked on your machine: the server also looks for
-secrets and private details, and refuses a name that is already indexed, waiting or stored.
+no local skill of that name. `--bundle` checks only what can be checked on your machine. Only the server looks for
+secrets and private details, checks that the name gives a valid folder name (1 to 64 letters, digits and dashes),
+refuses a name that is already indexed, waiting or stored, and holds the limit of 5 proposals per hour.
 
 The question about a new skill is not asked in these cases (the periodic scan does list them):
 

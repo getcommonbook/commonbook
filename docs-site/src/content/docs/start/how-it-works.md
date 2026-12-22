@@ -28,6 +28,12 @@ Nothing has to be registered. Commonbook detects work from files that already ex
 | `tool` | an executable script with a shebang in a place like `bin/`, `scripts/` or `tools/` |
 | `doc` | `README.md` files and Markdown under `docs/` |
 
+A skill folder is one entry. Nothing in or below a folder with a `SKILL.md` becomes a `tool` or `doc` of its own: its
+scripts, executables, documents and `README.md` files at any level are part of the skill. Two things inside it are
+still entries of their own: a deeper folder with its own `SKILL.md` (another skill) and an MCP server (a
+`package.json`, `pyproject.toml` or `MCP.md`). A `SKILL.md` at the top of a repository is the exception: there the
+repository's scripts and documents keep their own entries, and only skill folders below the top count as one entry.
+
 The owner comes from `CODEOWNERS` when the repository has one, otherwise from the repository owner.
 
 ## How a search works

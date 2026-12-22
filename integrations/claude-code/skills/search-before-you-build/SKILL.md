@@ -34,7 +34,7 @@ The skills scan, the skip list and the bundle are one script, installed with the
 | Never be asked about a skill again | `--skip NAME...` |
 | See which skills are skipped | `--skipped` |
 | Be asked again | `--unskip NAME...` |
-| Collect a skill's files to share it | `--bundle NAME` (prints the JSON for `share_skill`, or why it cannot be shared) |
+| Collect a skill's files to share it | `--bundle NAME` (prints the JSON for `share_skill` and the files it left out, or why it cannot be shared) |
 
 Without the script (only the MCP server is connected) `compare_skills` does the comparison; there is no skip list then.
 

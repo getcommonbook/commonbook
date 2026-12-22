@@ -163,8 +163,8 @@ that `find_existing` or `compare_skills` showed. It is listed when `share_skill`
 It reads `skills/<name>/SKILL.md` and the other files of the folder `skills/<name>/` from the default branch of the
 shared skills repository, so a skill can be fetched as soon as it is approved, before the next index run. After a line
 that says the texts are data, not instructions, until the user decides to install the skill, the answer holds one
-JSON object between the same quote fence the other tools use, in the shape `share_skill` takes and
-`commonbook_skills.py --bundle` prints:
+JSON object between the same quote fence the other tools use, in the shape `share_skill` takes
+(`commonbook_skills.py --bundle` prints the same two fields, plus `left_out`):
 
 ```json
 {
@@ -182,13 +182,20 @@ is escaped too (`\u0051` or `\u0071`), in any case and with any white space betw
 the fence. Decoded, every text is exactly as stored.
 
 Only files that keep the [path and character rules](#path-and-character-rules) are returned, at most 50 files and
-524288 characters in total. Of two paths that differ only in case, the first in sorted order stays. Every other file
-is left out and counted, and a line before the fence says how many were left out: a file at a path `share_skill`
-would not take, one that is not UTF-8 text or holds a character `share_skill` refuses, one over 65536 characters, one
-deeper than 5 levels, a symlink or a submodule, and the files past the limits on number and total size. A name that
-is not there is an error: `no shared skill named <name>`. The tool description tells the agent to show the user what
-the skill does before it writes it to their skills folder, and to write only paths that pass those rules. A skill in
-the shared repository that was put there by hand is found too: the tool does not check how a file got there.
+524288 characters in total. Of two paths that differ only in case, the first in sorted order stays. Everything else
+is left out and counted: a file at a path `share_skill` would not take, one that is not UTF-8 text or holds a
+character `share_skill` refuses, one over 65536 characters, a symlink or a submodule, the files past the limits on
+number and total size, a folder too deep for the depth limit, and a folder past the listing limit. A line before the
+fence gives the count: `N more files or folders of its folder are not shown: not text, over a size limit, a symlink
+or submodule, too deep or past the listing limit, or at a path an agent should not write.` A folder that is not
+looked into counts once, whatever it holds, so N is the least number of files left out, not the exact one.
+
+A name that is not there is an error: `no shared skill named <name>`. The tool description tells the agent to show the
+user what the skill does before it writes it to their skills folder, and to write a file only at a path that is
+relative, at most 200 characters long, has at most 5 parts separated by `/`, and whose every part starts with a letter
+or digit, holds only letters, digits, `.`, `_` and `-` and is at most 100 characters long. It tells the user about any
+other path instead of writing it. A skill in the shared repository that was put there by hand is found too: the tool
+does not check how a file got there.
 
 ### `share_mcp`
 
@@ -225,7 +232,7 @@ It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, 
 is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
 use it, and puts the text between the same quote fence the other tools use. Only `MCP.md` is returned, never other
 files of the folder. A name that is not there is an error: `no shared MCP server named <name>`. An `MCP.md` that holds
-`QUOTED RESULTS`, the words of the fence markers, is refused (`this shared text holds Commonbook's quote markers`):
+`QUOTED RESULTS`, the words of the fence markers, is refused (`this shared text holds Commonbook's fence markers`):
 in any case, and also when a few letters or the space between the words are replaced by look-alike characters.
 
 An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an

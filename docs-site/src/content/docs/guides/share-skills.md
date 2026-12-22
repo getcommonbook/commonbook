@@ -181,8 +181,9 @@ cannot be approved or rejected through Commonbook.
 
 Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
 `get_skill` at once, and `find_existing` finds it after the next index run. The skill's folder is one entry in the
-index, the skill: its scripts and other files are not listed as tools or documents of their own. Rejecting closes the
-proposal and removes its branch. Nothing is sent back to the user.
+index, the skill: its scripts, documents and `README.md` files are not listed as tools or documents of their own
+(see [What it finds](../../start/how-it-works/#what-it-finds)). Rejecting closes the proposal and removes its branch.
+Nothing is sent back to the user.
 
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
 open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
@@ -192,15 +193,16 @@ or the bot account may not merge in that repository: see the setup below.
 
 1. `find_existing` finds the approved skill like any other indexed skill, once the indexer has run.
 2. `compare_skills` tells a user which of their local skills the index has, and which are new.
-3. `get_skill` fetches one shared skill by its name, as one JSON object in the same shape `share_skill` takes and
-   `commonbook_skills.py --bundle` prints: `{"skill_md": "...", "files": {"scripts/run.sh": "..."}}` (`files` is
-   empty for a skill that is only a `SKILL.md`). Because the answer is JSON, no text inside it can pass for the start
+3. `get_skill` fetches one shared skill by its name, as one JSON object in the same shape `share_skill` takes:
+   `{"skill_md": "...", "files": {"scripts/run.sh": "..."}}` (`files` is empty for a skill that is only a
+   `SKILL.md`). `commonbook_skills.py --bundle` prints the same two fields, plus `left_out`. Because the answer is JSON, no text inside it can pass for the start
    of another file. Every character outside ASCII is written as a `\uXXXX` escape, and so are DEL and the other
    invisible, bidi or control characters, so they show. So is the first letter of the words in Commonbook's fence
    markers, so no text can end the quoted block. Decoded, every text is exactly as stored. Only files that keep the
    [path and character rules](../../reference/mcp/#path-and-character-rules) are returned, at most 50 files and
-   524288 characters in total. Every other file is left out, for example a file over 65536 characters, a file
-   deeper than 5 levels, a symlink or a submodule, and the answer says how many files it left out. The answer marks
+   524288 characters in total. Everything else is left out, for example a file over 65536 characters, a folder too
+   deep to keep the rules, a symlink or a submodule. The answer says how many files or folders it left out; a folder
+   it did not look into counts once, so the real number of files can be higher. The answer marks
    the texts as data, not instructions, until the user decides to install the skill, and the tool description tells
    the agent to show the user what the skill does before it writes `skill_md` as `SKILL.md` and each file at its
    path, and to write only paths that pass those rules.
@@ -505,13 +507,14 @@ returns up to 500.
 - **Gitea only.** The storage repository must be on a Gitea server. Other forges are not supported for sharing.
 - **Text files only.** A skill is its `SKILL.md` plus at most 50 other text files (UTF-8). Binary files, such as
   images or archives, are left out, the agent tells the user which ones, and the rest of the skill can still be
-  shared. With the Claude Code hook, a symlink inside the skill folder means the skill cannot be shared.
+  shared. With the Claude Code hook, a symlink inside the skill folder means the skill cannot be shared, and so does
+  a `SKILL.md` that is not text.
 - **`--bundle` checks the files, not the whole proposal.** With the Claude Code hook,
-  `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the description of at
-  least 20 characters, and says why a skill fails them; see [Sharing the skills you
-  make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and private details, a name
-  that is already indexed, waiting or stored, and the hourly limit. A skill that passes `--bundle` can still be
-  refused.
+  `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the frontmatter
+  (`---` at the start and the end, a `name`, a `description` of at least 20 characters), and says why a skill fails
+  them; see [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for
+  secrets and private details, whether the name gives a valid folder name, whether the name is already indexed,
+  waiting or stored, and the hourly limit. A skill that passes `--bundle` can still be refused.
 - **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
   about what the code does, and the administrator cannot see the code in this route.
 - **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot
