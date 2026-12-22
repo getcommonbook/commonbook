@@ -1759,7 +1759,7 @@ def test_hint_is_not_floored_by_find_existing():
 @pytest.mark.parametrize("intent", [
     "yes, carry out the plan", "Go ahead with all steps please", "work in parallel where possible",
     "use as many agents as needed", "ja, voer het plan maar uit", "werk zoveel mogelijk parallel met meerdere agents",
-    "1. yes 2. no 3. yes", "yes, merge the invoice branch", "akkoord, ruim de oude volumes op", "ga door met de facturen"])
+    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2"])
 def test_a_go_ahead_gets_no_hint(intent):
     assert results.hold_reason(intent) == results.HELD_GO
 
@@ -1769,6 +1769,8 @@ def test_a_go_ahead_gets_no_hint(intent):
     "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer. Kun je dat zien?",
     "[Cross-session idle notice] The session you follow is idle now.",
     "[from ops] Update: the export runs again.", "[from ops] Done: review-hook installed.",
+    "[from ops] Rotated the token. All the exports run again, in the new bucket.",
+    "[van ops] Ik heb de exporter herstart. Alle facturen staan in het archief, ook de oude.",
     '<pasted_content id="1"> [van ops:2] De migratie is klaar.',
     "<task-notification> <status>completed</status> The background job ended."])
 def test_a_report_from_another_agent_gets_no_hint(intent):
@@ -1782,9 +1784,14 @@ def test_a_report_from_another_agent_gets_no_hint(intent):
     "ja, maar controleer eerst de facturen", "no, skills belong in the shared repository", "no not yet, use the exporter",
     "yes " + "and then the invoices of the other departments have to move to the new bucket too",
     "ok now the invoices of last year", "1. yes 2. rotate the logs",
+    "yes, check why the export fails", "ja, zoek uit waarom de export faalt", "yes, merge the invoice branch",
+    "akkoord. Herstart daarna de exporter", "yes to 1, for 2 rename the bucket",
     # another agent asks for something
     "[from billing-agent] Can you check why the export stopped?", "[from billing-agent] Check the export of last night",
     "[van facturen-agent] Taak: lees het exportlog", "[from ops] No action needed except: rotate the token",
+    "[from ops] Rotate the token of the exporter", "[from ops] The export is done. Archive the invoices of last year.",
+    "[from ops] Approved, now rotate the token", "[from ops] You must move the invoices first",
+    "[van ops] Herstart de exporter op db-2", "[van ops] Akkoord. Verplaats daarna alle facturen naar het archief.",
     # a person shows something, or an alert that is the work
     "[Image #1] the header overlaps the menu", "[Screenshot from staging] the header overlaps the menu",
     "[Alert from monitoring] disk almost full on db-2", "<pasted_content id=\"1\"> Traceback, most recent call last",

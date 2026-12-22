@@ -71,11 +71,10 @@ def find_above(store, intent: str, k: int, min_sim: float,
 # ---------- the hint gate ----------
 # Why a hint was held back, as stored with the search (searches.held) and counted on /metrics.
 HELD_AGENT = "agent_message"  # a message from another agent or a program, that asks for nothing
-HELD_GO = "go_ahead"  # a yes to what the agent proposed, or only a word on how to work
+HELD_GO = "go_ahead"  # only approval, a choice between options, or a word on how to work
 HELD_FOLDER = "test_folder"  # items from a folder with tests, trials, samples, fixtures or attachments
 GATE_ENV = "COMMONBOOK_HINT_GATE"
 AGENT_PREFIXES_ENV = "COMMONBOOK_HINT_AGENT_PREFIXES"
-GO_WORDS_MAX = 12  # a longer yes says more than yes
 
 # Whole folder names, lower case: "tests" counts, "test-runner" does not. English and Dutch.
 HINT_SKIP_FOLDERS = tuple(
@@ -93,26 +92,37 @@ _SENDER_HEADER = re.compile(
     r"[^\[\]]{0,160}?\b(?:from|van|notice)\b[^\[\]]{0,160}\]", re.I)
 _NO_ACTION = re.compile(r"\b(?:no action (?:is )?(?:needed|required|necessary)|geen actie (?:nodig|vereist))\b", re.I)
 _EXCEPT = re.compile(r"\W*(?:except|unless|until|but|behalve|tenzij|tot|maar)\b", re.I)
+# Where a sentence opens, also behind a yes or a "then": "Approved, now rotate the token".
+_OPENS = (r"(?:^|[.:;!)\]>-]\s+)(?:(?:yes|ok|okay|approved|agreed|go ahead|ja|oke|akkoord)\b\W*)?"
+          r"(?:(?:and|then|now|next|en|dan|nu|daarna)\b\W*){0,2}")
 _ASKS = re.compile(
     r"\?(?!\w)|\b(?:please|(?:can|could|would|will) you|(?:kun|kan|wil|zou) je|(?:kunt|wilt|zou) u|graag)\b"
     # A sentence that opens as a task: "Check the export", "Taak: ...", "1) Voer de controle uit". Not "Update: done".
-    r"|(?:^|[.:;!)\]>-]\s+)(?:(?:task|request|question|taak|opdracht|verzoek|vraag)\b|(?:check|run|do|make|create|build|write|fix"
-    r"|update|find|look|read|test|review|add|remove|install|start|stop|controleer|voer|doe|maak|bouw|schrijf|herstel"
+    r"|" + _OPENS + r"(?:(?:task|request|question|taak|opdracht|verzoek|vraag)\b|(?:check|run|do|make|create|build|write"
+    r"|fix|update|find|look|read|test|review|add|remove|install|start|stop|controleer|voer|doe|maak|bouw|schrijf|herstel"
     r"|zoek|kijk|lees|beoordeel|voeg|verwijder|installeer|zet|geef|haal)\b(?![-_/:]))", re.I)
-_YES = re.compile(r"(?:yes|yep|yeah|approved|agreed|go ahead|carry on|continue|proceed"
-                  r"|ja|akkoord|ga (?:je gang|door|verder)|doe maar)\b(?!\W*(?:and|but|also|then|en|maar|ook|dan)\b)", re.I)
-_MAKES = re.compile(r"\b(?:build|create|write|make|develop|design|bouw|maak|schrijf|ontwikkel|ontwerp)\b", re.I)
+# Any other order, seen from its form: a sentence that opens with one word and then what to do it to ("Rotate the token",
+# "Verplaats nu alle facturen"), or that says what you must do. Not one that opens with a small word ("In the", "Is de")
+# or with what was done ("Rotated the token").
+_ORDERS = re.compile(
+    r"\b(?:you (?:must|should|need to|have to)|(?:je|jij|jullie|u) (?:moet|moeten|dient))\b|" + _OPENS +
+    r"(?!(?:\w+ed|\w+ing|ge\w+[dtn]|and|or|but|so|if|when|while|then|now|next|also|only|both|all|in|on|at|of|for|to|by"
+    r"|from|with|after|before|since|under|over|as|is|are|was|were|has|have|had|not|no|yes|that|this|it|i|we|you|they"
+    r"|what|which|who|en|maar|dus|als|toen|dan|nu|daarna|ook|alleen|beide|alle|op|aan|bij|voor|naar|van|met|na|sinds"
+    r"|onder|door|uit|tot|zijn|waren|heeft|heb|hebben|niet|geen|ja|nee|dat|dit|die|deze|het|ik|wij|je|jij|jullie|zij|ze"
+    r"|hij|wat|wie|omdat|zodat|want|per|via|the|de|een|a|an)\b)[^\W\d_]+ (?:(?:now|then|also|nu|dan|daarna|ook) )?"
+    r"(?:the|a|an|your|my|our|this|these|that|all|every|de|het|een|je|jouw|mijn|onze|deze|dit|die|alle|elke)\b", re.I)
 # A prompt of only these words approves, or says how to work, and names no subject to search for.
 _GO_VOCABULARY = frozenset(
     "yes yep yeah no nope ok okay sure fine good great perfect thanks thank you please go ahead on carry continue proceed"
-    " approved agreed do it that this them all both each every option choice step steps one two three first second next"
-    " last a an the and or in of with to for as is are be by at not any everything work plan execute approve accept"
+    " approved agreed do it that this them all both each every option choice step steps one two three"
+    " four five six seven eight nine ten first second next last out a an the and or in of with to for as is are be by at not any everything work plan execute approve accept"
     " parallel agent agents subagent subagents use multiple several many much more possible needed necessary where when"
     " if can may should your own judgement judgment ask questions assume assumptions make careful carefully thorough"
     " thoroughly"
     " ja nee oke prima goed mooi top dank bedankt je jij u graag ga gang door verder doe maar dat dit die deze ze het de"
-    " een en of alle alles allemaal beide elk elke optie keuze stap stappen eerste tweede derde volgende laatste met"
-    " op in van voor als er is zijn niet geen wel ook dan zo nu veel meer mogelijk zoveel nodig indien waar wanneer kan"
+    " een twee drie vier vijf zes zeven acht negen tien en of alle alles allemaal beide"
+    " elk elke optie keuze stap stappen eerste tweede derde volgende laatste met op in van voor als er is zijn niet geen wel ook dan zo nu veel meer mogelijk zoveel nodig indien waar wanneer kan"
     " mag moet werk werken voer uit uitvoeren akkoord parallelle agenten subagenten gebruik meerdere vragen stel"
     " aannames aanname plannen grondig zorgvuldig zelf".split())
 
@@ -137,9 +147,8 @@ def hold_reason(intent: str, prefixes: Sequence[str] = (), cut_at: int | None = 
 
     A message from another agent or a program is held unless it asks for something; one that says that no action is
     needed is held whatever else it says, but not when an exception follows. `cut_at` is the length the caller cuts
-    prompts to: a message of that length may ask for something further on. From a person, two things are held: words that
-    only approve or say how to work, and a short yes that asks to make nothing. The work was proposed before, and the
-    prompt that led to it had its own hint."""
+    prompts to: a message of that length may ask for something further on. From a person, a prompt is held only when
+    every word in it approves, chooses or says how to work: any other word next to the yes can be new work."""
     text = _one_line(intent)
     tags = _LEADING_TAGS.match(text)
     bare = text[tags.end():] if tags else text
@@ -150,12 +159,10 @@ def hold_reason(intent: str, prefixes: Sequence[str] = (), cut_at: int | None = 
         if none := _NO_ACTION.search(body):
             return None if _EXCEPT.match(body, none.end()) else HELD_AGENT
         cut = cut_at is not None and len(text) >= cut_at - 1  # the cut can leave a space at the end, which is gone here
-        return None if cut or _ASKS.search(body) else HELD_AGENT
+        return None if cut or _ASKS.search(body) or _ORDERS.search(body) else HELD_AGENT
     if "?" not in text:
         words = re.findall(r"[^\W\d_]+", text.casefold())
         if words and _GO_VOCABULARY.issuperset(words):
-            return HELD_GO
-        if len(words) <= GO_WORDS_MAX and _YES.match(text) and not _MAKES.search(text):
             return HELD_GO
     return None
 

@@ -116,10 +116,10 @@ def test_each_number_follows_the_path_it_is_named_after(tmp_path, monkeypatch, e
 
 def test_the_hook_side_goes_through_the_hint_gate(tmp_path, monkeypatch):
     p = tmp_path / "gold.tsv"
-    p.write_text("q\tyes, clean up the volumes\tops:t0\nn\tyes, carry out the plan\t\n", encoding="utf-8")
+    p.write_text("q\tyes, all steps\tops:t0\nn\tyes, carry out the plan\t\n", encoding="utf-8")
     r = evals.run(FakeStore(_tools(0.6)), p)
     assert (r["recall_at_5"], r["shown_by_hook"], r["false_alarms"]) == (1.0, 0.0, 0)
-    assert r["held_by_gate"] == [{"id": "q", "intent": "yes, clean up the volumes", "reason": "go_ahead"}]
+    assert r["held_by_gate"] == [{"id": "q", "intent": "yes, all steps", "reason": "go_ahead"}]
     monkeypatch.setenv(results.GATE_ENV, "0")
     r = evals.run(FakeStore(_tools(0.6)), p)
     assert (r["shown_by_hook"], r["false_alarms"], r["held_by_gate"]) == (1.0, 1, [])
