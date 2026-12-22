@@ -528,7 +528,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         try:  # the log is for us; the agent gets its answer even when writing it fails
             store.record_search(intent, k, wanted, groups, ms, agent=caller_identity(ctx, local_agent))
         except Exception as e:
-            log.warning("could not record a search: %s", e)
+            log.warning("could not record a search: %s", type(e).__name__)
         result = results.present(groups, intent)
         if not groups and best_below is not None:
             result["below_floor"] = {"best": best_below, "floor": floor}
@@ -1341,7 +1341,7 @@ def _record_signal(get_store: Callable[[], CommonbookStore], event: str, session
     try:
         return store.record_hint_signals(event, session, hits, via=via, agent=agent)
     except Exception as e:
-        log.warning("could not record a reuse signal: %s", e)
+        log.warning("could not record a reuse signal: %s", type(e).__name__)
         raise ToolError(UNAVAILABLE) from e
 
 
@@ -1352,7 +1352,7 @@ def _note_hook(get_store: Callable[[], CommonbookStore], agent: str, hook: objec
     try:
         get_store().record_hook_version(agent, hook)
     except Exception as e:
-        log.warning("could not record the version of a hook: %s", e)
+        log.warning("could not record the version of a hook: %s", type(e).__name__)
 
 
 async def _read_capped(request: Request, limit: int) -> bytes | None:
@@ -1409,7 +1409,7 @@ def _hint_search(get_store: Callable[[], CommonbookStore], intent: str, k: int, 
     try:
         store.record_search(intent, k, None, groups, ms, agent=f"{agent}:hook" if agent else "hook")
     except Exception as e:
-        log.warning("could not record a hint search: %s", e)
+        log.warning("could not record a hint search: %s", type(e).__name__)
     return groups
 
 

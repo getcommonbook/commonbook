@@ -740,6 +740,7 @@ async def test_find_existing_answers_when_the_search_log_fails(fake_results, cap
     assert not r.is_error, _text(r)
     assert _text(r).endswith("MD:a")
     assert "could not record a search" in caplog.text
+    assert "RuntimeError" in caplog.text and "disk full" not in caplog.text  # a database error can quote the search
 
 
 def test_search_log_records_the_token_name():
