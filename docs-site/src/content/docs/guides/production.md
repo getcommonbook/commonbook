@@ -95,15 +95,16 @@ what happened, including:
   cycle; `null` when that failed. A cycle that failed (`"ok": false`) deletes them too and has these two as well.
 - `kept` (in `index`): repositories whose rows from an older index version the database keeps after a failed
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
-- `stale` (in `db`): the same repositories while the database serves those kept rows. They leave the list once they
-  index successfully.
+- `stale` (in `db`): the same repositories while the database serves those kept rows, and those that stay after
+  `state.json` was lost (see below). They leave the list once they index successfully.
 - `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS file was not read in full or
   whose lookups ran out of budget, so some artifacts show the repository owner instead of their CODEOWNERS owner (see
   [Configure](../configure/#codeowners)).
 
 The job repairs its own files. A cached clone that git cannot update, for example after a run that was stopped
-half-way, is made again. A `state.json` that cannot be read counts as empty, so the next cycle reads every repository
-again.
+half-way, is made again. A `state.json` that is missing or cannot be read counts as empty, so the next cycle reads every
+repository again. A repository that cannot be read in that cycle, for example because its source is down, stays in search
+until it can be read or its source no longer lists it. Only rows from before index format 3 are removed.
 
 ## When the database is down
 

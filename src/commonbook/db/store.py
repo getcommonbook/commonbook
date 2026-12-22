@@ -413,6 +413,17 @@ def check_confirmation(issuer: object, subject: object, guideline: object, versi
     return values[0], values[1], values[2], values[3]
 
 
+def _may_exist(unknown: object, key: str, version: int | None) -> bool:
+    """Whether state.json "unknown" (indexer/run.py _unknown) leaves open that this loaded repository still exists and
+    lets rows of its index version stay. A state.json without it leaves nothing open."""
+    if not isinstance(unknown, dict) or not isinstance(unknown.get("rows_from"), int):
+        return False
+    if version is None or version < unknown["rows_from"]:
+        return False
+    among, gone = unknown.get("among"), unknown.get("except")
+    return key in among if isinstance(among, list) else isinstance(gone, list) and key not in gone
+
+
 class Store:
     def __init__(self, dsn: str = DSN, open_wait: float = 60.0, wait: float = 30.0):
         """`open_wait`: seconds to wait for the first connection; `wait`: for one of the pool, on each query."""
@@ -845,8 +856,9 @@ class Store:
         One repository that does not load (an unreadable file, a row Postgres refuses) is listed in `failed` and
         keeps what it had; the others load. A repository loaded from another indexer version is reloaded, also at
         the same commit. A repository in state.json "kept" (it failed to reindex after a version bump, and the
-        indexer found its older rows safe to keep) keeps its rows and is listed in `stale`; any other repository
-        that is loaded but not in "repos" is dropped. Afterwards the search log is pruned to
+        indexer found its older rows safe to keep) keeps its rows and is listed in `stale`, and so is one that
+        "unknown" leaves open (state.json was lost, and the indexer cannot tell yet whether it is gone); any other
+        repository that is loaded but not in "repos" is dropped. Afterwards the search log is pruned to
         COMMONBOOK_SEARCH_RETENTION_DAYS.
         """
         state = json.loads((index_dir / "state.json").read_text())
@@ -887,6 +899,10 @@ class Store:
         for key in set(have) - set(wanted):
             if key in kept:
                 stats["stale"].append(f"{key}: kept its rows from index version {have[key][1]}; it failed to reindex")
+                continue
+            if _may_exist(state.get("unknown"), key, have[key][1]):
+                stats["stale"].append(f"{key}: kept its rows from index version {have[key][1]}; state.json was lost and "
+                                      "this repository has not been read since")
                 continue
             self.drop_repo(key)
             stats["dropped"] += 1

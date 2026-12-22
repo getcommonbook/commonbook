@@ -260,13 +260,38 @@ def _write_whole(target: Path, text: str) -> None:
     os.replace(fresh, target)
 
 
+def _names(value: object) -> set[str]:
+    return {v for v in value if isinstance(v, str)} if isinstance(value, list) else set()
+
+
+def _unknown(before: object, lost: bool, whole: bool, listed: set[str], failing: set[str], unlisted: set[str],
+             gone: set[str]) -> dict | None:
+    """What state.json says about repositories it does not name but the database may hold: they keep their rows.
+
+    `before`: what it said last time; `lost`: there was no usable state.json. `whole`: this run listed every source and
+    left nothing out. Until a run is whole, any repository may still exist, except those seen to go:
+    {"rows_from": n, "except": [...]}. After it, only the listed ones that have not been read yet:
+    {"rows_from": n, "among": [...]}, of which `failing` failed now and `unlisted` were not looked at.
+    Rows of an index version before `rows_from` may have been read through a symlink, so those do not stay.
+    """
+    before = before if isinstance(before, dict) else {}
+    if lost or "except" in before:
+        if not whole:
+            return {"rows_from": NO_SYMLINKS_VERSION, "except": sorted((_names(before.get("except")) | gone) - listed)}
+        among = failing
+    else:
+        among = _names(before.get("among")) & (failing | unlisted)
+    return {"rows_from": NO_SYMLINKS_VERSION, "among": sorted(among)} if among else None
+
+
 def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | None = None) -> dict:
     """Index every repository the config lists; returns the stats (failed, kept and notes are lists of lines).
 
     state.json: {"_version": INDEX_VERSION, "repos": {key: sha}, "kept": {key: version}, "sources": {key: source}}.
     "kept" names repositories that failed after a version bump and whose rows the database keeps from that older
     version (until they index). "sources" says which source listed a repository (Repo.source): one that a failing
-    source listed last time is not taken for removed.
+    source listed last time is not taken for removed. "unknown" is there after state.json was lost, while the database
+    can hold repositories this file does not name and that may still exist (_unknown).
     """
     timeout = repo_timeout()
     cfg = yaml.safe_load(config.read_text()) or {}
@@ -289,10 +314,10 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
             old[key] = (str(sha), _old_paths(target))
             target.unlink(missing_ok=True)
         state = {}
-    else:
-        saved_kept = saved.get("kept")
-        if isinstance(saved_kept, dict):
-            kept = {str(k): _version(v) for k, v in saved_kept.items()}
+    saved_kept = saved.get("kept")
+    if isinstance(saved_kept, dict):  # found safe to keep earlier, each with the version that wrote its rows
+        kept = {str(k): _version(v) for k, v in saved_kept.items()}
+    named = {*state, *kept, *old}
     secret_envs = token_envs(cfg)
     t0 = time.time()
     down: dict[str, str] = {}  # the sources that could not be listed, and why
@@ -301,6 +326,7 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     except SourcesFailed as e:
         repos, down = e.repos, e.failed
     listed_by |= {r.key: r.source for r in repos}
+    listed = {r.key for r in repos}
     if only:
         repos = [r for r in repos if only in r.key]
     stats: dict = {"repos": len(repos), "indexed": 0, "unchanged": 0, "failed": [], "kept": [], "notes": [],
@@ -355,7 +381,14 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     doc: dict = {"_version": INDEX_VERSION, "repos": state}
     if kept:
         doc["kept"] = kept
-    sources = {k: v for k, v in listed_by.items() if v and (k in state or k in kept)}
+    held = {*state, *kept}
+    away = {k for k in listed_by if k not in seen and (only or unlisted(k))}
+    unknown = _unknown(saved.get("unknown"), "_version" not in saved, not down and not only, listed, seen - held,
+                       away - held, set() if only else named - seen - held)
+    if unknown:
+        doc["unknown"] = unknown
+        held.update(unknown.get("among", []))
+    sources = {k: v for k, v in listed_by.items() if v and k in held}
     if sources:
         doc["sources"] = sources
     _write_whole(state_file, json.dumps(doc, indent=1, sort_keys=True) + "\n")

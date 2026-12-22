@@ -227,6 +227,18 @@ def test_a_kept_repository_keeps_its_rows_and_others_are_dropped(store, tmp_path
     assert store.sync(tmp_path)["dropped"] == 1
 
 
+def test_a_repository_the_index_lost_track_of_keeps_its_rows(store, tmp_path):
+    _index(tmp_path, {"git.example/a/lost": [_row("skill", "skills/l", "l", "Lost.")],
+                      "git.example/a/gone": [_row("skill", "skills/g", "g", "Gone.")]}, version=5)
+    assert store.sync(tmp_path)["loaded"] == 2
+    state = {"_version": 5, "repos": {}, "unknown": {"rows_from": 3, "except": ["git.example/a/gone"]}}
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    stats = store.sync(tmp_path)
+    assert stats["dropped"] == 1 and len(stats["stale"]) == 1
+    with store.pool.connection() as c:
+        assert c.execute("SELECT repo, name FROM artifacts").fetchall() == [("git.example/a/lost", "l")]
+
+
 # ---------- reuse signals from the hook ----------
 SESSION = "0123456789abcdef"
 TOOL = {"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/backup.sh"}

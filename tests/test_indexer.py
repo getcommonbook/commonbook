@@ -337,6 +337,125 @@ def test_a_damaged_state_file_costs_one_full_run(two_sources, content):
     assert [p.name for p in two_sources.state.parent.iterdir() if p.name.endswith(".new")] == []
 
 
+ALPHA, BETA, GONE = "git.example/alpha/tools", "git.example/beta/tools", "git.example/beta/gone"
+
+
+@pytest.fixture
+def loaded(two_sources):
+    """load() runs the loop of Store.sync on the index of two_sources, with a dict (load.have) for the database."""
+    from contextlib import nullcontext
+
+    store = pytest.importorskip("commonbook.db.store")
+
+    class Memory(store.Store):
+        def __init__(self):
+            self.have = {}
+            connection = type("C", (), {"execute": lambda *a: self, "fetchone": lambda *a: (True,)})()
+            connection.execute = lambda *a: connection
+            self.pool = type("P", (), {"connection": lambda _: nullcontext(connection)})()
+
+        def loaded_versions(self):
+            return dict(self.have)
+
+        def replace_repo(self, key, sha, rows, index_version=None, initial=False):
+            self.have[key] = (sha, index_version)
+
+        def drop_repo(self, key):
+            del self.have[key]
+
+        def prune(self):
+            return {"failed": []}
+
+    memory = Memory()
+
+    def load():
+        return memory.sync(two_sources.state.parent)
+
+    load.have = memory.have
+    return load
+
+
+@pytest.mark.parametrize("lose", [lambda state: state.unlink(), lambda state: state.write_text('{"_version": 5, "re')])
+def test_a_lost_state_file_drops_nothing_while_a_source_is_down(two_sources, loaded, lose):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    lose(two_sources.state)
+    for _ in range(2):  # the second run reads a state file that is whole, but does not know alpha
+        two_sources(down=["alpha"])
+        stats = loaded()
+        assert loaded.have == before and stats["dropped"] == 0
+        assert len(stats["stale"]) == 1 and stats["stale"][0].startswith(f"{ALPHA}: kept")
+    two_sources(down=["alpha"], gone=["beta"])  # a repository that is known to be gone still goes
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+    two_sources(down=["alpha"], gone=["beta"])  # also when the loader missed that run
+    loaded.have[BETA] = before[BETA]
+    loaded()
+    assert set(loaded.have) == {ALPHA}
+    two_sources(down=["alpha"])  # one that comes back is loaded again
+    loaded()
+    assert set(loaded.have) == {ALPHA, BETA}
+    two_sources(gone=["alpha"])  # every source answers: what is not listed is gone
+    assert loaded()["dropped"] == 1 and set(loaded.have) == {BETA}
+    assert "unknown" not in json.loads(two_sources.state.read_text())
+
+
+def test_a_lost_state_file_drops_no_repository_that_fails_or_is_filtered_out(two_sources, loaded, monkeypatch):
+    two_sources()
+    loaded()
+    before = dict(loaded.have)
+    loaded.have[GONE] = before[BETA]
+    two_sources.state.unlink()
+    two_sources(only="beta")
+    loaded()
+    assert set(loaded.have) == {ALPHA, BETA, GONE}  # nobody looked whether they are still there
+    index_repo = runmod.index_repo
+
+    def alpha_fails(repo, *args):
+        if repo.key == ALPHA:
+            raise RuntimeError("git fetch failed")
+        return index_repo(repo, *args)
+
+    monkeypatch.setattr(runmod, "index_repo", alpha_fails)
+    for down in ([], [], ["alpha"]):  # listed but failing, twice, and then its source is down as well
+        two_sources(down=down)
+        loaded()
+        assert loaded.have == before  # and GONE went with the first run that listed everything
+    two_sources(gone=["alpha"])
+    loaded()
+    assert set(loaded.have) == {BETA}
+
+
+def test_rows_that_may_come_from_a_symlink_do_not_stay_on_a_lost_state_file(two_sources, loaded):
+    two_sources()
+    loaded()
+    two_sources.state.unlink()
+    two_sources(down=["alpha"])
+    for version in (runmod.NO_SYMLINKS_VERSION - 1, None):
+        loaded.have[ALPHA] = ("a" * 40, version)
+        loaded()
+        assert ALPHA not in loaded.have
+    loaded.have[ALPHA] = ("a" * 40, runmod.NO_SYMLINKS_VERSION)
+    loaded()
+    assert ALPHA in loaded.have
+
+
+def test_kept_rows_stay_kept_over_the_next_index_version(two_sources, loaded, monkeypatch):
+    two_sources()
+    state = json.loads(two_sources.state.read_text())
+    two_sources.state.write_text(json.dumps(state | {"_version": 3}))
+    loaded()
+    two_sources(down=["alpha"])
+    monkeypatch.setattr(runmod, "INDEX_VERSION", runmod.INDEX_VERSION + 1)
+    for _ in range(2):
+        assert two_sources(down=["alpha"])["kept"] == [ALPHA]
+        assert json.loads(two_sources.state.read_text())["kept"] == {ALPHA: 3}  # the version that wrote its rows
+        loaded()
+        assert loaded.have[ALPHA][1] == 3 and loaded.have[BETA][1] == runmod.INDEX_VERSION
+    assert two_sources()["kept"] == []
+
+
 def test_run_is_incremental(sample, tmp_path, monkeypatch):
     origin = sample
     _w(origin, ".github/CODEOWNERS", "* @org/platform\n/skills/ @org/ai\n")
