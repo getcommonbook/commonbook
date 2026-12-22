@@ -32,7 +32,13 @@ A skill folder is one entry. Nothing in or below a folder with a `SKILL.md` beco
 scripts, executables, documents and `README.md` files at any level are part of the skill. Two things inside it are
 still entries of their own: a deeper folder with its own `SKILL.md` (another skill) and an MCP server (a
 `package.json`, `pyproject.toml` or `MCP.md`). A `SKILL.md` at the top of a repository is the exception: there the
-repository's scripts and documents keep their own entries, and only skill folders below the top count as one entry.
+repository's scripts and documents keep their own entries, apart from the top `README.md`, which belongs to the skill.
+Only skill folders below the top count as one entry.
+
+Every file named `SKILL.md` makes its folder a skill, with or without frontmatter (without one, the skill is named
+after its folder). So a template called `SKILL.md` in `docs/` turns `docs/` into one skill entry, and the documents
+next to it are no longer listed on their own. Rename such a template, for example to `SKILL.template.md`. A symlink
+named `SKILL.md` does not count, and neither does one in a folder the indexer does not read, such as `node_modules`.
 
 The owner comes from `CODEOWNERS` when the repository has one, otherwise from the repository owner.
 

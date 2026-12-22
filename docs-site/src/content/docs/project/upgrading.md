@@ -28,7 +28,9 @@ none of this.
 The index format changes to version 4. Nothing to do by hand: the first sync after you pull and rebuild reads every
 repository again, as the [change to index format 3](#from-a-version-before-index-format-3) did. Afterwards a skill
 folder is one entry: the scripts, documents and `README.md` files inside it no longer show up as `tool` or `doc`
-entries of their own. A `SKILL.md` at the top of a repository does not do this to the rest of the repository. See
+entries of their own. A `SKILL.md` at the top of a repository does not do this to the rest of the repository: only
+its top `README.md` belongs to the skill. Any file named `SKILL.md` counts, also a template without frontmatter, so
+check for one in a folder such as `docs/` if documents go missing from search. See
 [What it finds](../../start/how-it-works/#what-it-finds).
 
 ## Sharing skills with more than one file

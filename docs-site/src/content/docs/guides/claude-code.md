@@ -152,11 +152,17 @@ reason:
 |---|---|
 | `hidden` | a file or folder whose name starts with a dot (`.env`, `.git`); never read |
 | `generated` | a `__pycache__` or `node_modules` folder; never read |
-| `binary` | a file with a NUL byte in its first 8 KiB, such as an image |
+| `binary` | a file with a NUL byte, such as an image |
 | `not UTF-8 text` | any other file that is not UTF-8 text |
 
-A left-out folder is listed once, not file by file. A binary file is left out whatever its name or size, and it does
-not count towards the 50 files. In `left_out`, a character other than a letter, digit, `.`, `_`, `-` or `/` in a path
+The hook looks at the first 8 KiB of each file to tell text from binary. A file within its size limit is then read
+whole, so a NUL byte or invalid UTF-8 anywhere in it leaves it out. A file over its size limit whose first 8 KiB look
+like text is read on in blocks of 64 KiB, up to 16 MiB, without keeping them: a NUL byte or invalid UTF-8 leaves it
+out as `binary` or `not UTF-8 text`. Text that really is too long, or a file still undecided after 16 MiB, stays a
+reason the skill cannot be shared (see the list below).
+
+A left-out folder is listed once, not file by file. A binary file is left out whatever its name, and it does not
+count towards the 50 files. In `left_out`, a character other than a letter, digit, `.`, `_`, `-` or `/` in a path
 is shown as `?`, and a path is cut at 80 characters. The agent is told to name these files to you and never to send
 them. A `SKILL.md` that is not text is not left out: then the skill cannot be shared.
 
@@ -173,13 +179,14 @@ with code 11. The most common reasons are:
 - a file or folder named like an index entry of its own, such as a second `SKILL.md` or a `README.md` in a subfolder;
 - an invisible, bidi or control character in a text;
 - frontmatter the server would refuse: a `SKILL.md` that does not start with `---`, a block that is not closed with
-  `---`, no `name`, or a `description` shorter than 20 characters;
+  `---`, no `name`, a `description` shorter than 20 characters, or a name that gives no folder name of 1 to 64
+  letters, digits and dashes (`the skill name must give a folder name of 1 to 64 letters, digits and dashes`);
 - more than 1000 entries in the skill folder (files and folders, the left-out ones included).
 
 The full rules are in the [MCP reference](../../reference/mcp/#path-and-character-rules). Exit code 2 means there is
 no local skill of that name. `--bundle` checks only what can be checked on your machine. Only the server looks for
-secrets and private details, checks that the name gives a valid folder name (1 to 64 letters, digits and dashes),
-refuses a name that is already indexed, waiting or stored, and holds the limit of 5 proposals per hour.
+secrets and private details, refuses a name that is already indexed, waiting or stored, and holds the limit of 5
+proposals per hour.
 
 The question about a new skill is not asked in these cases (the periodic scan does list them):
 

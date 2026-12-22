@@ -190,6 +190,11 @@ fence gives the count: `N more files or folders of its folder are not shown: not
 or submodule, too deep or past the listing limit, or at a path an agent should not write.` A folder that is not
 looked into counts once, whatever it holds, so N is the least number of files left out, not the exact one.
 
+A file whose size in Gitea's folder listing is over 262144 bytes (65536 characters of at most 4 bytes each) is
+counted without being downloaded. Any other file whose answer is cut off at the 1 MiB read limit (for example a big
+file the listing gave no size for), or is not valid JSON, is counted too. A network error or an HTTP error from the
+forge still fails the call.
+
 A name that is not there is an error: `no shared skill named <name>`. The tool description tells the agent to show the
 user what the skill does before it writes it to their skills folder, and to write a file only at a path that is
 relative, at most 200 characters long, has at most 5 parts separated by `/`, and whose every part starts with a letter

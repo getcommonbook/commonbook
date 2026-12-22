@@ -511,10 +511,11 @@ returns up to 500.
   a `SKILL.md` that is not text.
 - **`--bundle` checks the files, not the whole proposal.** With the Claude Code hook,
   `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the frontmatter
-  (`---` at the start and the end, a `name`, a `description` of at least 20 characters), and says why a skill fails
-  them; see [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for
-  secrets and private details, whether the name gives a valid folder name, whether the name is already indexed,
-  waiting or stored, and the hourly limit. A skill that passes `--bundle` can still be refused.
+  (`---` at the start and the end, a `name` that gives a folder name of 1 to 64 letters, digits and dashes, a
+  `description` of at least 20 characters), and says why a skill fails them; see
+  [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and
+  private details, whether the name is already indexed, waiting or stored, and the hourly limit. A skill that passes
+  `--bundle` can still be refused.
 - **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
   about what the code does, and the administrator cannot see the code in this route.
 - **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot

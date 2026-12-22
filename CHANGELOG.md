@@ -27,27 +27,32 @@
   shape `share_skill` takes, and only files that keep the path and character rules. Every character outside ASCII is
   written as a `\uXXXX` escape, and so are DEL and the C1 controls; the `Q` of the words of the fence markers is
   escaped in any case. Files over 65536 characters, symlinks, submodules, folders that are too deep and folders past
-  the listing limit are left out and counted; a folder counts once, so the number is a lower bound. The tool
-  description gives the full path rules an agent must keep when it writes the files (at most 200 characters, 5 parts
-  and 100 characters a part). `get_mcp` returns only `MCP.md`, and refuses one that holds the words of the fence
-  markers in any case or spelled with look-alike characters; the refusal now says "fence markers".
+  the listing limit are left out and counted; a folder counts once, so the number is a lower bound. A file that
+  Gitea's folder listing gives as over 262144 bytes is counted without being downloaded, and so is a file whose
+  answer is cut off at the 1 MiB read limit or is not valid JSON; a network or HTTP error still fails the call.
+  The tool description gives the full path rules an agent must keep when it writes the files (at most 200
+  characters, 5 parts and 100 characters a part). `get_mcp` returns only `MCP.md`, and refuses one that holds the
+  words of the fence markers in any case or spelled with look-alike characters; the refusal now says "fence markers".
 - Indexer: a skill folder is one entry. Nothing in or below a folder with a `SKILL.md`, in any indexed repository,
   becomes a `tool` or `doc` entry of its own (scripts, executables, documents, a `README.md` at any level); a deeper
   `SKILL.md` and an MCP server inside it still do. A `SKILL.md` at the top of a repository is an exception: the rest
-  of that repository keeps its own entries, apart from its top `README.md`. The index format is now 4, so the
-  first sync after the upgrade reads every repository again.
+  of that repository keeps its own entries, apart from its top `README.md`. Every file named `SKILL.md` counts, with
+  or without frontmatter: a template called `SKILL.md` in `docs/` makes `docs/` one skill entry. The index format is
+  now 4, so the first sync after the upgrade reads every repository again.
 - Claude Code hook: a new skill with more files than its `SKILL.md` (scripts, references, subfolders) is now asked
   about too. The question is skipped only for a skill `share_skill` cannot take, for example one with a symlink inside,
   a file that breaks the path and character rules, or frontmatter the server would refuse (no `---` block, no
-  `name`, a `description` under 20 characters). The hook checks the same rules as the server, tested against
-  `share.check_files`, and the agent then says why in one line. Hidden files and folders, `__pycache__`,
-  `node_modules` and files that are not text (binary or not UTF-8) are left out and never sent; a binary file no
-  longer stops a skill from being shared, but a `SKILL.md` that is not text does. New:
+  `name`, a name that gives no folder name of 1 to 64 letters, digits and dashes, a `description` under 20
+  characters). The hook checks the same rules as the server, tested against `share.check_files`, and the agent then
+  says why in one line. Hidden files and folders, `__pycache__`, `node_modules` and files that are not text (binary
+  or not UTF-8) are left out and never sent; a binary file no longer stops a skill from being shared, but a
+  `SKILL.md` that is not text does. A file over its size limit whose first 8 KiB look like text is read on in 64 KiB
+  blocks, up to 16 MiB, to find out whether it is binary after all; real text over the limit is still refused. New:
   `commonbook_skills.py --bundle NAME` prints a skill as JSON (`skill_md` and `files`, exactly as `share_skill` takes
   them, and `left_out`, each left-out file or folder with its reason), or the reason it cannot be shared (exit
-  code 11). The agent is told to name the left-out files to the user and never to send them. The skills scan marks only skills that cannot be shared, with
-  the reason (`share_problem` in `--json`), instead of every skill with more than one file. Run `install.sh` again to
-  get it.
+  code 11). The agent is told to name the left-out files to the user and never to send them. The skills scan marks
+  only skills that cannot be shared, with the reason (`share_problem` in `--json`), instead of every skill with more
+  than one file. Run `install.sh` again to get it.
 - Docs for sharing skills with more than one file: the agent's order is now described correctly (collect the files,
   remove private details, show every file, wait for the OK, only then send), and so is the order of the server's
   checks. The path and character rules are in one place, the MCP reference, and the other pages link to it. The MCP
