@@ -27,11 +27,13 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 from ..indexer.detect import NAME_CHARS, FrontmatterError, clean_line, hidden, read_frontmatter
@@ -699,7 +701,8 @@ Tree = dict[str, tuple[str, str, str]]  # path -> (mode, type, object id), as Gi
 def _tree(target: Target, sha: str, cache: dict, recursive: bool = False, most: int = TREE_MAX) -> Tree | None:
     """The entries of the git tree of commit or tree `sha` (GET /git/trees/{sha}), every page of them; recursive:
     every entry below it, folders included, by its path inside it. None when there are more than `most`. A tree
-    of a given id never changes, so `cache` keeps the listings of one admin request."""
+    of a given id never changes, so `cache` keeps the listings of one admin request, and under "sizes" the bytes of
+    each file by its object id, as far as the forge says."""
     if (sha, recursive) in cache:
         return cache[(sha, recursive)]
     if not _SHA.fullmatch(sha):
@@ -718,6 +721,8 @@ def _tree(target: Target, sha: str, cache: dict, recursive: bool = False, most: 
             if not all(isinstance(v, str) for v in values) or not path or path in found or not _SHA.fullmatch(oid):
                 raise ValueError("unexpected tree entry")
             found[path] = (mode, kind, oid)  # type: ignore[assignment]
+            if kind == "blob" and isinstance(entry.get("size"), int):
+                cache.setdefault("sizes", {})[oid] = entry["size"]
         if len(found) > most:
             cache[(sha, recursive)] = None
             return None
@@ -1247,6 +1252,138 @@ def _read_shared(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
             raise _not_shared(kind, name) from None
         raise
     return main, extra, more, whole
+
+
+# ---------- which files a shared skill has, for a client that compares its own copy ----------
+LOOK_SECONDS = 4.0  # SharedDigests.of stops reading files after this, and waits this long for another caller
+LOOK_WORKERS = 8  # files read at the same time to learn whether get_skill gives them
+NOT_WHOLE = "it has too many or too large files for get_skill to give it whole"
+NOT_NOW = "the shared skills could not be read in time; the next scan tries again"
+
+
+def shared_folder(target: Target, row: Mapping[str, object]) -> str:
+    """The folder name of an indexed skill in the shared repository, when get_skill gives that skill by its indexed
+    name; "" for any other. The host is not compared: the server may reach the forge at another address than the
+    indexer."""
+    folder, _, name = str(row.get("path") or "").partition("/")
+    if folder != SHARED["skill"][0] or str(row.get("repo") or "").partition("/")[2].lower() != target.repo.lower():
+        return ""
+    try:
+        return name if slug(str(row.get("name") or "")) == name else ""
+    except ShareError:
+        return ""
+
+
+class SharedDigests:
+    """Per shared skill the git object id of every file get_skill gives, so a client can compare its own copy without
+    sending anything of it. The ids come from the forge's listing of skills/, not from the files.
+
+    Every call asks the forge for the tip of the default branch (two small requests), so an approved change shows at
+    once; the listing is read again only when the tip moved. A listing does not say whether a file is text that
+    get_skill gives, so each extra file is read once per content, and what was learned is kept by object id while the
+    file is there. One caller at a time talks to the forge."""
+
+    def __init__(self, target: Target):
+        self._target = target
+        self._lock = threading.Lock()
+        self._commit = self._tree_id = ""
+        self._skills: dict[str, Tree] | None = {}  # folder name -> its listing; None: too many entries to list
+        self._sizes: dict[str, int] = {}  # object id -> bytes
+        self._lengths: dict[str, int | None] = {}  # object id -> characters; None: get_skill leaves the file out
+
+    def of(self, names: Iterable[str]) -> dict[str, dict[str, str] | str]:
+        """Folder name -> {path: object id}, or the reason (NOT_WHOLE, NOT_NOW) when there is nothing to compare with.
+        A name that is not in the shared repository (any more) is left out."""
+        names = list(names)
+        until = time.monotonic() + LOOK_SECONDS
+        if not self._lock.acquire(timeout=LOOK_SECONDS):
+            return dict.fromkeys(names, NOT_NOW)
+        try:
+            self._refresh()
+            if self._skills is None:
+                return dict.fromkeys(names, NOT_WHOLE)
+            chosen = {name: self._candidates(self._skills[name]) for name in names
+                      if SHARED["skill"][1] in self._skills.get(name, {})}
+            self._read({oid: f"{SHARED['skill'][0]}/{name}/{path}" for name, files in chosen.items()
+                        for path, oid in (files or {}).items() if self._unknown(path, oid)}, until)
+            return {name: self._given(files) for name, files in chosen.items()}
+        except (OSError, ValueError, http.client.HTTPException) as e:  # urllib's HTTPError is an OSError
+            log.warning("could not list the files of the shared skills: %s", type(e).__name__)
+            return dict.fromkeys(names, NOT_NOW)
+        finally:
+            self._lock.release()
+
+    def _refresh(self) -> None:
+        commit = _branch_tip(self._target, _default_branch(self._target))
+        if commit == self._commit:
+            return
+        cache: dict = {}
+        entry = (_tree(self._target, commit, cache) or {}).get(SHARED["skill"][0])
+        tree_id = entry[2] if entry is not None and entry[:2] == (_TREE_MODE, "tree") else ""
+        if tree_id != self._tree_id:
+            listing = _tree(self._target, tree_id, cache, recursive=True) if tree_id else {}
+            skills: dict[str, Tree] = {}
+            for path, found in (listing or {}).items():
+                name, _, inside = path.partition("/")
+                if inside:
+                    skills.setdefault(name, {})[inside] = found
+            self._skills = None if listing is None else skills
+            self._sizes = cache.get("sizes", {})
+            there = {found[2] for found in (listing or {}).values()}
+            # list: a read that outlived its request (see _read) may still add to it.
+            self._lengths = {oid: length for oid, length in list(self._lengths.items()) if oid in there}
+        self._commit, self._tree_id = commit, tree_id
+
+    def _candidates(self, listing: Tree) -> dict[str, str] | None:
+        """The files get_skill would read, by path; None when it would stop before the end (see _folder_files)."""
+        main = SHARED["skill"][1]
+        folders = [p for p, entry in listing.items() if entry[1] == "tree" and p.count("/") < DEPTH_MAX - 1]
+        files = {p: oid for p, (mode, _, oid) in listing.items()
+                 if mode in _FILE_MODES and p.count("/") < DEPTH_MAX and not _too_big(self._sizes.get(oid))}
+        if main not in files or len(files) > FILES_MAX + 1 or len(folders) > FILES_MAX:  # the skill's own folder is one
+            return None
+        return {p: files[p] for p in [main, *_servable([p for p in files if p != main], main)[0]]}
+
+    def _unknown(self, path: str, oid: str) -> bool:
+        """Whether a file must be read first. A SKILL.md is always given, so only one that may be cut short is."""
+        if path == SHARED["skill"][1] and self._sizes.get(oid, SKILL_MD_MAX) < SKILL_MD_MAX:
+            return False
+        return oid not in self._lengths
+
+    def _read(self, wanted: dict[str, str], until: float) -> None:
+        """Learn the length of the files in `wanted` (object id -> path in the repository) until the time is up. What
+        is not read by then, or cannot be read now, stays unknown."""
+        commit, lengths = self._commit, self._lengths
+
+        def read(oid: str, path: str) -> None:
+            text: str | None
+            try:
+                text = _text_at(self._target, path, commit)
+                check_text(path, text or "")
+            except (_AnswerTooLong, ShareError):
+                text = None
+            lengths[oid] = len(text) if text is not None and len(text) <= FILE_MAX else None
+
+        if not wanted:
+            return
+        pool = ThreadPoolExecutor(LOOK_WORKERS, thread_name_prefix="commonbook-shared")
+        try:
+            wait([pool.submit(read, *item) for item in wanted.items()], timeout=max(0.0, until - time.monotonic()))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _given(self, files: dict[str, str] | None) -> dict[str, str] | str:
+        """The files get_skill gives, out of _candidates; or why there is nothing to compare with."""
+        if files is None:
+            return NOT_WHOLE
+        if any(self._unknown(path, oid) for path, oid in files.items()):
+            return NOT_NOW
+        main = SHARED["skill"][1]
+        length = self._lengths.get(files[main], self._sizes.get(files[main]))
+        extra = {path: oid for path, oid in files.items() if path != main and self._lengths[oid] is not None}
+        if length is None or length >= SKILL_MD_MAX or length + sum(self._lengths[o] or 0 for o in extra.values()) > TOTAL_MAX:
+            return NOT_WHOLE
+        return {main: files[main], **extra}
 
 
 def shared_skill(target: Target, name: str) -> str:

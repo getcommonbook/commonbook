@@ -419,6 +419,7 @@ def test_scan_is_asked_for_when_due_and_then_once_per_interval(box):
     box.add("pdf-invoices")
     text = box.run()
     assert str(SCAN) in text and "every 7 days" in text and "--skip NAME" in text
+    assert "When none is new or similar and none is listed under \"Differs from the shared version\", say nothing" in text
     assert box.run() is None  # asked; the new skill is covered by the scan
     os.utime(box.state / "skills-scan-asked", (time.time() - 6 * 86400,) * 2)
     assert box.run() is None

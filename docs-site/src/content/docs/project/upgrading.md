@@ -2,6 +2,14 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.3.0
+
+Install the hook again on every machine that has it, [as before](#install-the-hook-again). Its skills scan then also says
+whether a local skill [differs from the shared version](../../guides/claude-code/#does-my-copy-differ-from-the-shared-version).
+
+The order does not matter. An old hook works with the new server as it did. A new hook with a 0.3.0 server says
+nothing about differences.
+
 ## From 0.2.0 to 0.3.0
 
 1. Back up the database. For example:

@@ -2112,7 +2112,9 @@ async def test_compare_skills_tool_groups_the_answer_and_stores_nothing():
     assert "## Not in the index (0)" in text
     assert "- netbox-lookup ~ netbox-query (0.812) git.example/acme/skills/skills/netbox-query" in text
     assert "- pdf-tools: https://git.example/acme/skills/src/branch/main/skills/pdf-invoices" in text
-    assert "Nothing was uploaded or shared" in text
+    assert "Nothing was uploaded or shared" in text and "get_skill" not in text  # sharing is not set up
+    assert "names, not texts" in srv.skills_markdown([{"name": "pdf", "status": "indexed", "match": srv.skill_match(INDEXED_PDF)}],
+                                                     0.75, True)
     assert f"## Not in the index (1)\n{results.FENCE_BEGIN}\n- garden\n{results.FENCE_END}" in _text(new)
     assert st.logged == [] and st.events == []  # no search log, no outcome
     assert st.searches == [("netbox-lookup: Look up devices in NetBox", srv.SKILL_K, ["skill"])]

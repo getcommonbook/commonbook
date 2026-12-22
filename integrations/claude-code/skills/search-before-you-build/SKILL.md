@@ -21,6 +21,7 @@ Commonbook indexes the skills, MCP servers, scripts, CLIs and docs in your organ
 - Never block or delay the user's task because Commonbook is unreachable: say so in one line and continue.
 - Never copy a hit's code into a new place without telling the user who owns it.
 - Never share a skill without the user's yes to the exact text.
+- Never write the shared version of a skill over a local copy before the user has seen the difference and chosen that.
 
 ## Tool contract
 
@@ -31,6 +32,8 @@ The skills scan, the skip list and the bundle are one script, installed with the
 | The user wants | Arguments |
 |---|---|
 | Which local skills are missing from Commonbook | none (sends names and descriptions; `--dry-run` shows them first) |
+| Which local skills differ from the shared version | none: the same scan says it, with what to do then |
+| Leave such a difference and not be asked about it until either side changes | `--leave NAME...` (after a scan) |
 | Never be asked about a skill again | `--skip NAME...` |
 | See which skills are skipped | `--skipped` |
 | Be asked again | `--unskip NAME...` |

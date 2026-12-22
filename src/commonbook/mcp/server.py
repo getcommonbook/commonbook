@@ -41,6 +41,8 @@ descriptions and folder names come in, never the body of a skill; anything else 
 text of it is stored: this route writes no search log. What is kept is a count per agent (requests and skills, in
 memory, on /metrics) and one log line with the agent and the number of skills. One comparison runs at a time
 (a request searches once per skill); a request that waits longer than SKILLS_WAIT_SECONDS gets 429.
+With sharing set up, an "indexed" skill of that name in the shared repository also has "shared": the git object id of
+each file get_skill gives (share.SharedDigests), so the client can compare its own copy without sending it.
 
 POST /hint and POST /signal take at most HINT_BODY_MAX bytes (413 above it, also without a Content-Length header) and
 only Content-Type application/json (415 otherwise). POST /skills/compare has the same rules with SKILLS_BODY_MAX.
@@ -117,7 +119,7 @@ from .. import __version__
 from .. import portal as portal_mod
 from .. import review as review_mod
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
-from ..indexer.detect import clean_line
+from ..indexer.detect import SUMMARY_CHARS, clean_line
 from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END, FIND_MIN_SIM_DEFAULT, find_min_sim
 from ..search.results import similarity as _similarity
@@ -228,6 +230,7 @@ COMPARE_SKILLS_DESCRIPTION = (
     "user the names and descriptions you would send and wait for their OK; leave out any skill they do not want "
     "compared. At most 50 skills per call. "
     "The answer says per skill: indexed (a skill of that name is in the index), similar (a close one is), or new. "
+    "It does not say whether a local copy has the same text as the shared skill. "
     "Nothing is uploaded or shared by this call, and the server stores no text of it."
 )
 SHARE_SKILL_DESCRIPTION = (
@@ -1034,6 +1037,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     if login is not None and (share_target is not None or site is not None):
         _oidc_routes(server, login, admins, accounts, site)
 
+    shared_repo = share_target if isinstance(share_target, share.Target) else None
+    digests = share.SharedDigests(shared_repo) if shared_repo is not None else None
+
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
         SKILLS_WAIT_SECONDS. One comparison at a time: a request searches once per skill, so without this a few
@@ -1048,12 +1054,33 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         if waiting.cancelled_caught:
             return None
         try:
-            answers = await run_in_threadpool(compare_skills, get_store, skills, similar_floor)
+            answers = await run_in_threadpool(compare_skills, get_store, skills, similar_floor, shared_repo)
         finally:
             gate.release()
         compare_counts.add(agent, len(skills))
         log.info("skills compare: agent=%s skills=%d", agent or "unknown", len(skills))
         return answers
+
+    async def with_shared_files(answers: list[dict]) -> list[dict]:
+        """The answers with, for each skill in the shared repository, {"same_description", "files": {path: object id}}
+        or "problem" under "shared" in place of its folder name. Read outside the gate of the comparison and for a
+        bounded time: a slow forge costs this part, never the answer."""
+        folders = sorted({a["shared"]["folder"] for a in answers if "shared" in a})
+        if digests is None or not folders:
+            return answers
+        found: dict[str, dict[str, str] | str] = dict.fromkeys(folders, share.NOT_NOW)
+        with anyio.move_on_after(share.LOOK_SECONDS + 2):
+            found = await anyio.to_thread.run_sync(digests.of, folders, abandon_on_cancel=True)
+        out = []
+        for answer in answers:
+            answer = dict(answer)
+            shared = answer.pop("shared", None)
+            files = found.get(shared["folder"]) if shared else None
+            if shared and files:
+                answer["shared"] = {"same_description": shared["same_description"],
+                                    ("problem" if isinstance(files, str) else "files"): files}
+            out.append(answer)
+        return out
 
     @server.custom_route(SKILLS_PATH, methods=["POST"], include_in_schema=False)
     async def skills_compare(request: Request) -> Response:
@@ -1070,7 +1097,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
         if answers is None:
             return JSONResponse({"error": BUSY}, status_code=429, headers={"Retry-After": "5"})
-        return JSONResponse({"notice": QUOTED_NOTICE, "similar_min_sim": similar_floor, "skills": answers})
+        return JSONResponse({"notice": QUOTED_NOTICE, "similar_min_sim": similar_floor,
+                             "skills": await with_shared_files(answers)})
 
     @server.tool(
         name="compare_skills",
@@ -1168,12 +1196,15 @@ def parse_skills(body: object) -> list[dict]:
     return skills
 
 
-def compare_skills(get_store: Callable[[], CommonbookStore], skills: list[dict], similar_floor: float) -> list[dict]:
+def compare_skills(get_store: Callable[[], CommonbookStore], skills: list[dict], similar_floor: float,
+                   target: share.Target | None = None) -> list[dict]:
     """One answer per local skill, in the order given: {"name", "status", "match"}.
 
     indexed  an indexed skill has the same name (case ignored), or, when the client sent a folder, an indexed skill
              is named after that folder and sits in a folder of that name: the indexer names a skill after its
-             folder when it cannot read the frontmatter. match is that skill.
+             folder when it cannot read the frontmatter. match is that skill. When several have the name, the one in
+             the shared repository `target` goes first, and the answer has "shared": its folder there, and whether
+             the description is the one in the index. A match by folder name only never has it.
     similar  no skill of that name, but the closest indexed skill is at or above `similar_floor`; match is that one.
     new      neither; match is None.
 
@@ -1185,15 +1216,25 @@ def compare_skills(get_store: Callable[[], CommonbookStore], skills: list[dict],
         wanted = [skill_key(s[f]) for s in skills for f in ("name", "folder") if f in s]
         by_name: dict[str, dict] = {}
         by_folder: dict[str, dict] = {}
+        shared: dict[str, tuple[str, dict]] = {}
         for row in store.skills_named([w for w in wanted if w]):
             key = (row.get("name") or "").strip().lower()
             by_name.setdefault(key, row)
+            folder = share.shared_folder(target, row) if target is not None else ""
+            if folder:
+                shared.setdefault(key, (folder, row))
             # A skill the indexer named after its folder: its name is the last part of its path. Only such a row
             # may match a local folder name; a skill that is merely called like the folder is another skill.
             if posixpath.basename((row.get("path") or "").rstrip("/")).lower() == key:
                 by_folder.setdefault(key, row)
         answers = []
         for skill in skills:
+            if skill_key(skill["name"]) in shared:
+                folder, row = shared[skill_key(skill["name"])]
+                described = clean_line(skill["description"], SUMMARY_CHARS) == clean_line(row.get("summary") or "", SUMMARY_CHARS)
+                answers.append({"name": skill["name"], "status": "indexed", "match": skill_match(row),
+                                "shared": {"folder": folder, "same_description": described}})
+                continue
             same = by_name.get(skill_key(skill["name"]))
             if same is None and "folder" in skill:
                 same = by_folder.get(skill_key(skill["folder"]))
@@ -1285,6 +1326,9 @@ def skills_markdown(answers: list[dict], similar_floor: float, can_share: bool =
     lines.append("")
     lines.append("Indexed means a skill of that name is in the index: follow its link before you conclude it is the "
                  "same skill. Nothing was uploaded or shared.")
+    if can_share and groups["indexed"]:
+        lines.append("This compares names, not texts, so a local copy can differ from the shared version. To see that, "
+                     "fetch the skill with get_skill and compare its files with the local ones.")
     if can_share and groups["new"]:
         lines.append("A skill that is not in the index can be proposed for the organisation's shared skills with "
                      "share_skill, when the user asks for that: the user needs no repository of their own. Send its "
