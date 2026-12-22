@@ -88,6 +88,50 @@ def test_detect_kinds(sample):
     assert kinds.count("skill") == 1
 
 
+def test_files_inside_a_skill_folder_belong_to_the_skill(tmp_path):
+    _w(tmp_path, "skills/garden/SKILL.md", "---\nname: garden\ndescription: Water the garden.\n---\n# Garden\n")
+    _w(tmp_path, "skills/garden/scripts/run.sh", "#!/bin/sh\n# Water every bed.\n")
+    _w(tmp_path, "skills/garden/run-me", "#!/bin/sh\n# Executable at the top of the skill.\n", 0o755)
+    _w(tmp_path, "skills/garden/docs/beds.md", "# Beds\n\nWhich bed gets what.\n")
+    _w(tmp_path, "skills/garden/lib/deep/tools/x.py", "#!/usr/bin/env python3\n\"\"\"Deep in the skill.\"\"\"\n")
+    _w(tmp_path, "skills/garden/lib/README.md", "# Lib\n\nA readme below the top.\n")
+    _w(tmp_path, "skills/garden-tools/scripts/other.sh", "#!/bin/sh\n# Not in the skill: a sibling folder.\n")
+    _w(tmp_path, "skills/README.md", "# Skills\n\nThe folder above the skills.\n")
+    _w(tmp_path, "scripts/backup.sh", "#!/bin/sh\n# Back up.\n")
+    _w(tmp_path, "docs/guide.md", "# Guide\n\nA document outside any skill.\n")
+    arts = {(a.kind, a.path) for a in detect(tmp_path)}
+    assert arts == {("skill", "skills/garden"), ("tool", "skills/garden-tools/scripts/other.sh"),
+                    ("doc", "skills/README.md"), ("tool", "scripts/backup.sh"), ("doc", "docs/guide.md")}
+
+
+def test_a_nested_skill_or_mcp_server_inside_a_skill_folder_is_still_its_own_entry(tmp_path):
+    _w(tmp_path, "skills/garden/SKILL.md", "---\nname: garden\ndescription: Water the garden.\n---\n")
+    _w(tmp_path, "skills/garden/sub/SKILL.md", "---\nname: sub\ndescription: A skill in a skill.\n---\n")
+    _w(tmp_path, "skills/garden/sub/scripts/x.sh", "#!/bin/sh\n# Part of sub.\n")
+    _w(tmp_path, "skills/garden/server/package.json", json.dumps(
+        {"name": "garden-mcp", "description": "Garden over MCP", "dependencies": {"@modelcontextprotocol/sdk": "1"}}))
+    arts = {(a.kind, a.path) for a in detect(tmp_path)}
+    assert arts == {("skill", "skills/garden"), ("skill", "skills/garden/sub"), ("mcp", "skills/garden/server")}
+
+
+def test_a_skill_at_the_top_of_a_repository_owns_the_whole_repository(tmp_path):
+    _w(tmp_path, "SKILL.md", "---\nname: whole\ndescription: The repository is one skill.\n---\n")
+    _w(tmp_path, "README.md", "# Whole\n\nAbout the skill.\n")
+    _w(tmp_path, "scripts/run.sh", "#!/bin/sh\n# Part of the skill.\n")
+    _w(tmp_path, "docs/x.md", "# X\n\nPart of the skill.\n")
+    assert {(a.kind, a.path) for a in detect(tmp_path)} == {("skill", ".")}
+
+
+def test_files_inside_an_mcp_server_folder_stay_entries_of_their_own(tmp_path):
+    _w(tmp_path, "mcp/jira/package.json", json.dumps(
+        {"name": "jira-mcp", "description": "Jira over MCP", "dependencies": {"@modelcontextprotocol/sdk": "1"}}))
+    _w(tmp_path, "mcp/jira/README.md", "# Jira\n\nPart of the server.\n")
+    _w(tmp_path, "mcp/jira/scripts/release.sh", "#!/bin/sh\n# Release the server.\n")
+    _w(tmp_path, "mcp/jira/docs/setup.md", "# Setup\n\nHow to set it up.\n")
+    assert {(a.kind, a.path) for a in detect(tmp_path)} == {
+        ("mcp", "mcp/jira"), ("tool", "mcp/jira/scripts/release.sh"), ("doc", "mcp/jira/docs/setup.md")}
+
+
 # ---------- incremental run against a local git repository ----------
 def _git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
