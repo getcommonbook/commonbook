@@ -43,6 +43,7 @@ class FakeAccountStore:
         self.grants: dict[tuple[int, str], tuple] = {}  # (person, role) -> (who, at)
         self.tokens: dict[int, dict] = {}
         self.env_usage: dict[str, str] = {}
+        self.hooks: dict[str, dict] = {}
         self.entries: list[dict] = []
         self.touches: list[tuple[dict, dict]] = []
         self.snapshots = 0
@@ -122,6 +123,14 @@ class FakeAccountStore:
                  "last_used_at": t["last_used_at"], "revoked_at": t["revoked_at"], "revoked_by": self._who(t["revoked_by"])}
                 for i, t in sorted(self.tokens.items(), key=lambda kv: (kv[1]["revoked_at"] is not None, -kv[0]))]
         return rows, dict(self.env_usage)
+
+    def record_hook_version(self, agent, hook):
+        self._up()
+        self.hooks[agent] = {"hook": hook, "seen_at": _now()}
+
+    def hook_versions(self):
+        self._up()
+        return {agent: dict(seen) for agent, seen in self.hooks.items()}
 
     def record_sign_in(self, issuer, subject, name, email, email_verified, idp_admin):
         self._up()
@@ -355,13 +364,13 @@ def test_create_list_use_and_revoke(gitea, store, caplog):
         assert listed.status_code == 200 and raw not in listed.text and srv.hash_token(raw) not in listed.text
         rows = {t["name"]: t for t in listed.json()["tokens"]}
         assert rows["alice"] == {"name": "alice", "source": "environment", "defined_in": srv.TOKENS_ENV, "admin": True,
-                                 "last_used_at": rows["alice"]["last_used_at"]}
+                                 "last_used_at": rows["alice"]["last_used_at"], "hook": None}
         assert rows["alice"]["last_used_at"] is not None  # this very request, noted in memory
         assert rows["bob"]["admin"] is False and rows["bob"]["last_used_at"] is None
         assert rows["ci-bot"]["source"] == "database" and rows["ci-bot"]["created_by"] == "token alice"
         assert rows["ci-bot"]["revoked_at"] is None and rows["ci-bot"]["ignored"] is False
         assert set(rows["ci-bot"]) == {"id", "name", "source", "created_at", "created_by", "last_used_at", "revoked_at",
-                                       "revoked_by", "admin", "ignored"}
+                                       "revoked_by", "admin", "ignored", "hook"}
 
         r = client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE))
         assert r.status_code == 200 and r.json() == {"ok": True}
@@ -375,6 +384,29 @@ def test_create_list_use_and_revoke(gitea, store, caplog):
     assert raw not in log and srv.hash_token(raw) not in log
     assert f"admin=alice via=token created token name=ci-bot id={made['id']}" in log
     assert f"admin=alice via=token revoked token name=ci-bot id={made['id']}" in log
+
+
+def test_the_token_list_shows_which_hook_each_token_runs(gitea, store):
+    client, _ = _setup(gitea, store)
+
+    def hooks():
+        return {t["name"]: t["hook"] for t in client.get(acc.TOKENS_PATH, headers=_as(ALICE)).json()["tokens"]}
+
+    with client:
+        made = _create(client, "ci-bot").json()
+        assert hooks() == {"alice": None, "bob": None, "ci-bot": None}
+        for agent, hook in (("alice", acc.SHIPPED_HOOK), ("bob", None), ("ci-bot", "0123456789ab")):
+            store.record_hook_version(agent, hook)
+        seen = hooks()
+        assert (seen["alice"]["id"], seen["alice"]["current"]) == (acc.SHIPPED_HOOK, True)
+        assert (seen["bob"]["id"], seen["bob"]["current"]) == (None, False)  # a hook that sends no version
+        assert (seen["ci-bot"]["id"], seen["ci-bot"]["current"]) == ("0123456789ab", False)
+        assert seen["ci-bot"]["seen_at"] == store.hooks["ci-bot"]["seen_at"]
+
+        client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE))
+        _create(client, "ci-bot")  # the new token of that name has not been used with any hook
+        rows = [t for t in client.get(acc.TOKENS_PATH, headers=_as(ALICE)).json()["tokens"] if t["name"] == "ci-bot"]
+        assert [(t["revoked_at"] is None, bool(t["hook"])) for t in rows] == [(True, False), (False, True)]
 
 
 def test_the_raw_token_is_in_exactly_one_response(gitea, store, idp):

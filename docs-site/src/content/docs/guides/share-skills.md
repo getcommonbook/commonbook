@@ -452,6 +452,21 @@ proposals: an administrator's token or an administrator's session.
 Every token is listed with its name, where it is defined, when and by whom it was made, when it was last used, and
 whether it was revoked. A token or its hash is never shown.
 
+#### Which hook each agent runs
+
+The column **Claude Code hook** says which version of the [hook](../claude-code/#what-the-hook-does) last asked the server
+for a hint with that token, and when:
+
+| Text | Meaning |
+|---|---|
+| Up to date | the same hook as the one in this release of the server |
+| Another version than this server ships | an older or a newer one, or one that somebody changed |
+| An older version, which does not say which it is | a hook from 0.2.0 or before, or another client that uses `/hint` |
+| Not seen | no hint was asked for with this token since the server keeps this |
+
+Run `integrations/claude-code/install.sh` of this release again on the agent's machine to bring it up to date. When
+several machines use one token, you see the one that asked last.
+
 There are two kinds, and a name can be in only one of the two places:
 
 - **Tokens from the environment** (`COMMONBOOK_MCP_TOKENS`, `COMMONBOOK_MCP_TOKEN`) work as before and are read-only

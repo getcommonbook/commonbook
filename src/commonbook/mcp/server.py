@@ -23,7 +23,9 @@ so the hook can put what already exists into the agent's context without the age
 With "min_sim" (a number, the hook's own floor) only hits that pass it come back, chosen before the cut to k and with
 find_existing's exception for a name in the intent. The answer then repeats "min_sim", which tells the hook not to
 filter again. Without it (an older hook, which filters by itself) the hits at or above the default floor come first.
-It is logged like find_existing, with agent "<name>:hook".
+It is logged like find_existing, with agent "<name>:hook". An optional "hook" (12 hex) is the version of the hook that asks: the
+latest one is kept per agent for the token list on the admin page (accounts.SHIPPED_HOOK). A hook that sends none is one
+from before that field.
 
 POST /signal takes the hook's reuse signals: {"event": "shown"|"used", "session": 16 hex, "via": tool family (used
 only), "hits": [{"repo", "kind", "path", "seconds" (used only)}]}. Stored in hint_signals, once per event, session
@@ -105,6 +107,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -320,6 +323,8 @@ class CommonbookStore(Protocol):
 
     def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
                             agent: str | None = None) -> int: ...
+
+    def record_hook_version(self, agent: str, hook: str | None) -> None: ...
 
     def skills_named(self, names: list[str]) -> list[dict]: ...
 
@@ -599,7 +604,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         except ToolError:
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
         answer = {"notice": QUOTED_NOTICE, "hits": [hint_hit(g) for g in groups]}
-        return JSONResponse(answer if min_sim is None else {**answer, "min_sim": min_sim})
+        noted = BackgroundTask(_note_hook, get_store, agent, body.get("hook")) if agent else None  # after the answer
+        return JSONResponse(answer if min_sim is None else {**answer, "min_sim": min_sim}, background=noted)
 
     @server.custom_route(SIGNAL_PATH, methods=["POST"], include_in_schema=False)
     async def signal(request: Request) -> Response:
@@ -1337,6 +1343,16 @@ def _record_signal(get_store: Callable[[], CommonbookStore], event: str, session
     except Exception as e:
         log.warning("could not record a reuse signal: %s", e)
         raise ToolError(UNAVAILABLE) from e
+
+
+def _note_hook(get_store: Callable[[], CommonbookStore], agent: str, hook: object) -> None:
+    """Keep which hook this agent runs. Never fails a hint: a value that is not an id is skipped, an error is logged."""
+    if hook is not None and not (isinstance(hook, str) and accounts_mod.HOOK_ID.fullmatch(hook)):
+        return
+    try:
+        get_store().record_hook_version(agent, hook)
+    except Exception as e:
+        log.warning("could not record the version of a hook: %s", e)
 
 
 async def _read_capped(request: Request, limit: int) -> bytes | None:

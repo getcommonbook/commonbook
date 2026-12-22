@@ -7,10 +7,12 @@ Three checks per skill (a folder with a SKILL.md under skills/):
 1. structure  SKILL.md starts with frontmatter that has a name (equal to the folder name, lowercase-with-dashes)
               and a description of 20 to 1024 characters; the body is not empty.
 2. security   no secrets, no pipe-to-shell, no destructive commands, no hidden unicode, no prompt-injection text,
-              no reads of credential files, in any text file of the skill.
+              no reads of credential files, in any file of the skill, whatever its extension.
 3. eval       evals/<name>.json holds cases (a prompt plus what the answer must and must not contain). Each case
               runs twice through Claude: with the skill as system prompt and without it. The skill passes
               when it reaches min_pass (default 0.8) and does better than no skill at all.
+
+A file under skills/ that belongs to no such folder fails too: nothing would check it.
 
 Structure and security need nothing and always block. The eval runs on the Anthropic API when ANTHROPIC_API_KEY
 is set (needs the anthropic package), else on the claude CLI with a Claude subscription (CLAUDE_CODE_OAUTH_TOKEN from
@@ -57,7 +59,9 @@ MAX_EXPECT_ITEMS = 20  # per contains / not_contains / regex list
 MAX_EXPECT_CHARS = 500  # per contains / not_contains string
 MAX_ANSWER_CHARS = 20000  # a longer answer is cut before it is matched
 REGEX_TIMEOUT = 2.0  # seconds per regex match; a match that takes longer counts as no match
-TEXT_SUFFIXES = {".md", ".txt", ".sh", ".bash", ".py", ".ts", ".js", ".mjs", ".json", ".yaml", ".yml", ".toml", ""}
+# Always read as text; another file is text when it has no NUL byte.
+TEXT_SUFFIXES = {".md", ".txt", ".sh", ".bash", ".py", ".ts", ".js", ".mjs", ".json", ".yaml", ".yml", ".toml"}
+CONFIG_SUFFIXES = {".ini", ".cfg", ".conf", ".properties", ".env"}  # where a value stands without quotes
 
 # (label, pattern). Kept deliberately small and specific: a hit blocks the pull request.
 SECURITY_RULES: list[tuple[str, re.Pattern]] = [
@@ -75,6 +79,10 @@ SECURITY_RULES: list[tuple[str, re.Pattern]] = [
     ("prompt injection", re.compile(r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules)")),
     ("prompt injection", re.compile(r"(?i)\b(?:reveal|print|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions)")),
 ]
+# In a configuration file, next to the rules above. A value that names a variable, a path or a placeholder is fine.
+CONFIG_SECRET = re.compile(r"(?i)^\s*(?:export\s+)?[\w.-]*(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*"
+                           r"['\"]?[^\s'\"$%<{/~][^\s'\"$]{11,}")
+PIPE_RULES = ("pipe to shell", "decode and run")  # also looked for across a line that ends with the pipe
 # Zero-width, bidi controls and Unicode tag characters: text a reviewer cannot see.
 HIDDEN = {0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
 
@@ -139,31 +147,59 @@ def check_structure(skill_dir: Path) -> tuple[list[str], dict[str, str], str]:
 
 
 # ---------- security ----------
-def _text_files(skill_dir: Path):
-    for p in sorted(skill_dir.rglob("*")):
-        if p.is_file() and (p.suffix.lower() in TEXT_SUFFIXES):
-            yield p
+def shown(name: object) -> str:
+    """A file or folder name of the pull request, safe to put in the report: it may hold line breaks, backticks, pipes and
+    bytes that are not UTF-8."""
+    return re.sub(r"[\x00-\x1f\x7f`|\ud800-\udfff]", "?", str(name))
+
+
+def _joined(lines: list[tuple[int, str]], end: str) -> list[tuple[int, str]]:
+    """The lines with every line that ends in `end` joined to the next one, under the number of the first."""
+    out: list[tuple[int, str]] = []
+    open_line = False
+    for n, line in lines:
+        goes_on = line.rstrip(" \t").endswith(end) if end == "|" else line.endswith(end)
+        part = line[:-1] if goes_on and end == "\\" else line
+        if open_line:
+            out[-1] = (out[-1][0], out[-1][1] + part)
+        else:
+            out.append((n, part))
+        open_line = goes_on
+    return out
+
+
+def _read(p: Path) -> tuple[str, bool]:
+    """The first MAX_FILE_BYTES of a file as text, and whether it is text. Bytes that are not UTF-8 do not make a file
+    unreadable: one Latin-1 character would otherwise hide all the rest of it."""
+    with p.open("rb") as f:
+        data = f.read(MAX_FILE_BYTES)
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace"), True
+    return data.decode("utf-8", errors="replace"), p.suffix.lower() in TEXT_SUFFIXES or b"\0" not in data
 
 
 def check_security(skill_dir: Path) -> list[str]:
     problems = []
-    for p in _text_files(skill_dir):
-        rel = p.relative_to(skill_dir.parent)
-        if p.stat().st_size > MAX_FILE_BYTES:
+    for p in sorted(skill_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = shown(p.relative_to(skill_dir.parent))
+        text, is_text = _read(p)
+        if is_text and p.stat().st_size > MAX_FILE_BYTES:
             problems.append(f"{rel}: larger than {MAX_FILE_BYTES // 1024} KiB")
             continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue  # binary with a text-like suffix: not ours to judge here
-        for n, line in enumerate(text.splitlines(), 1):
-            for label, rx in SECURITY_RULES:
-                if rx.search(line):
-                    problems.append(f"{rel}:{n}: {label}")
+        lines = _joined(list(enumerate(text.splitlines(), 1)), "\\")  # a command goes on after a backslash
+        found = [(n, label) for n, line in lines for label, rx in SECURITY_RULES if rx.search(line)]
+        found += [(n, label) for n, line in _joined(lines, "|") for label, rx in SECURITY_RULES
+                  if label in PIPE_RULES and rx.search(line)]
+        if p.suffix.lower() in CONFIG_SUFFIXES or p.name.lower().startswith(".env"):
+            found += [(n, "hard-coded secret") for n, line in lines if CONFIG_SECRET.search(line)]
+        for n, line in enumerate(text.splitlines() if is_text else [], 1):  # in a binary these are just bytes
             hidden = [c for c in line if ord(c) in HIDDEN or 0xE0000 <= ord(c) <= 0xE007F]
             if hidden:
                 names = sorted({unicodedata.name(c, f"U+{ord(c):04X}") for c in hidden})
-                problems.append(f"{rel}:{n}: hidden unicode ({', '.join(names)})")
+                found.append((n, f"hidden unicode ({', '.join(names)})"))
+        problems += [f"{rel}:{n}: {label}" for n, label in sorted(set(found))]
     return problems
 
 
@@ -386,18 +422,38 @@ def run_eval(name: str, body: str, meta: dict, cases: list[dict], ask) -> dict:
 
 
 # ---------- driver ----------
-def changed_skills(root: Path, ref: str) -> list[str]:
-    # --relative: paths from --root, also when the skills live in a subfolder of the repository
-    out = subprocess.run(["git", "-C", str(root), "diff", "--relative", "--name-only", f"{ref}...HEAD"],
-                         capture_output=True, text=True, check=True).stdout
-    names = set()
-    for line in out.splitlines():
-        parts = Path(line).parts
-        if len(parts) >= 2 and parts[0] == "skills":
-            names.add(parts[1])
-        elif len(parts) == 2 and parts[0] == "evals" and parts[1].endswith(".json"):
+def is_skill(root: Path, name: str) -> bool:
+    return (root / "skills" / name / "SKILL.md").exists()
+
+
+def changed_skills(root: Path, ref: str) -> tuple[list[str], list[str]]:
+    """The changed skills, and the changed paths under skills/ that belong to none and are still there (or left files
+    behind in their folder). A skill that is gone as a whole is neither."""
+    # --relative: paths from --root, also when the skills live in a subfolder of the repository. -z: names as they are;
+    # without it git quotes a name with other than ASCII characters. --no-renames: the old path of a move counts too.
+    out = subprocess.run(["git", "-C", str(root), "diff", "--relative", "--no-renames", "--name-only", "-z", f"{ref}...HEAD"],
+                         capture_output=True, check=True).stdout
+    names, loose = set(), set()
+    for path in filter(None, os.fsdecode(out).split("\0")):
+        parts = path.split("/")
+        if parts[0] == "skills":
+            if len(parts) > 2 and is_skill(root, parts[1]):
+                names.add(parts[1])
+            elif os.path.lexists(root / path) or (len(parts) > 2 and os.path.lexists(root / "skills" / parts[1])):
+                loose.add(path)
+        elif len(parts) == 2 and parts[0] == "evals" and parts[1].endswith(".json") and is_skill(root, parts[1][:-5]):
             names.add(parts[1][:-5])
-    return sorted(n for n in names if (root / "skills" / n / "SKILL.md").exists())
+    return sorted(names), sorted(loose)
+
+
+def loose_result(paths: list[str]) -> list[Result]:
+    """One failure for each folder (or file) under skills/ that is not a skill, so no check would read it."""
+    groups: dict[str, list[str]] = {}
+    for path in paths:
+        groups.setdefault("/".join(path.split("/")[1:2]) or path, []).append(path)
+    return [Result(name, [f"belongs to no skill: {', '.join(shown(p) for p in found[:5])}"
+                          f"{' and more' if len(found) > 5 else ''}. A skill is a folder skills/<name>/ with a SKILL.md in it"])
+            for name, found in groups.items()]
 
 
 def check_skill(root: Path, name: str, ask, ask_reason: str | None, require_eval: bool) -> Result:
@@ -409,7 +465,7 @@ def check_skill(root: Path, name: str, ask, ask_reason: str | None, require_eval
              if p.is_symlink()]
     if links:
         r.problems.append("symlinks are not allowed in a skill or its eval: "
-                          + ", ".join(str(p.relative_to(root)) for p in links[:5]))
+                          + ", ".join(shown(p.relative_to(root)) for p in links[:5]))
         return r
     problems, meta, body = check_structure(d)
     r.problems += problems
@@ -460,10 +516,10 @@ def report(results: list[Result]) -> str:
             ev = f"skipped: {r.eval['skipped']}"
         else:
             ev = f"{r.eval['with']:.0%} / {r.eval['without']:.0%} of {r.eval['cases']}"
-        lines.append(f"| `{r.skill}` | {'pass' if r.ok else 'FAIL'} | {ev} |")
+        lines.append(f"| `{shown(r.skill)}` | {'pass' if r.ok else 'FAIL'} | {ev} |")
     for r in results:
         if r.problems or r.notes:
-            lines += ["", f"### `{r.skill}`", *[f"- {p}" for p in r.problems], *[f"- note: {n}" for n in r.notes]]
+            lines += ["", f"### `{shown(r.skill)}`", *[f"- {p}" for p in r.problems], *[f"- note: {n}" for n in r.notes]]
     return "\n".join(lines) + "\n"
 
 
@@ -477,20 +533,23 @@ def main(argv: list[str] | None = None, ask=None) -> int:
     ap.add_argument("--backend", choices=["auto", "api", "cli"], help="where the eval runs (default: auto)")
     a = ap.parse_args(argv)
     root = a.root.resolve()
+    loose: list[str] = []
     if a.skills:
         names = a.skills
     elif a.changed_from:
-        names = changed_skills(root, a.changed_from)
+        names, loose = changed_skills(root, a.changed_from)
     else:
-        names = sorted(p.parent.name for p in (root / "skills").glob("*/SKILL.md"))
-    missing = [n for n in names if not (root / "skills" / n / "SKILL.md").exists()]
+        folders = sorted(p.name for p in (root / "skills").glob("*") if p.is_dir())
+        names = [n for n in folders if is_skill(root, n)]
+        loose = [f"skills/{n}" for n in folders if n not in names]
+    missing = [n for n in names if not is_skill(root, n)]
     if missing:
         print(f"no such skill: {', '.join(missing)}", file=sys.stderr)
         return 2
     reason = None
     if ask is None and names:
         ask, reason = make_asker(a.model, a.backend)
-    results = [check_skill(root, n, ask, reason, a.require_eval) for n in names]
+    results = [check_skill(root, n, ask, reason, a.require_eval) for n in names] + loose_result(loose)
     text = report(results)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

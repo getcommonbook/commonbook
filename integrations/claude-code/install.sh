@@ -3,7 +3,8 @@
 #
 # Set up Commonbook for one Claude Code user: the search-before-you-build skill,
 # the hint hook, the hook entries in settings.json, and (optionally) the MCP server.
-# Idempotent: running it twice changes nothing. --uninstall removes what it added.
+# Idempotent: running it twice changes nothing, and running it with another --url moves the hook and the MCP server it
+# added to that server. --uninstall removes what it added.
 #
 # Usage:
 #   install.sh [--url URL --token-file PATH [--allow-insecure-http]] [--dry-run]
@@ -148,12 +149,15 @@ DST_HOOKDIR="$CFG/commonbook/hooks"
 DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
 DST_SCAN="$DST_HOOKDIR/$SCAN_NAME"
 SETTINGS="$CFG/settings.json"
-HOOK_CMD="python3 \"$DST_HOOK\""
+SETTINGS_LOCAL="$CFG/settings.local.json"  # never written by an install, but entries may have been moved there by hand
+# Harmless when the file is gone: `python3 missing.py` exits with 2, which Claude Code takes as "block this prompt".
+HOOK_CMD="[ ! -r \"$DST_HOOK\" ] || python3 \"$DST_HOOK\""
+OLD_HOOK_CMD="python3 \"$DST_HOOK\""  # what installs before that registered
 MCP_MARKER="$CFG/commonbook/.mcp-added-by-installer"
 HINT_CONFIG="$CFG/commonbook/hint.json"
 STATE_DIR="$CFG/commonbook/state"  # the hook's per-session list of hits it showed (reuse signals), and the skills it knows
 PRE_MATCHER="Write|Bash|ExitPlanMode"
-POST_MATCHER="Read|Bash|Skill|WebFetch|mcp__.*"
+POST_MATCHER="Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Glob|Bash|Skill|WebFetch|mcp__.*"
 MCP_JSON_FILE="$CFG/commonbook/mcp-add.json"
 SKIP_FILE="$CFG/commonbook/skills-skip.json"  # skills the user never wants to be asked about (commonbook_skills.py --skip)
 
@@ -181,7 +185,11 @@ add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("PreToolUse"; {matcher: $pre, hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("PostToolUse"; {matcher: $post, hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("Stop"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
-# Upgrade: an entry of ours (only our command in it) from an older install gets the current matcher.
+# Upgrade: the command of an older install becomes the current one, and an entry of ours (only our command in it) gets
+# the current matcher.
+| .hooks |= map_values(if type == "array" then map(
+    if ((.hooks? | type) == "array") then .hooks |= map(if (.command? == $old) then .command = $cmd else . end) else . end)
+  else . end)
 | .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $pre else . end)
 | .hooks.PostToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $post else . end)
 '
@@ -205,21 +213,31 @@ def clean:
   else . end
 '
 
-settings_has_ours() {
-  [ -f "$SETTINGS" ] || return 1
-  jq -e '[.hooks[]?[]?.hooks[]? | select((.command? // "") | tostring | contains("commonbook_hint.py"))] | length > 0' \
-    "$SETTINGS" >/dev/null 2>&1
+settings_has_ours() { # $1 = settings file
+  [ -f "$1" ] || return 1
+  jq -e "$JQ_COMMON"'[.hooks[]?[]? | .hooks?[]? | select(ours)] | length > 0' "$1" >/dev/null 2>&1
 }
 
-# Apply a jq program to settings.json: validate, back up, write via temp file + mv.
-# Returns 0 when settings changed (or would change in a dry run), 1 when nothing changes.
-# Arguments are passed to jq (program last).
-apply_settings() {
-  local tmp bak mode
-  if [ -f "$SETTINGS" ] && ! jq -e 'type == "object"' "$SETTINGS" >/dev/null 2>&1; then
-    echo "error: $SETTINGS is not a JSON object; fix it by hand first" >&2
+# Called before anything is changed: a settings file jq cannot read is one the hook entries cannot be taken out of.
+check_settings() { # $1 = settings file
+  if [ -f "$1" ] && ! jq -e 'type == "object"' "$1" >/dev/null 2>&1; then
+    echo "error: $1 is not a JSON object. Nothing was changed; fix that file by hand and run this again" >&2
     exit 1
   fi
+}
+
+settings_failed() { # $1 = settings file
+  echo "error: could not write $1; the hook entries in it are unchanged" >&2
+  exit 1
+}
+
+# Apply a jq program to a settings file: back up, write via temp file + mv.
+# Returns 0 when settings changed (or would change in a dry run), 1 when nothing changes. Every failure ends the script
+# here: set -e does nothing inside a function that is called in an `if`.
+# The first argument is the file, the others are passed to jq (program last).
+apply_settings() {
+  local SETTINGS="$1" tmp bak mode
+  shift
 
   if [ "$DRY" -eq 0 ]; then mkdir -p "$CFG"; fi
   if [ -d "$CFG" ] && [ "$DRY" -eq 0 ]; then
@@ -254,17 +272,17 @@ apply_settings() {
 
   if [ -f "$SETTINGS" ]; then
     bak="$SETTINGS.bak-commonbook-$(date +%Y%m%d-%H%M%S)"
-    cp -p "$SETTINGS" "$bak"
+    cp -p "$SETTINGS" "$bak" || { rm -f "$tmp"; settings_failed "$SETTINGS"; }
     note_info "backup: $bak"
     mode="$(file_mode "$SETTINGS")"
     chmod "${mode:-600}" "$tmp"
   fi
   if [ -L "$SETTINGS" ]; then
     # Write through the symlink: replacing it with mv would break the user's link.
-    cat "$tmp" >"$SETTINGS"
+    cat "$tmp" >"$SETTINGS" || { rm -f "$tmp"; settings_failed "$SETTINGS"; }
     rm -f "$tmp"
   else
-    mv "$tmp" "$SETTINGS"
+    mv "$tmp" "$SETTINGS" || { rm -f "$tmp"; settings_failed "$SETTINGS"; }
   fi
   return 0
 }
@@ -381,6 +399,16 @@ check_token_mode() { # $1 = token file path
   fi
 }
 
+# Whether the server this installer registered is the wanted one. The marker holds the JSON it was added with; older
+# installers left it empty, and then Claude Code is asked for the URL.
+mcp_is_current() { # $1 = wanted JSON
+  if [ -s "$MCP_MARKER" ]; then
+    [ "$(cat "$MCP_MARKER")" = "$1" ]
+  else
+    [[ "$(claude mcp get "$MCP_NAME" 2>/dev/null) " == *"$URL"[[:space:]]* ]]
+  fi
+}
+
 install_mcp() {
   [ -n "$URL" ] || return 0
   [ -r "$TOKEN_FILE" ] || { echo "error: token file not readable: $TOKEN_FILE" >&2; exit 1; }
@@ -391,6 +419,10 @@ install_mcp() {
   json="$(mcp_json "$abs")"
 
   if ! have_claude; then
+    if [ -f "$MCP_MARKER" ] && [ "$(cat "$MCP_MARKER")" != "$json" ] \
+       || { [ -f "$MCP_JSON_FILE" ] && [ "$(cat "$MCP_JSON_FILE")" != "$json" ]; }; then
+      note_info "mcp: '$MCP_NAME' may still point to the old server. If it is registered, first run: claude mcp remove --scope user $MCP_NAME"
+    fi
     # The JSON goes into a mode-600 file and the command reads it back: pasting the JSON into a single-quoted
     # shell word breaks as soon as a path holds a quote or a space. The token is not in the JSON (it stays in
     # the token file; the helper reads it when Claude Code connects).
@@ -408,8 +440,25 @@ install_mcp() {
     return
   fi
   if mcp_registered; then
-    note_info "mcp: '$MCP_NAME' already registered, skipped"
-    return
+    if [ ! -f "$MCP_MARKER" ]; then
+      note_info "mcp: '$MCP_NAME' already registered, but not by this installer: left alone. See its URL with: claude mcp get $MCP_NAME"
+      return
+    fi
+    if mcp_is_current "$json"; then
+      note_info "mcp: '$MCP_NAME' already registered, skipped"
+      return
+    fi
+    if [ "$DRY" -eq 1 ]; then
+      note_change "mcp: would register '$MCP_NAME' again, now with $URL (token read from $abs)"
+      return
+    fi
+    if [ -n "${CLAUDECODE:-}" ]; then
+      echo "error: '$MCP_NAME' still points to the old server, and it cannot be changed inside a Claude Code session. Run this installer again from a normal terminal" >&2
+      exit 1
+    fi
+    claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 \
+      || { echo "error: could not remove the old '$MCP_NAME' (claude mcp remove failed)" >&2; exit 1; }
+    rm -f "$MCP_MARKER"
   fi
   if [ "$DRY" -eq 1 ]; then
     note_change "mcp: would run: claude mcp add-json --scope user $MCP_NAME - (JSON on stdin; the token stays in $abs)"
@@ -423,7 +472,7 @@ install_mcp() {
     exit 1
   fi
   mkdir -p "$(dirname "$MCP_MARKER")"
-  : >"$MCP_MARKER"
+  (umask 077 && printf '%s\n' "$json" >"$MCP_MARKER")
   note_change "mcp: added '$MCP_NAME' ($URL) at user scope; token is read from $abs when Claude Code connects"
 }
 
@@ -513,25 +562,29 @@ cleanup_dirs() {
 # ---------------------------------------------------------------- run
 
 if [ "$UNINSTALL" -eq 1 ]; then
+  # The settings first: an entry whose hook file is gone would fail on every prompt.
+  check_settings "$SETTINGS"
+  check_settings "$SETTINGS_LOCAL"
+  for file in "$SETTINGS" "$SETTINGS_LOCAL"; do
+    if settings_has_ours "$file" && apply_settings "$file" "$JQ_UNINSTALL"; then
+      note_change "settings: $PREFIX remove Commonbook hook entries from $file"
+    fi
+  done
   uninstall_skill
   uninstall_hint_config
   uninstall_state
   uninstall_scan
   uninstall_hook
-  if settings_has_ours; then
-    if apply_settings "$JQ_UNINSTALL"; then
-      note_change "settings: $PREFIX remove Commonbook hook entries from $SETTINGS"
-    fi
-  fi
   uninstall_mcp
   cleanup_dirs
 else
   [ -z "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ] || check_token_mode "$TOKEN_FILE"
+  check_settings "$SETTINGS"
   install_skill
   install_hook
   install_scan
   install_hint_config
-  if apply_settings --arg cmd "$HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
+  if apply_settings "$SETTINGS" --arg cmd "$HOOK_CMD" --arg old "$OLD_HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
   install_mcp

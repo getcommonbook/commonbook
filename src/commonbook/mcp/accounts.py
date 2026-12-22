@@ -68,6 +68,10 @@ BODY_MAX = 1024  # bytes of a JSON body on these routes
 RESERVED_NAMES = frozenset({"default"})  # the name of COMMONBOOK_MCP_TOKEN, also when it is not set
 AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the rule of server._AGENT_NAME; a test keeps them equal
 ADMINS_ENV = "COMMONBOOK_ADMINS"  # server.ADMINS_ENV; a test keeps them equal
+# The Claude Code hook this release comes with, as hook_id() in integrations/claude-code/hooks/commonbook_hint.py gives it.
+# A constant, because the image and the wheel do not hold integrations/; tests/test_hint.py fails when it is out of date.
+SHIPPED_HOOK = "25acc5de5d24"
+HOOK_ID = re.compile(r"[0-9a-f]{12}")
 UNAVAILABLE = "the database is unavailable right now; try again later"
 NO_STORE = {"Cache-Control": "no-store"}
 UNCHECKED_KEY = "commonbook.unchecked"  # True in the ASGI scope: nobody can check this request's token or session now
@@ -85,6 +89,18 @@ AUDIT_PATH = API + "/audit"
 # The paths an administrator's session cookie may reach, for server.ADMIN_SESSION_PATHS (matched against the whole path).
 SESSION_PATHS = (re.escape(API) + r"/(?:tokens(?:/[0-9]+/revoke)?|people(?:/[0-9]+/(?:grant|revoke|forget))?"
                  r"|administrators|audit)")
+
+
+def hook_of(seen: dict | None, since: str | None = None, until: str | None = None) -> dict | None:
+    """The hook last seen for a token name, as the token list shows it: its id (None for a hook from before it sent
+    one), when, and whether it is the one this release comes with. None when there was none, or not while the token was
+    active (`since` to `until`): a name can be used again after a revocation."""
+    if seen is None:
+        return None
+    at = datetime.fromisoformat(seen["seen_at"])
+    if (since and at < datetime.fromisoformat(since)) or (until and at > datetime.fromisoformat(until)):
+        return None
+    return {"id": seen["hook"], "seen_at": seen["seen_at"], "current": seen["hook"] == SHIPPED_HOOK}
 
 
 def _monotonic() -> float:  # a seam for tests
@@ -114,6 +130,8 @@ class AccountStore(Protocol):
     def revoke_token(self, token_id: int, actor: dict) -> str | None: ...
 
     def list_tokens(self) -> tuple[list[dict], dict[str, str]]: ...
+
+    def hook_versions(self) -> dict[str, dict]: ...
 
     def record_sign_in(self, issuer: str, subject: str, name: str | None, email: str | None, email_verified: bool,
                        idp_admin: str) -> int: ...
@@ -453,19 +471,21 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
         pending = accounts.pending_env_use()
         try:
             database, usage = await in_store(lambda: accounts.store().list_tokens())  # type: ignore[misc]
+            hooks: dict = await in_store(lambda: accounts.store().hook_versions())  # type: ignore[assignment]
             available = True
         except Exception as e:
             _failed("could not list the database tokens", e)
-            database, usage, available = [], {}, False
+            database, usage, hooks, available = [], {}, {}, False
         rows = []
         for name, variable in accounts.env_tokens.items():
             times = [datetime.fromisoformat(usage[name])] if usage.get(name) else []
             if name in pending:
                 times.append(datetime.fromtimestamp(pending[name], UTC))
             rows.append({"name": name, "source": "environment", "defined_in": variable, "admin": name in accounts.admins,
-                         "last_used_at": max(times).isoformat() if times else None})
+                         "last_used_at": max(times).isoformat() if times else None, "hook": hook_of(hooks.get(name))})
         for token in database:
             rows.append({**token, "source": "database", "admin": False,
+                         "hook": hook_of(hooks.get(token["name"]), token["created_at"], token["revoked_at"]),
                          "ignored": token["revoked_at"] is None and token["name"] in accounts.env_tokens})
         answer: dict[str, object] = {"tokens": rows, "can_create": accounts.check_tokens, "database": available}
         if not available:

@@ -2,11 +2,32 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
-## To index format 5
+## After 0.2.0
 
-The first sync after the upgrade reads every repository again, because each item now gets
+### Install the hook again
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook, with the same `--url` and
+`--token-file`. It installs the new hook, updates the entries in `settings.json` and changes the `PostToolUse` matcher.
+Until then the old hook keeps working with the new server, and misses many uses of a hit. A new hook also works with a
+0.2.0 server.
+
+### One new table
+
+The server makes one new table, `agent_hooks`, when it first opens the database. Version 0.2.0 ignores it, so you can go
+back. What the administrator sees is in [Which hook each agent runs](../../guides/share-skills/#which-hook-each-agent-runs).
+
+### Copy the skill gate again
+
+With the [skill gate](../../guides/skill-gate/) in a skills repository: copy `skillgate.py` to `.skillgate/` there. Pull
+requests can then fail on files the old gate never read.
+
+### The first sync reads everything again
+
+The index format goes to 5. The first sync after the upgrade reads every repository again, because each item now gets
 [its own change date](../../start/how-it-works/#when-an-item-last-changed). Search keeps answering meanwhile. After that
 sync no item shows the date of its repository any more, and an item without a known date says so.
+
+### Search quality scores can drop
 
 The retrieval eval now scores what agents get, so recall, MRR and "shown by hook" can drop without a change in the
 search. Look at a `--min-recall5` gate or an alert on `commonbook_eval_score` before you upgrade. See

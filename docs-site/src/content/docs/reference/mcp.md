@@ -356,7 +356,7 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 
 | Route | What |
 |---|---|
-| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin` and `last_used_at`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false` and `ignored` (the environment has the same name). Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
+| `GET /admin/api/tokens` | every agent token: `{"tokens": [...], "can_create": bool, "database": bool}`. An environment token has `name`, `source: "environment"`, `defined_in` (the variable), `admin`, `last_used_at` and `hook`; a database token has `id`, `name`, `source: "database"`, `created_at`, `created_by`, `last_used_at`, `revoked_at`, `revoked_by`, `admin: false`, `ignored` (the environment has the same name) and `hook`. `hook` is `null`, or `{"id", "seen_at", "current"}`: the hook that last asked for a hint with this token (`id` is `null` when it sent none) and whether it is the one of this release. Never a token or a hash. With the database down: 200, the environment tokens only, `"database": false` and an `error` |
 | `POST /admin/api/tokens` | body `{"name": "<agent>"}`: makes a token. 201 `{"id", "name", "token", "notice"}`. `token` is the raw token: this is the only answer that holds it |
 | `POST /admin/api/tokens/<id>/revoke` | revokes a database token; `{"ok": true}`. 404 for an id that is not an active database token: environment tokens are revoked in the environment |
 | `GET /admin/api/people` | everyone who signed in, most recent first: `{"people": [...], "roles": ["admin"], "oidc": bool}`; each has `id`, `name`, `email`, `email_verified`, `idp_admin` (`group`, `email` or empty: what the provider's settings made them at their last sign-in), `first_seen`, `last_sign_in`, `roles`, `granted` (per role `{"by", "at"}`: who gave it and when; `by` is `null` when that person was removed since), `me` and `current_issuer` |
@@ -478,7 +478,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | Path | Token | What |
 |---|---|---|
 | `POST /mcp` | yes | MCP (streamable HTTP) |
-| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Optional `min_sim` and limits below |
+| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Optional: `min_sim`, and `hook` (12 lower-case hex characters), the version of the hook. Anything else in `hook` is ignored. Limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |

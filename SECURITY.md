@@ -58,7 +58,10 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
 ## What the Claude Code hook sends
 
 On every task prompt of four words or more the hook sends the first 1000 characters of the prompt (fenced code
-blocks removed) to `POST /hint`, with your bearer token, which names the agent. The hook does not scan that text for
+blocks removed) to `POST /hint`, with your bearer token, which names the agent, the least similarity a hit needs
+(`COMMONBOOK_HINT_MIN_SIM`) and the version of the hook (12
+characters of a hash of its own files; the server keeps the latest per token). Slash commands and text that starts with a
+tag are not sent. The hook does not scan that text for
 secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits) and deletes it after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days: default 30, `0` keeps it forever, `1` is the shortest. Anyone who can read the
 database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or `install.sh --uninstall`. Without a

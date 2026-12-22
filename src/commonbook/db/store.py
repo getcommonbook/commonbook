@@ -299,6 +299,11 @@ def _create_account_tables(c: _Schema) -> None:
     c.execute("""CREATE TABLE IF NOT EXISTS env_token_usage (
         name         text PRIMARY KEY,
         last_used_at timestamptz NOT NULL)""")
+    # The Claude Code hook each agent last asked /hint with, by token name. No hook id: one from before it sent any.
+    c.execute("""CREATE TABLE IF NOT EXISTS agent_hooks (
+        agent   text PRIMARY KEY,
+        hook    text,
+        seen_at timestamptz NOT NULL DEFAULT now())""")
     # The AI review chosen on the admin page (review.ReviewSettings): one row, or none when it is off. key_box is the
     # API key, encrypted by the server before it gets here.
     c.execute("""CREATE TABLE IF NOT EXISTS review_settings (
@@ -603,6 +608,18 @@ class Store:
         tokens = [{"id": int(i), "name": n, "created_at": _iso(ca), "created_by": cb, "last_used_at": _iso(lu),
                    "revoked_at": _iso(ra), "revoked_by": rb} for i, n, ca, cb, lu, ra, rb in rows]
         return tokens, {n: _iso(at) for n, at in usage}
+
+    def record_hook_version(self, agent: str, hook: str | None) -> None:
+        """The hook `agent` just asked /hint with; only the latest is kept."""
+        with self.pool.connection() as c:
+            c.execute("""INSERT INTO agent_hooks (agent, hook) VALUES (%s, %s)
+                         ON CONFLICT (agent) DO UPDATE SET hook = EXCLUDED.hook, seen_at = now()""", (_text(agent), hook))
+
+    def hook_versions(self) -> dict[str, dict]:
+        """By token name: the id of the hook it last ran (None for one that sent none) and when."""
+        with self.pool.connection() as c:
+            rows = c.execute("SELECT agent, hook, seen_at FROM agent_hooks").fetchall()
+        return {agent: {"hook": hook, "seen_at": _iso(at)} for agent, hook, at in rows}
 
     def record_sign_in(self, issuer: str, subject: str, name: str | None, email: str | None, email_verified: bool,
                        idp_admin: str) -> int:

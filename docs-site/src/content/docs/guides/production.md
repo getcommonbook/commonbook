@@ -143,6 +143,7 @@ Everything lives in your own Postgres. What the server sends to others is under
 | First seen and changed (`artifact_seen`) | with the portal: per indexed item a hash of its content and when it was first loaded and last changed, for the news. No personal data | kept |
 | Agent tokens made on the admin page (`agent_tokens`) | the name, the sha256 of the token (never the token), when and by whom it was made and revoked, when it was last used | kept, also after revocation, for the list and the audit |
 | Use of environment tokens (`env_token_usage`) | per token name, when it was last used | kept |
+| Hook versions (`agent_hooks`) | per token name, the version of the Claude Code hook that last asked for a hint (12 characters of a hash of its files) and when | kept; only the latest per name |
 | AI review (`review_settings`) | when [chosen on the admin page](../share-skills/#5-optional-the-ai-review): the provider, API, base URL, model, the API key (encrypted with a key derived from `COMMONBOOK_SHARE_TOKEN`), and when and by whom it was set | until it is turned off |
 | Audit (`admin_audit`) | each token made or revoked, role given or taken away, person removed, proposal approved or rejected and change of the AI review: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
 

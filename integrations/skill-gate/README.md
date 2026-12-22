@@ -2,7 +2,7 @@
 
 `skillgate.py` is the pull-request gate for a repository of Claude skills: structure, security, and an eval that
 runs every case with the skill and without it. One file, standard library plus the `anthropic` package for the
-eval. See the docstring for the checks and `template/` for a ready skills repository:
+eval. A changed file under `skills/` that belongs to no skill fails too. See the docstring for the checks and `template/` for a ready skills repository:
 
 - `template/skills/change-note/`: an example skill in a house format a model cannot guess;
 - `template/evals/change-note.json`: its eval cases;

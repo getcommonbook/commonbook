@@ -346,6 +346,26 @@ describe("tokens", () => {
     expect(w.sessionStorage.getItem("commonbook-admin-token")).toBe("t");
   });
 
+  test("each token shows which Claude Code hook it was last used with", async () => {
+    const at = "2026-12-20T08:00:00+00:00";
+    const row = (name: string, hook: unknown) => ({ name, source: "environment", defined_in: "COMMONBOOK_MCP_TOKENS", hook });
+    const { $ } = page(adminRoutes({ "GET /admin/api/tokens": () => ({ status: 200, body: { can_create: true, database: true, tokens: [
+      row("same", { id: "0123456789ab", seen_at: at, current: true }),
+      row("other", { id: "ba9876543210", seen_at: at, current: false }),
+      row("old", { id: null, seen_at: at, current: false }),
+      row("none", null),
+    ] } }) }), "t");
+    await settle();
+    const heads = [...$("#tokens").querySelectorAll("thead th")].map((h) => h.textContent);
+    const at4 = heads.indexOf("Claude Code hook") - 1;  // the name is a row heading, not a cell
+    const cells = [...$("#tokens").querySelectorAll("tbody tr")].map((r) => r.querySelectorAll("td")[at4].textContent!);
+    expect(cells[0]).toStartWith("Up to date, last seen ");
+    expect(cells[0]).toContain("UTC");
+    expect(cells[1]).toStartWith("Another version than this server ships, last seen ");
+    expect(cells[2]).toStartWith("An older version, which does not say which it is, last seen ");
+    expect(cells[3]).toBe("Not seen");
+  });
+
   test("revoke asks in the dialog first", async () => {
     const { d, $ } = page(adminRoutes(), "t");
     await settle();

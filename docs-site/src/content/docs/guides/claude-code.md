@@ -16,10 +16,16 @@ server.
 
 **What is sent, on every task prompt of four words or more:**
 
-- the first 1000 characters of the prompt, with fenced code blocks removed, to `POST /hint`;
+- the first 1000 characters of the prompt, with fenced code blocks (between backticks or tildes) removed, to `POST /hint`;
+- the least similarity a hit needs (`COMMONBOOK_HINT_MIN_SIM`), a number;
+- the version of the hook: 12 characters of a hash of its own two files, nothing about your machine. An administrator
+  sees it next to your token's name, with the time (see [Which hook each agent runs](../share-skills/#which-hook-each-agent-runs));
 - your bearer token, which the server maps to the agent name (the token's name).
 
-The hook does not look for secrets in that text. A password or key you paste into a prompt is sent and stored like
+Slash commands, lines that start with `!` and text that starts with a tag, such as a task notification, are never
+sent. Neither is a shorter prompt, also when it asks to build something.
+
+The hook does not look for secrets in the text it sends. A password or key you paste into a prompt is sent and stored like
 the rest of it.
 
 For the reuse signals (`POST /signal`) it sends the hit's repository, kind and path, a 16-character sha256 prefix of
@@ -66,11 +72,17 @@ integrations/claude-code/install.sh --url https://commonbook.example.com/mcp --t
 
 - It needs `jq` and `python3`, and runs from a normal terminal: `claude mcp add-json` refuses to run inside a
   Claude Code session.
-- It writes to `${CLAUDE_CONFIG_DIR:-~/.claude}` and backs up `settings.json` first.
+- It writes to `${CLAUDE_CONFIG_DIR:-~/.claude}` and backs up `settings.json` first. When that file is not valid JSON,
+  it stops with an error and changes nothing.
 - `--url` should be `https://`. Plain `http://` is only accepted for `localhost`, `127.0.0.1` and `::1`, because the
   bearer token travels with every request. For another `http://` host, add `--allow-insecure-http` if you accept
   that the token crosses the network in clear text.
-- It is safe to run twice. `--dry-run` shows what it would change, `--uninstall` removes it again.
+- It is safe to run twice, and a second run brings an older install up to date. Run it with another `--url` to move to
+  another server: the hook and the MCP server both change. An MCP server called `commonbook` that you added yourself is
+  left alone, and the installer says so.
+- `--dry-run` shows what it would change.
+- `--uninstall` removes it again. It first takes its entries out of `settings.json` and `settings.local.json`, then
+  deletes its files. When one of the two is not valid JSON, it stops with an error and removes nothing.
 
 The token never ends up on a command line or in Claude Code's config. The MCP server is registered with a
 `headersHelper` that reads the token file each time Claude Code connects, so a rotated token is picked up without
@@ -80,18 +92,20 @@ running anything again. Keep the file where it is.
 
 The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only) never blocks and always exits 0.
 
-- **Every task prompt** of four words or more: it asks the server's `/hint` endpoint (at most 2 seconds) and adds
+- **Every task prompt** of four words or more: it asks the server's `/hint` endpoint (at most 2 seconds in total) and adds
   the closest existing tools, skills, scripts and docs to the agent's context, one quoted line each. Only hits with a
   similarity of at least 0.40 count, and each hit is shown once per session.
 - **A build prompt** ("write a script that…") also gets a reminder to call `find_existing`. The hook does not ask
   the agent to call `report_outcome`; that tool stays available and is optional.
 - **A new reusable file** (a script, a `SKILL.md`, or a file under `scripts/`, `tools/`, `bin/`, `skills/`,
-  `hooks/` or `mcp/`) gets a reminder, once per file and at most three times per session. Temporary folders do not
-  count.
+  `hooks/` or `mcp/`) gets a reminder, once per file and at most three times per session. Temporary folders
+  (`COMMONBOOK_HINT_TEMP_ROOTS`) do not count. `~/tools`, `~/bin` and the like say nothing about what is in them:
+  below those a file only counts for its own name or a folder further down.
 - **No server or no answer:** one short plain hint per session, and the agent carries on.
-- **After a `Read`, `Bash`, `Skill`, `WebFetch` or MCP call:** when the call clearly refers to a hit the hook showed
-  earlier in this session, it reports that hit as used, once (see below). The installer registers this as a
-  `PostToolUse` hook; run it again after an upgrade.
+- **After a file tool (`Read`, `Edit`, `Write`, `Grep` and so on), `Bash`, `Skill`, `WebFetch` or an MCP call:** when the
+  call clearly refers to a hit the hook showed earlier in this session, it reports that hit as used, once (see
+  [Was the hit used?](#was-the-hit-used)). The installer registers this as a `PostToolUse` hook; run it again after an
+  upgrade.
 - **At the end of a turn** (`Stop` hook): a skill that is new in `~/.claude/skills`, or a periodic scan that is due,
   gives the agent one instruction to ask you about sharing (see [Sharing the skills you make](#sharing-the-skills-you-make)).
 
@@ -107,6 +121,7 @@ A skill on your machine does not reach Commonbook by itself. The hook makes sure
 
 - **A new skill.** At the end of the turn in which it appeared, the agent asks whether it may be shared. It does not
   matter how the skill was made: the hook compares the folder names in `~/.claude/skills` with the ones it saw before.
+  A new skill that no tool call of this session names is left to the session that made it for 15 minutes.
 - **Every 7 days** (`COMMONBOOK_HINT_SCAN_DAYS`), and the first time after the install, the agent runs the skills scan
   below, lists the skills that are not in Commonbook, and asks which may be shared.
 
@@ -249,12 +264,17 @@ searches. So the hook measures reuse on its own, and `report_outcome` is optiona
 as `shown`. A later tool call counts as `used` only when it points at that hit without doubt:
 
 - a local path that holds the repository name and then the hit's path, such as `~/repos/infra/scripts/backup.sh`
-  for `scripts/backup.sh` in `infra` (a clone), or `skills/<name>/` for a skill (an installed copy);
+  for `scripts/backup.sh` in `infra` (a clone), or `skills/<name>/` for a skill (an installed copy). A path after `cd` in
+  the same command counts from that folder: `cd ~/repos/infra && ./scripts/backup.sh`;
 - the hit's URL, or the same file under another view or branch on the same forge (`blob`, `raw`, `src`);
-- the skill's name in the Skill tool, or the MCP server in an `mcp__<server>__…` tool name;
-- a distinctive script name run as a command: `sensor-get.sh` counts, `backup.sh` and `docker-entrypoint.sh` do not.
+- the skill's name in the Skill tool or typed as `/name`, or the MCP server in an `mcp__<server>__…` tool name;
+- the name of the skill or MCP server in Commonbook's own `get_skill` or `get_mcp`;
+- a distinctive script name run as a command, also with the full path of a folder such as `/usr/local/bin` or
+  `~/.local/bin`: `sensor-get.sh` counts, `backup.sh` and `docker-entrypoint.sh` do not.
 
-A bare file name (`README.md`), the same path in another repository and the repository's own URL never count. A miss
+A bare file name (`README.md`), the same path in another repository and the repository's own URL never count. For a file
+tool only the file or folder it works on counts, not the text it writes or looks for. When two hits of the session have the
+same name, that name counts for neither. A miss
 costs one uncounted use; a false match would make the numbers lie.
 
 ### What is stored
@@ -267,7 +287,8 @@ costs one uncounted use; a false match would make the numbers lie.
 | The server: `hint_signals` | `shown` or `used`, the token name, a 16-character sha256 prefix of the session id, repository, kind and path, and for `used` the tool family and the seconds since it was shown | `COMMONBOOK_SEARCH_RETENTION_DAYS` (default 30 days); pruned rows stay counted in `hint_signal_totals` |
 
 The prompt, the tool's input and output, file contents and the session id itself are never sent with a signal; the
-server refuses any other field. Each request waits at most 1.5 seconds, a failed one is retried once on a later use
+server refuses any other field. The hint is
+printed first. Each request then takes at most 1.5 seconds, a failed one is retried once on a later use
 and then dropped, and errors never reach the agent. Set `COMMONBOOK_HINT_SIGNALS=0` to switch the signals off and
 keep the hints, or `COMMONBOOK_HINT_STATE_DIR` to move the state folder.
 
