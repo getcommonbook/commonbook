@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Sharing: a skill can now bring the other text files of its folder (scripts, references, templates).
+  `share_skill(skill_md, files)` takes `files` as a map from a path relative to the skill folder to its text; callers
+  that send only `skill_md` work as before. At most 50 files besides `SKILL.md`, 65536 characters each and 524288
+  characters in all; paths of at most 200 characters and 5 levels, each part starting with a letter or digit and
+  holding only letters, digits, `.`, `_` and `-` (no hidden files, `..`, backslash, empty part, absolute path,
+  paths that differ only in case, or a file and a folder that do). No part of a path may be named `SKILL.md`,
+  `MCP.md`, `package.json` or `pyproject.toml` (any case, any depth), nor a file below the top `README.md`: the
+  indexer would read each as an entry of its own. No text, `SKILL.md` and `MCP.md` included, may hold a NUL, a lone
+  surrogate (before, it crashed the call), or an invisible, bidi or control character (U+200B to U+200F, U+202A to
+  U+202E, U+2066 to U+2069, U+2028, U+2029, a byte order mark past the first character, C0 and C1 controls other
+  than tab, line feed and carriage return). A refusal names the path and the line, never the content.
+  The pattern check runs on every file and every path and names it (`scripts/run.sh line 2: private IP address`;
+  `path of notes/***.md: access token`, the matched part replaced; findings in `SKILL.md` now read
+  `SKILL.md line N: kind`). A proposal is one commit with all its files (Gitea's change-files call,
+  `POST /repos/{owner}/{repo}/contents`) and one pull request. The admin list and approving read what a proposal
+  changes from its head commit, the one the forge is told to merge, not from the pull request's file list (Gitea
+  updates that one in the background after a push, so it could show an older commit and let an unseen file through):
+  the head commit must have one parent, the pull request's `merge_base`, and its git tree may differ from that
+  parent's only by new plain or executable files in the proposal's own folder, `SKILL.md` among them and at most 51 in
+  all (no symlink, no submodule). The admin page shows each extra file under the `SKILL.md`, open, with its path as a
+  heading, and the admin API gives them as `files`. The AI review sees every file, each after a path header.
+  `get_skill` returns one JSON object, `{"skill_md": ..., "files": {path: text}}`, the shape `--bundle` prints, with
+  hidden characters and the words of the fence markers escaped, and only files at a path `share_skill` would take;
+  `get_mcp` returns only `MCP.md` and refuses one that holds the fence markers. Binary files cannot be shared.
+  `share_mcp` stays one file.
+- Claude Code hook: a new skill with more files than its `SKILL.md` (scripts, references, subfolders) is now asked
+  about too. The question is skipped only for a skill `share_skill` cannot take: a binary or non-UTF-8 file, a
+  symlink inside, a bad file name, a path deeper than 5 levels or longer than 200 characters, more than 50 files,
+  a file over 65536 characters or more than 524288 together, two names that differ only in case, a file or folder
+  named `SKILL.md`, `MCP.md`, `package.json` or `pyproject.toml` (any case), a `README.md` below the top, or an
+  invisible, bidi or control character in a text: the same rules as the server, tested against `share.check_files`.
+  The agent then says why in one line. Hidden files and
+  folders, `__pycache__` and `node_modules` are left out and never read. The agent is told to read, clean and show
+  every file, and to pass them to `share_skill` as `files`. New: `commonbook_skills.py --bundle NAME` prints a skill
+  as JSON (`skill_md`, `files`), exactly as `share_skill` takes it, or the reason it cannot be shared (exit code 11).
+  The skills scan marks only skills that cannot be shared, with the reason (`share_problem` in `--json`), instead of
+  every skill with more than one file. Run `install.sh` again to get it.
 - Claude Code hook: the agent now asks which of your skills may be shared. A new `Stop` hook asks once about a skill
   that appeared in `~/.claude/skills`, and every 7 days (`COMMONBOOK_HINT_SCAN_DAYS`) has the agent run the skills scan
   and ask about the ones that are not in Commonbook. "Never ask again" is a skip list: `commonbook_skills.py --skip`,

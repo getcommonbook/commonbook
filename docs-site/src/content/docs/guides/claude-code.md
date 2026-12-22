@@ -110,7 +110,7 @@ For each skill you can say:
 
 | Your answer | What happens |
 |---|---|
-| Share it | the agent replaces what is private, shows you the exact text, waits for your OK and proposes it; an administrator approves it (see [Share skills](../share-skills/)) |
+| Share it | the agent reads the skill's `SKILL.md` and every other file in its folder, replaces what is private in each, shows you the exact text of every file, waits for your OK and proposes it; an administrator approves it (see [Share skills](../share-skills/)) |
 | Not now, or no answer | nothing; it is in the next scan again |
 | Never ask again | it goes on your skip list: never sent, listed or asked about |
 
@@ -124,12 +124,32 @@ python3 ~/.claude/commonbook/hooks/commonbook_skills.py --unskip pdf-invoices   
 
 These three send nothing. The list is `~/.claude/commonbook/skills-skip.json`; `install.sh --uninstall` removes it.
 
+A skill may hold more files than its `SKILL.md`: scripts, references, templates, in subfolders too. The agent gets
+them all, exactly as `share_skill` takes them, with:
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --bundle pdf-invoices   # prints JSON, sends nothing
+```
+
+The output is `{"skill_md": "...", "files": {"scripts/run.sh": "...", ...}}`. Left out, never read: hidden files and
+folders (`.env`, `.git`, ...), `__pycache__` and `node_modules`. A skill that `share_skill` cannot take is refused
+with the reason (exit code 11):
+
+- a file that is not UTF-8 text, such as an image (binary files cannot be shared);
+- a symlink, or anything else that is not a plain file or folder, inside the skill folder;
+- a file or folder name with other characters than letters, digits, `.`, `-` and `_`, or one that starts with `-`
+  or `_`; a path deeper than 5 levels or longer than 200 characters;
+- more than 50 files besides `SKILL.md`, a file of more than 65536 characters, or more than 524288 characters
+  together.
+
 The question about a new skill is not asked in these cases (the periodic scan does list them):
 
 - more than five skills appeared at once, which is an install and not your own work;
-- the skill has more files than its `SKILL.md`, because `share_skill` takes one file.
+- `share_skill` cannot take the skill as it is (see the list above). The agent then says so in one line, with the
+  reason, and asks nothing.
 
-The scan marks those with more than one file. A skill you proposed stays in the scan until an administrator approves it.
+The scan marks those as `[cannot be shared: reason]`. A skill you proposed stays in the scan until an administrator
+approves it.
 
 Neither question comes in non-interactive runs (`claude -p`, the Agent SDK, CI), or when `share_skill` is not set up on the
 server. Only `~/.claude/skills` is watched, not the skills inside a project and not symlinked folders: a scan does list those, but they do not set it off. On a machine with

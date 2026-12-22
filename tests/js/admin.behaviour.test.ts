@@ -177,6 +177,38 @@ describe("proposals", () => {
     expect(time.getAttribute("datetime")).toBe("2026-12-18T10:00:00.000Z");
   });
 
+  test("every extra file is shown open under its path as a heading, as text, never as markup", async () => {
+    const files = [{ path: "reference.md", text: "# Zones\n<img src=x onerror=alert(1)>" }, { path: "scripts/run.sh", text: "echo hi" }];
+    const { d } = page(adminRoutes({ "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [{ ...PROPOSAL, files }] } }) }), "t");
+    await settle();
+    const card = d.querySelector("article.proposal")!;
+    expect([...card.querySelectorAll("h4")].map((h) => h.textContent)).toEqual(
+      ["Automatic checks", "AI review", "SKILL.md", "reference.md", "scripts/run.sh"]);
+    const shown = [...card.querySelectorAll("details.file")] as HTMLDetailsElement[];
+    expect(shown.map((x) => x.open)).toEqual([true, true]);
+    expect(shown.map((x) => x.querySelector("pre")!.textContent)).toEqual(files.map((f) => f.text));
+    expect(card.querySelector("img")).toBeNull();
+    expect(shown[1].querySelector("pre")!.getAttribute("aria-label")).toBe("scripts/run.sh text of disk-report");
+    // The buttons come after every file.
+    const approve = card.querySelector("button")!;
+    expect(shown[1].compareDocumentPosition(approve) & 4).toBe(4);
+  });
+
+  test("a proposal with a malformed file list is left out, never shown in part", async () => {
+    const bad = [
+      { ...PROPOSAL, id: 8, files: "reference.md" },
+      { ...PROPOSAL, id: 9, files: [{ path: "a.md" }] },
+      { ...PROPOSAL, id: 10, files: [{ path: "", text: "x" }] },
+      { ...PROPOSAL, id: 11, files: [null] },
+      { ...PROPOSAL, id: 12, files: [{ path: 3, text: "x" }] },
+    ];
+    const { d } = page(adminRoutes({ "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [...bad, { ...PROPOSAL, files: [] }] } }) }), "t");
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards.length).toBe(1);
+    expect(cards[0].querySelector("details")).toBeNull();
+  });
+
   test("approve opens the dialog with the commit, focus on Cancel; Cancel returns focus; Yes sends the shown sha", async () => {
     const posts: string[] = [];
     const { d, $ } = page(adminRoutes({ "POST /admin/api/proposals/7/approve": (init) => {

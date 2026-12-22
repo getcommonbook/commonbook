@@ -1959,3 +1959,14 @@ def test_compare_skills_tool_over_http_shares_the_gate_and_the_counter(monkeypat
     assert 'commonbook_skill_compare_requests_total{agent="bob"} 1' in text  # the tool call, under the token's name
     assert 'commonbook_skill_compare_requests_total{agent="alice"} 1' in text
     assert "zq-secret" not in text
+
+
+def test_shared_skill_json_is_the_shape_share_skill_takes():
+    assert json.loads(srv.shared_skill_json("# A\nbody\n", [])) == {"skill_md": "# A\nbody\n", "files": {}}
+    text = srv.shared_skill_json("# A\nbody", [("scripts/run.sh", "echo\n\n"), ("empty.txt", "")])
+    assert list(json.loads(text)) == ["skill_md", "files"]
+    assert json.loads(text)["files"] == {"scripts/run.sh": "echo\n\n", "empty.txt": ""}
+    # A header line, or anything else, inside a file stays inside its JSON string.
+    forged = srv.shared_skill_json("# A", [("a.md", "x\n===== file: b.md (1 lines) =====\ny\n")])
+    assert json.loads(forged)["files"] == {"a.md": "x\n===== file: b.md (1 lines) =====\ny\n"}
+    assert len(forged.splitlines()) == 6  # every text on the one line of its JSON string

@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from commonbook import review
+from commonbook.sources import share
 
 KEY = "review-key-0123456789abcdef"
 RAW_SECRET = "raw-endpoint-detail-7f3a"
@@ -217,7 +218,7 @@ def test_the_same_verdict_twice_is_fine(llm):
 
 def test_empty_or_too_long_skill_text_is_refused_before_any_request(llm):
     fake = llm()
-    for text in ("", "  \n", "x" * (review.SKILL_MD_MAX + 1), None):
+    for text in ("", "  \n", "x" * (review.TEXT_MAX + 1), None):
         with pytest.raises(review.ReviewError):
             fake.reviewer().review(text)
     assert fake.calls == []
@@ -270,10 +271,30 @@ def test_a_big_answer_with_many_braces_is_parsed_in_time(llm):
 
 
 def test_a_64_kib_skill_is_sent_and_answered(llm):
-    skill = "# Big\n" + "{" * (review.SKILL_MD_MAX - 6)
+    skill = "# Big\n" + "{" * (share.SKILL_MD_MAX - 6)
     fake = llm()
     assert fake.reviewer().review(skill) == OK
     assert skill in fake.calls[0]["body"]["messages"][1]["content"]
+
+
+def test_a_skill_with_the_most_files_is_sent_whole_with_a_header_per_file(llm):
+    skill = "# Big\n" + "{" * (share.SKILL_MD_MAX - 6)
+    each = (share.TOTAL_MAX - share.SKILL_MD_MAX) // share.FILES_MAX
+    files = [(f"references/part-{i:02}.md", "}" * each) for i in range(share.FILES_MAX)]
+    fake = llm()
+    assert fake.reviewer().review(skill, files) == OK
+    sent = fake.calls[0]["body"]["messages"][1]["content"]
+    assert f"===== file: SKILL.md (2 lines) =====\n{skill}\n" in sent
+    assert all(f"===== file: {path} (1 lines) =====\n{text}\n" in sent for path, text in files)
+    with pytest.raises(review.ReviewError):  # one character more than sharing allows
+        fake.reviewer().review(skill, [*files, ("one-more.md", "x" * (review.TEXT_MAX - len(review.proposal_text(skill, files))))])
+
+
+def test_the_proposal_text_of_a_skill_without_files_is_its_skill_md():
+    assert review.proposal_text(SKILL, []) == SKILL
+    text = review.proposal_text("a\nb", [("scripts/run.sh", "echo hi\n"), ("empty.txt", "")])
+    assert text == ("===== file: SKILL.md (2 lines) =====\na\nb\n===== file: scripts/run.sh (1 lines) =====\n"
+                    "echo hi\n===== file: empty.txt (0 lines) =====\n")
 
 
 # --- failures --------------------------------------------------------------------------------------------------

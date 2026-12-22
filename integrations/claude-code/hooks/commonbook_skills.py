@@ -24,14 +24,20 @@ uses its config reading, URL checks and POST (no redirects; the bearer token goe
 loopback host unless hint.json allows more), so that security logic exists once.
 
 Reading is bounded: a symlinked skill folder is followed (shared skills are installed that way) but a symlinked
-SKILL.md never is (lstat, then open with O_NOFOLLOW), only a file called SKILL.md is read, at most MAX_SKILL_MD_BYTES
-of it, and only its frontmatter is looked at. A skill whose frontmatter cannot be read is listed as skipped with the
+SKILL.md never is (lstat, then open with O_NOFOLLOW), the name and description come from a file called SKILL.md only,
+at most MAX_SKILL_MD_BYTES of it, and only its frontmatter is looked at. A skill whose frontmatter cannot be read is listed as skipped with the
 reason, never guessed. The skills Commonbook's own installer places are left out.
+
+Whether share_skill can take a skill is checked on this machine with the hook's skill_bundle, which reads the skill's
+other files too (never following a symlink, leaving out hidden entries, ``__pycache__`` and ``node_modules``, within
+the server's limits); a skill it cannot take is marked ``[cannot be shared: reason]`` (``share_problem`` in --json).
+Those files are only read, never sent by the scan. ``--bundle NAME`` prints one skill as share_skill takes it,
+``{"skill_md": ..., "files": {path: text}}``, so an agent passes the files exactly; it sends nothing either.
 
 Exit codes: 0 done; 2 usage; 3 no usable config; 4 server unreachable or too slow; 5 token refused (401); 6 request
 refused (400); 7 server store down (503); 8 malformed answer; 9 any other HTTP answer; 10 server busy with another
-comparison (429, retried 3 times first). A failure in any batch makes the run fail: a partial result is never reported
-as a complete one.
+comparison (429, retried 3 times first); 11 --bundle: the skill cannot be shared as it is. A failure in any batch makes
+the run fail: a partial result is never reported as a complete one.
 """
 import argparse
 import functools
@@ -59,6 +65,7 @@ STATUSES = ("new", "similar", "indexed")
 
 EXIT_OK, EXIT_USAGE, EXIT_NO_CONFIG, EXIT_UNREACHABLE, EXIT_AUTH = 0, 2, 3, 4, 5
 EXIT_REFUSED, EXIT_DOWN, EXIT_MALFORMED, EXIT_HTTP, EXIT_BUSY = 6, 7, 8, 9, 10
+EXIT_NOT_SHAREABLE = 11  # --bundle: share_skill cannot take this skill as it is
 BUSY_RETRIES = 3  # a 429 ("another comparison is running") is retried this many times
 BUSY_SLEEP_DEFAULT, BUSY_SLEEP_MAX = 5.0, 10.0  # seconds; the server's Retry-After, capped
 
@@ -412,14 +419,6 @@ def read_skill(path: str) -> Optional[Dict[str, Any]]:
     return {"name": name, "description": description, "description_cut": cut}
 
 
-def _more_files(folder: str) -> bool:
-    """True when the folder holds more than SKILL.md: share_skill takes one file, so it cannot be shared yet."""
-    try:
-        return any(n != SKILL_FILE and not n.startswith(".") for n in os.listdir(folder))
-    except OSError:
-        return False
-
-
 def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], List[str]]:
     """(skills, skipped, left_out) for the given skills directories, in the order given and, inside one, by folder
     name. A folder without a SKILL.md is no skill and not listed. ``skipped`` holds ``{"path", "reason"}``;
@@ -482,7 +481,8 @@ def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, s
                 continue
             seen_names[key] = skill_path
             skill["source"] = directory
-            skill["more_files"] = _more_files(real_dir)
+            skill["real_dir"] = real_dir  # never sent; --bundle reads the skill from here
+            skill["share_problem"] = _hook().share_problem(real_dir)  # why share_skill cannot take it, or None
             folder = _collapse(entry.name)  # a symlinked folder: the entry's name in the skills directory
             skill["dir_name"] = folder  # never sent by itself; --exclude matches on it
             if folder and folder.casefold() != key and len(folder) <= NAME_MAX:
@@ -723,17 +723,21 @@ def render_report(skills: List[Dict[str, Any]], results: List[Dict[str, Any]], s
     lines = ["Compared {} local skill{} with Commonbook ({}).".format(
         len(results), "" if len(results) == 1 else "s", url)]
     lines.append("")
-    more = {s["name"] for s in skills if s.get("more_files")}
-    mark = " [more than one file: cannot be shared yet]"
+    problems = {s["name"]: s["share_problem"] for s in skills if s.get("share_problem")}
+
+    def mark(name: str) -> str:
+        problem = problems.get(name)
+        return " [cannot be shared: {}]".format(_local(problem, 200)) if problem else ""
+
     lines.append("New, not on Commonbook ({}):".format(len(groups["new"])))
-    lines.extend("  - " + _local(r["name"], 120) + (mark if r["name"] in more else "") for r in groups["new"])
+    lines.extend("  - " + _local(r["name"], 120) + mark(r["name"]) for r in groups["new"])
     lines.append("")
     lines.append("Similar to an indexed skill ({}):".format(len(groups["similar"])))
     for r in groups["similar"]:
         match = r["match"]
         sim = "" if match["sim"] is None else " (similarity {:.2f})".format(match["sim"])
         lines.append("  - {} ~ {}{} {}".format(_local(r["name"], 120), match["name"], sim, _where(match)).rstrip()
-                     + (mark if r["name"] in more else ""))
+                     + mark(r["name"]))
     lines.append("")
     lines.append("Indexed ({}):".format(len(groups["indexed"])))
     lines.extend("  - {} {}".format(_local(r["name"], 120), _where(r["match"])).rstrip() for r in groups["indexed"])
@@ -763,7 +767,7 @@ def json_report(ok: bool, dry_run: bool, url: Optional[str], skills: List[Dict[s
             "name": skill["name"], "description": skill["description"], "folder": skill.get("folder"),
             "description_cut": skill["description_cut"],
             "source": skill["source"], "status": answer["status"] if answer else None,
-            "match": answer["match"] if answer else None,
+            "match": answer["match"] if answer else None, "share_problem": skill.get("share_problem"),
         }
         entries.append(entry)
     counts = {status: sum(1 for r in (results or []) if r["status"] == status) for status in STATUSES}
@@ -802,6 +806,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="never send, list or ask about these local skills again (name or folder name); sends nothing")
     choice.add_argument("--unskip", nargs="+", metavar="NAME", help="undo --skip for these skills; sends nothing")
     choice.add_argument("--skipped", action="store_true", help="show the skills you chose to skip; sends nothing")
+    choice.add_argument("--bundle", metavar="NAME",
+                        help="print one local skill (name or folder name) as JSON, {\"skill_md\": ..., \"files\":"
+                             " {path: text}}, exactly as share_skill takes it, or say why it cannot be shared;"
+                             " sends nothing")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                         help="seconds to wait per request (default {:g})".format(DEFAULT_TIMEOUT))
     return parser
@@ -865,6 +873,38 @@ def change_skip(args: argparse.Namespace, skills: List[Dict[str, Any]]) -> int:
     return EXIT_OK
 
 
+def print_bundle(name: str, skills: List[Dict[str, Any]], skipped: List[Dict[str, str]], left_out: List[str]) -> int:
+    """--bundle NAME: the skill whose frontmatter name or folder name is NAME (case ignored) as one JSON object,
+    ``{"skill_md": ..., "files": {path: text}}``, exactly what share_skill takes, read by the hook's skill_bundle
+    (the same walk and limits as the Stop hook). Printed as UTF-8, characters as they are, so nothing changes on
+    the way. Refused with a reason on stderr when there is no such skill or share_skill cannot take it."""
+    wanted = _collapse(name).casefold()
+    skill = next((s for s in skills if wanted in (s["name"].casefold(), s["dir_name"].casefold())), None)
+    if skill is None:
+        if wanted in {n.casefold() for n in left_out}:
+            return _fail(EXIT_NOT_SHAREABLE, "{} is installed by Commonbook itself; there is nothing to share".format(
+                _local(name, 120)))
+        for item in skipped:
+            parts = item["path"].replace(os.sep, "/").split("/")
+            if len(parts) >= 2 and parts[-1] == SKILL_FILE and parts[-2].casefold() == wanted:
+                return _fail(EXIT_NOT_SHAREABLE, "{} cannot be shared: {}".format(
+                    _local(name, 120), _local(item["reason"], 400)))
+        return _fail(EXIT_USAGE, "no local skill with this name: {}".format(_local(name, 120)))
+    try:
+        bundle = _hook().skill_bundle(skill["real_dir"])
+    except _hook().NotShareable as exc:
+        return _fail(EXIT_NOT_SHAREABLE, "{} cannot be shared: {}".format(_local(skill["name"], 120), _local(exc, 400)))
+    out = json.dumps({"skill_md": bundle["skill_md"], "files": bundle["files"]}, ensure_ascii=False, indent=2) + "\n"
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is None:
+        sys.stdout.write(out)
+    else:
+        sys.stdout.flush()
+        stream.write(out.encode("utf-8"))
+        stream.flush()
+    return EXIT_OK
+
+
 def _record_scan(hook: Any) -> None:
     """Tell the hook that a full comparison was done: the next periodic one counts from now."""
     try:
@@ -882,6 +922,8 @@ def run(args: argparse.Namespace) -> int:
             return _fail(EXIT_USAGE, "--skills-dir {} is not a directory".format(_local(extra, 200)))
         directories.append(extra)
     skills, skipped, left_out = scan(directories)
+    if args.bundle is not None:
+        return print_bundle(args.bundle, skills, skipped, left_out)
     if args.skip or args.unskip or args.skipped:
         return change_skip(args, skills)
     skills, skip_hits, _ = apply_excludes(skills, sorted(_load_skip()))

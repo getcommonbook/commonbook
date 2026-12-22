@@ -34,6 +34,7 @@ The skills scan and the skip list are one script, installed with the hook: `pyth
 | Never be asked about a skill again | `--skip NAME...` |
 | See which skills are skipped | `--skipped` |
 | Be asked again | `--unskip NAME...` |
+| Share a skill: its `SKILL.md` and other files, as `share_skill` takes them | `--bundle NAME` (prints JSON `{"skill_md", "files"}`, or why it cannot be shared) |
 
 Without the script (only the MCP server is connected) `compare_skills` does the comparison; there is no skip list then.
 
