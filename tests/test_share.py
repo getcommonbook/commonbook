@@ -647,7 +647,7 @@ def test_admin_page_is_open_static_and_locked_down_by_csp(gitea):
         r = client.get(srv.ADMIN_PATH)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     csp = r.headers["content-security-policy"]
-    assert "default-src 'none'" in csp and csp.count("'sha256-") == 2 and "unsafe" not in csp
+    assert "default-src 'none'" in csp and csp.count("'sha256-") == 3 and "unsafe" not in csp
     assert "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
     assert r.headers["cache-control"] == "no-store" and TOKEN not in r.text
 

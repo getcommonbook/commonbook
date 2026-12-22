@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The administrator page: one self-contained HTML document with one inline style and one inline script.
+"""The administrator page: one self-contained HTML document with one inline style and two inline scripts: the light/dark
+choice in <head> (commonbook.ui.THEME_SCRIPT, one choice with the portal) and the page's own.
 
-The server sends it with a Content-Security-Policy that carries the sha256 hash of exactly those two elements, so the
+The server sends it with a Content-Security-Policy that carries the sha256 hash of exactly those elements, so the
 page has no inline event handler attributes, no style attributes, no external resource and no eval. All server text is
 placed in the DOM with textContent or text nodes only; the skill text is untrusted.
 
@@ -12,21 +13,22 @@ cookies and no Authorization header).
 
 The look is the "Front door" design of the portal, from the shared design system commonbook.ui: its stylesheet, then
 ADMIN_STYLE with the rules of this page only, in the one style element; its icons and brand mark. Colours follow the
-system's light or dark setting. Without JavaScript the page shows a <noscript> text: every view needs the script to sign
+system's light or dark setting, or the choice a person made here or in the portal. With the portal on, page() puts the
+portal's own menu in the header and links the brand to its front page. Without JavaScript the page shows a <noscript> text: every view needs the script to sign
 in and to load data, and the page holds no data itself.
 
 Every change asks first in one native <dialog> opened with showModal(): its heading is the question, its text the
 consequence (aria-labelledby, aria-describedby), focus starts on Cancel, the least destructive choice, Escape closes it,
 and focus goes back to the button that opened it (WAI-ARIA APG, modal dialog pattern).
 
-The sections for tokens, people, guideline confirmations, administrators and the audit come from accounts_page.py and
+The sections for the AI review, tokens, people, guideline confirmations, administrators and the audit come from accounts_page.py and
 are put in where the markers /*ACCOUNTS_STYLE*/, <!--ACCOUNTS_SECTIONS--> and /*ACCOUNTS_SCRIPT*/ stand.
 """
 
 import re
 
 from ..ui import STYLE as SHARED_STYLE
-from ..ui import SYMBOLS, icon, mark, wordmark
+from ..ui import SYMBOLS, THEME_BUTTONS, THEME_SCRIPT, icon, mark, wordmark
 from . import accounts_page
 
 # Rules of this page only, after the shared stylesheet (commonbook.ui.STYLE), which holds the tokens, the base rules and
@@ -72,6 +74,7 @@ PAGE: str = r"""<!doctype html>
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
 <title>Commonbook administration</title>
+<script>/*THEME_SCRIPT*/</script>
 <style>
 /*SHARED_STYLE*/
 /*ADMIN_STYLE*/
@@ -80,7 +83,6 @@ main{padding-block:var(--s2) var(--s8)}
 .who-name{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
 .pagehead .who-line{display:none;margin:0 0 var(--s3);color:var(--ink-2);font-size:var(--t-s);font-weight:600;overflow-wrap:anywhere}
 #refresh{gap:.4rem;position:relative}
-#portal-slot .btn{gap:.3em}  /* one word space before " administration" (a flex item drops its own leading space) */
 .brand{position:relative}
 #refresh .i{inline-size:1.1rem;block-size:1.1rem}
 /* A phone: the header stays one row. The wordmark and the Refresh label become visually hidden (still read out),
@@ -88,7 +90,7 @@ main{padding-block:var(--s2) var(--s8)}
 @media (max-width:30rem){
   .top{flex-wrap:nowrap;gap:var(--s2)}
   .who{flex-wrap:nowrap;gap:var(--s2)}
-  .wordmark,#refresh .lbl,#portal-slot .lbl{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .wordmark,#refresh .lbl{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .who-name{display:none}
   .pagehead .who-line{display:block}
   #refresh{min-inline-size:44px;justify-content:center;padding-inline:.6rem}}
@@ -154,20 +156,22 @@ dialog .actions{margin-block-start:var(--s5)}
 <body>
 <!--SYMBOLS-->
 <a class="skip" href="#main">Skip to the content</a>
-<header class="wrap top">
-  <p class="brand"><!--icon:mark--><!--icon:wordmark--></p>
+<header class="wrap">
+<div class="top">
+  <!--BRAND-->
   <div class="who" id="session-bar" hidden>
-    <span id="portal-slot"></span>
     <p class="who-name" id="who"></p>
     <button type="button" class="btn sm soft" id="refresh"><!--icon:refresh--><span class="lbl">Refresh</span></button>
     <button type="button" class="btn sm soft" id="signout">Sign out</button>
   </div>
+</div>
+<!--PORTAL_NAV-->
 </header>
 <main class="wrap" id="main" tabindex="-1">
   <div class="pagehead">
     <h1>Commonbook administration</h1>
     <p class="who-line" id="who-line"></p>
-    <p>Proposals to review, agent tokens, people and their roles, guideline confirmations and what changed.</p>
+    <p>Proposals to review, the AI review, agent tokens, people and their roles, guideline confirmations and what changed.</p>
   </div>
   <noscript><div class="noscript">
     <h2>This page needs JavaScript</h2>
@@ -199,6 +203,7 @@ dialog .actions{margin-block-start:var(--s5)}
   <nav class="adminnav" id="section-nav" aria-label="Sections of this page" hidden>
     <ul>
       <li><a href="#list-view">Proposals <span class="dotn sun" id="count-proposals" hidden></span></a></li>
+      <li id="nav-review" hidden><a href="#review-view">AI review</a></li>
       <li id="nav-tokens" hidden><a href="#tokens-view">Tokens <span class="dotn" id="count-tokens" hidden></span></a></li>
       <li id="nav-people" hidden><a href="#people-view">People <span class="dotn" id="count-people" hidden></span></a></li>
       <li id="nav-confirmations" hidden><a href="#confirmations-view">Confirmations</a></li>
@@ -217,6 +222,7 @@ dialog .actions{margin-block-start:var(--s5)}
   </section>
 <!--ACCOUNTS_SECTIONS-->
 </main>
+<footer><div class="wrap"><!--THEME_BUTTONS--></div></footer>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
   <h2 id="confirm-title"></h2>
   <p id="confirm-text"></p>
@@ -234,7 +240,7 @@ dialog .actions{margin-block-start:var(--s5)}
   var ME = "/admin/api/me";
   var LOGOUT = "/admin/logout";
   var LOGIN = "/admin/login";
-  var PORTAL_ADMIN = "/portal/admin", PORTAL_CONFIRMATIONS = "/portal/admin/confirmations";
+  var PORTAL_CONFIRMATIONS = "/portal/admin/confirmations";
   var NOT_ADMIN = "this token is not an administrator";  // the server's 403 text for a token that is no administrator
   var KEY = "commonbook-admin-token";
   var TIMEOUT_MS = 30000;
@@ -247,7 +253,6 @@ dialog .actions{margin-block-start:var(--s5)}
 
   var el = {
     bar: document.getElementById("session-bar"),
-    portalSlot: document.getElementById("portal-slot"),
     who: document.getElementById("who"),
     whoLine: document.getElementById("who-line"),
     refresh: document.getElementById("refresh"),
@@ -383,13 +388,7 @@ dialog .actions{margin-block-start:var(--s5)}
   }
 
   function showPortalLink() {
-    el.portalSlot.textContent = "";
     if (!config.portal) { return; }
-    // the portal's administrators' hub, which links back here; on a phone only "Portal" shows (still read in full)
-    var link = make("a", "btn sm soft", "Portal");
-    link.appendChild(make("span", "lbl", " administration"));
-    link.href = PORTAL_ADMIN;
-    el.portalSlot.appendChild(link);
     var where = document.getElementById("confirm-portal");
     where.textContent = "Every confirmation, and all of them as a CSV file, are on ";
     var page = make("a", "", "the portal's confirmations page");
@@ -445,7 +444,6 @@ dialog .actions{margin-block-start:var(--s5)}
     el.bar.hidden = true;
     el.who.textContent = "";
     el.whoLine.textContent = "";
-    el.portalSlot.textContent = "";
     el.signinView.hidden = false;
     el.oidcSignin.hidden = !config.oidc;
     el.tokenSignin.hidden = !config.tokens;
@@ -483,9 +481,10 @@ dialog .actions{margin-block-start:var(--s5)}
 
   // Resolves to {status, body, text}; rejects with Error(message) when the request itself failed. With a token the
   // request carries it and no cookie; otherwise it carries the same-origin session cookie, if the browser has one.
-  function request(method, path, payload) {
+  // It may take `wait` milliseconds, TIMEOUT_MS without it.
+  function request(method, path, payload, wait) {
     var controller = new AbortController();
-    var timer = window.setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
+    var timer = window.setTimeout(function () { controller.abort(); }, wait || TIMEOUT_MS);
     var headers = { "Accept": "application/json", "Content-Type": "application/json" };
     if (mode === "token") { headers["Authorization"] = "Bearer " + getToken(); }
     return window.fetch(path, {
@@ -829,9 +828,23 @@ PAGE = (PAGE.replace("/*SHARED_STYLE*/", SHARED_STYLE.strip())
         .replace("/*ACCOUNTS_STYLE*/", accounts_page.STYLE.strip())
         .replace("<!--ACCOUNTS_SECTIONS-->", accounts_page.SECTIONS.strip("\n"))
         .replace("/*ACCOUNTS_SCRIPT*/", accounts_page.SCRIPT.strip("\n"))
+        .replace("/*THEME_SCRIPT*/", THEME_SCRIPT)
+        .replace("<!--THEME_BUTTONS-->", THEME_BUTTONS)
         .replace("<!--SYMBOLS-->", SYMBOLS))
+_TEMPLATE = PAGE
+_LOGO = "<!--icon:mark--><!--icon:wordmark-->"
 _BRAND = {"mark": mark(), "wordmark": wordmark("Commonbook")}
-PAGE = re.sub(r"<!--icon:([a-z]+)-->", lambda m: _BRAND.get(m.group(1)) or icon(m.group(1)), PAGE)
+
+
+def page(portal_nav: str = "", portal_home: str = "") -> str:
+    """The document. With the portal on: `portal_nav` is its menu (HTML the portal built, portal.admin_page_nav) and
+    `portal_home` the path the brand links to, so the frame stays the same for someone who comes from the portal."""
+    brand = f'<a class="brand" href="{portal_home}">{_LOGO}</a>' if portal_home else f'<p class="brand">{_LOGO}</p>'
+    whole = _TEMPLATE.replace("<!--BRAND-->", brand).replace("<!--PORTAL_NAV-->\n", portal_nav)
+    return re.sub(r"<!--icon:([a-z]+)-->", lambda m: _BRAND.get(m.group(1)) or icon(m.group(1)), whole)
+
+
+PAGE = page()  # as served without the portal
 
 if __name__ == "__main__":  # the page as served, for the behaviour tests in tests/js
     print(PAGE, end="")

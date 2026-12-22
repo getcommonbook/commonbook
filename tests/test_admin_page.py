@@ -43,26 +43,26 @@ def test_starts_with_doctype() -> None:
     assert PAGE.startswith("<!doctype html>")
 
 
-def test_exactly_one_style_and_one_script(parsed: _Tags) -> None:
+def test_exactly_one_style_and_two_scripts(parsed: _Tags) -> None:
     names = [tag for tag, _ in parsed.tags]
     assert names.count("style") == 1
-    assert names.count("script") == 1
+    assert names.count("script") == 2  # the theme choice in <head>, then the page's own
     assert len(PAGE.lower().split("<style")) == 2
-    assert len(PAGE.lower().split("<script")) == 2
+    assert len(PAGE.lower().split("<script")) == 3
 
 
 def test_script_and_style_are_inline(parsed: _Tags) -> None:
     for tag, attrs in parsed.tags:
         if tag in ("style", "script"):
             assert "src" not in attrs
-    assert parsed.data["script"][0].strip()
+    assert all(text.strip() for text in parsed.data["script"])
     assert parsed.data["style"][0].strip()
 
 
 def test_no_external_resources(parsed: _Tags) -> None:
     allowed_tags = {"html", "head", "meta", "title", "style", "body", "header", "h1", "div", "button", "main",
                     "section", "h2", "p", "form", "label", "input", "script", "a", "nav", "ul", "li", "span",
-                    "noscript", "dialog", "select", "option", "svg", "path", "rect", "circle", "symbol", "use"}
+                    "noscript", "dialog", "select", "option", "datalist", "footer", "svg", "path", "rect", "circle", "symbol", "use"}
     ids = {attrs.get("id") for _, attrs in parsed.tags}
     for tag, attrs in parsed.tags:
         assert tag in allowed_tags, f"unexpected tag {tag}"
@@ -111,8 +111,10 @@ def test_no_innerhtml_and_no_other_html_sinks() -> None:
 
 
 def test_token_storage_is_session_only() -> None:
-    assert "localStorage" not in PAGE
-    assert "sessionStorage" in PAGE
+    from commonbook.ui import THEME_SCRIPT
+
+    assert "localStorage" not in PAGE.replace(THEME_SCRIPT, "")  # only the theme choice is kept, never a token
+    assert "sessionStorage" not in THEME_SCRIPT and "sessionStorage" in PAGE
     assert "document.cookie" not in PAGE
 
 
@@ -162,7 +164,7 @@ def test_the_account_parts_are_in_the_one_style_and_script(parsed: _Tags) -> Non
     for marker in ("/*ACCOUNTS_STYLE*/", "<!--ACCOUNTS_SECTIONS-->", "/*ACCOUNTS_SCRIPT*/"):
         assert marker not in PAGE, marker
     assert accounts_page.STYLE.strip() in parsed.data["style"][0]
-    assert accounts_page.SCRIPT.strip("\n") in parsed.data["script"][0]
+    assert accounts_page.SCRIPT.strip("\n") in parsed.data["script"][1]
     assert accounts_page.SECTIONS.strip("\n") in PAGE
     for text in (accounts_page.STYLE, accounts_page.SECTIONS, accounts_page.SCRIPT):
         assert "<script" not in text.lower() and "<style" not in text.lower()
@@ -425,7 +427,7 @@ def test_the_section_navigation_stays_one_row_on_a_phone(parsed: _Tags) -> None:
     # widens the page at 320 px
     assert ".adminnav a{position:relative}" in narrow
     labels = [re.sub(r"<[^>]+>", "", m).strip() for m in re.findall(r'<a href="#[a-z]+-view">(.*?)</a>', PAGE)]
-    assert labels == ["Proposals", "Tokens", "People", "Confirmations", "Administrators", "Audit"]
+    assert labels == ["Proposals", "AI review", "Tokens", "People", "Confirmations", "Administrators", "Audit"]
 
 
 def test_long_values_may_break_but_words_do_not() -> None:
@@ -434,3 +436,27 @@ def test_long_values_may_break_but_words_do_not() -> None:
     assert "table.cards th,table.cards td{" in PAGE and "overflow-wrap:break-word}" in PAGE
     assert "table.cards .brk{overflow-wrap:anywhere}" in PAGE
     assert accounts_page.SCRIPT.count('/\\S{18}/.test(text) ? "brk" : ""') == 2  # cells and row names
+
+
+def test_the_theme_choice_is_the_portals_and_applies_before_the_page_is_drawn(parsed: _Tags) -> None:
+    from commonbook.portal import pages
+    from commonbook.ui import THEME_KEY, THEME_SCRIPT
+
+    assert parsed.data["script"][0] == THEME_SCRIPT and PAGE.index("<script") < PAGE.index("<body")
+    assert f'var KEY = "{THEME_KEY}"' in THEME_SCRIPT and f'THEME = "{THEME_KEY}"' in pages.SCRIPT
+    assert [a["data-theme-set"] for tag, a in parsed.tags if "data-theme-set" in a] == ["system", "light", "dark"]
+
+
+def test_with_the_portal_the_page_keeps_the_portals_menu() -> None:
+    from commonbook.mcp.admin_page import page
+    from commonbook.portal import PREFIX, admin_page_nav
+
+    with_portal = page(admin_page_nav(), PREFIX)
+    header = with_portal.split("<header", 1)[1].split("</header>", 1)[0]
+    assert f'<a class="brand" href="{PREFIX}">' in header
+    for path in ("/portal/start", "/portal/connect", "/portal/guidelines", "/portal/faq", "/portal/news", "/portal/catalog"):
+        assert f'<li><a href="{path}">' in header, path
+    assert '<li><a href="/portal/admin" aria-current="true">' in header
+    assert 'class="nav"' not in PAGE and '<p class="brand">' in PAGE  # without the portal there is nothing to link to
+    for text in (PAGE, with_portal):
+        assert not re.search(r"<!--(?!\s)|/\*[A-Z_]+\*/", text.replace("<!-- ", "")), "an unfilled marker"

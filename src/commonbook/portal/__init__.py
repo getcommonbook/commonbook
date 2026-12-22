@@ -8,8 +8,8 @@ pages.py). Who may see what: app.py. The server wires it in with build_server(po
 """
 from __future__ import annotations
 
-from .app import (EXPORT_PATH, LOGIN_PATH, PREFIX, ROUTE_PATHS, HostGuard, Portal, PortalConfig, after_sign_in,
+from .app import (EXPORT_PATH, LOGIN_PATH, PREFIX, ROUTE_PATHS, HostGuard, Portal, PortalConfig, admin_page_nav, after_sign_in,
                   load, load_config)
 
-__all__ = ["EXPORT_PATH", "LOGIN_PATH", "PREFIX", "ROUTE_PATHS", "HostGuard", "Portal", "PortalConfig",
+__all__ = ["EXPORT_PATH", "LOGIN_PATH", "PREFIX", "ROUTE_PATHS", "HostGuard", "Portal", "PortalConfig", "admin_page_nav",
            "after_sign_in", "load", "load_config"]

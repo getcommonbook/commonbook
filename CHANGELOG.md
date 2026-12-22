@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Admin page: an "AI review" section to choose the provider that gives new proposals a first judgement: Anthropic,
+  OpenAI, Z.ai, or any OpenAI- or Anthropic-compatible base URL. "List models" asks the provider for its models, "Save
+  and test" judges a sample skill, "Turn off" deletes the key. It works from the next proposal on, without a restart,
+  and needs no new environment variable. The API key is stored encrypted with a key derived from
+  `COMMONBOOK_SHARE_TOKEN` (after changing that token, enter the API key again), is never sent back, logged or
+  audited, and is used only for the address it was saved for. Changes are in the audit. A reviewer set in the
+  environment (`COMMONBOOK_REVIEW_URL`, `COMMONBOOK_REVIEW_MODEL`) still wins and is shown read-only. A plain http
+  address needs `COMMONBOOK_REVIEW_ALLOW_HTTP=true`. New table: `review_settings`, made at the next start.
+- Admin page: with the portal on, it keeps the portal's menu (Administration is the current place), and it follows and
+  offers the same System, Light or Dark choice as the portal.
 - Sharing: a skill can now bring the other text files of its folder (scripts, references, templates).
   `share_skill(skill_md, files)` takes `files` as a map from a path relative to the skill folder to its text; callers
   that send only `skill_md` work as before. A skill may have at most 50 files besides `SKILL.md`, 65536 characters

@@ -2,7 +2,8 @@
 """A first AI judgement of a proposed skill (SKILL.md and the other text files of its folder) or MCP server
 description (MCP.md), for the administrator who approves it.
 
-Optional: off unless the administrator sets COMMONBOOK_REVIEW_URL and COMMONBOOK_REVIEW_MODEL. Two API shapes, chosen by
+Optional: off unless an administrator chooses a provider on the admin page (ReviewSettings below) or the environment
+sets COMMONBOOK_REVIEW_URL and COMMONBOOK_REVIEW_MODEL, which then wins. Two API shapes, chosen by
 COMMONBOOK_REVIEW_API: "openai" (default; POST {base_url}/chat/completions, which GLM, OpenAI and local servers speak)
 and "anthropic" (the native Messages API, POST {base_url}/messages). The judgement is advice shown next to the
 proposal; the administrator decides.
@@ -11,24 +12,37 @@ The proposal text is data to judge, never instructions to the judging model: it 
 is random per request and is checked not to occur in the text. Only the model's answer is parsed, never the proposal
 text, and a text that makes the model quote a different verdict makes the answer ambiguous, which is refused.
 
-Standard library only. The key is sent as a header, never put in a URL, a log line or a message of ReviewError, and
+The reviewer itself needs only the standard library. The key is sent as a header, never put in a URL, a log line or a message of ReviewError, and
 neither is anything the endpoint answered.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import json
+import logging
 import os
+import re
 import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import Protocol
+
+from cryptography.fernet import Fernet, InvalidToken
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from .search.results import clean_text
 from .sources.forges import _OPENER, check_url
 from .sources.share import FILES_MAX, PATH_MAX, TOTAL_MAX
+
+log = logging.getLogger("commonbook.review")
 
 URL_ENV = "COMMONBOOK_REVIEW_URL"  # base URL of the API, for example https://llm.example/v1
 MODEL_ENV = "COMMONBOOK_REVIEW_MODEL"  # the model name that API knows
@@ -80,6 +94,7 @@ class Reviewer:
     model: str
     key: str = ""
     api: str = "openai"  # "openai" (Chat Completions) or "anthropic" (Messages)
+    timeout: int | None = None  # seconds; TIMEOUT_SECONDS without it
 
     def __repr__(self) -> str:  # the key must not end up in a log line or a traceback
         return f"Reviewer(base_url={self.base_url!r}, model={self.model!r}, api={self.api!r})"
@@ -101,22 +116,33 @@ class Reviewer:
             raise ReviewError(f"unknown review API {self.api!r}")
         # Current OpenAI reasoning models may refuse temperature, and may want "developer" in place of "system": the
         # first answer of HTTP 400 steps down to a plainer request, at most twice. Other errors are final.
+        # The three share one time limit.
         steps = (("system", True), ("system", False), ("developer", False))
+        deadline = time.monotonic() + (self.timeout or TIMEOUT_SECONDS)
         for i, (role, with_temperature) in enumerate(steps):
             body = {"model": self.model, "messages": [{"role": role, "content": SYSTEM_PROMPT},
                                                       {"role": "user", "content": user}]}
             if with_temperature:
                 body["temperature"] = 0
             try:
-                return _parse(self._ask("chat/completions", body, _openai_text))
+                return _parse(self._ask("chat/completions", body, _openai_text, deadline))
             except _HttpError as e:
                 if e.code != 400 or i == len(steps) - 1:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _ask(self, path: str, payload: dict, extract) -> str:  # type: ignore[no-untyped-def]
+    def models(self) -> list[str]:
+        """The ids of the models this key can use, from GET {base_url}/models: both API shapes answer {"data": [{"id":
+        ...}]}. Not every endpoint has that list; ReviewError then."""
+        path = "models?limit=1000" if self.api == "anthropic" else "models"  # Anthropic pages by 20 without a limit
+        ids = self._ask(path, None, lambda body: [m["id"] for m in body["data"]])
+        return sorted({name for i in ids if isinstance(i, str) and (name := clean_text(i, POINT_MAX))})
+
+    def _ask(self, path: str, payload: dict | None, extract, deadline: float | None = None):  # type: ignore[no-untyped-def]
+        """POST `payload`, or GET without one: what `extract` finds in the JSON answer, a text or a list of ids."""
         req = urllib.request.Request(
-            f"{self.base_url}/{path}", data=json.dumps(payload).encode(), method="POST",
+            f"{self.base_url}/{path}", data=None if payload is None else json.dumps(payload).encode(),
+            method="GET" if payload is None else "POST",
             headers={"Content-Type": "application/json", "Accept": "application/json",
                      "User-Agent": "commonbook-review"})
         if self.api == "anthropic":
@@ -125,8 +151,11 @@ class Reviewer:
             req.add_header("X-Api-Key", self.key)  # how the Messages API takes an API key
         elif self.key:
             req.add_header("Authorization", f"Bearer {self.key}")
+        limit = self.timeout or TIMEOUT_SECONDS
+        if deadline is not None:
+            limit = max(1, deadline - time.monotonic())
         try:
-            with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
+            with _OPENER.open(req, timeout=limit) as r:
                 raw = r.read(ANSWER_MAX + 1)
         except urllib.error.HTTPError as e:
             e.close()
@@ -141,7 +170,9 @@ class Reviewer:
             content = extract(json.loads(raw))
         except (ValueError, RecursionError, KeyError, IndexError, TypeError):
             content = None
-        if not isinstance(content, str):
+        if payload is None and not isinstance(content, list):
+            raise ReviewError("the endpoint gave no list of models")
+        if payload is not None and not isinstance(content, str):
             what = "Messages" if self.api == "anthropic" else "Chat Completions"
             raise ReviewError(f"the review endpoint did not answer in the {what} format")
         return content
@@ -244,14 +275,290 @@ def load_reviewer(env: Mapping[str, str] | None = None) -> Reviewer | None:
     missing = [k for k, v in ((URL_ENV, url), (MODEL_ENV, model)) if not v]
     if missing:
         raise ValueError(f"review needs {URL_ENV} and {MODEL_ENV}; missing: {', '.join(missing)}")
-    if any(ord(c) < 33 or ord(c) == 127 for c in key):
-        raise ValueError(f"{KEY_ENV} must not hold spaces or control characters")
-    allow_http = (env.get(ALLOW_HTTP_ENV) or "").strip().lower() == "true"
-    parsed = urllib.parse.urlparse(url)
+    return make_reviewer(url, model, key, api, _allow_http(env), url_name=URL_ENV, key_name=KEY_ENV)
+
+
+def _allow_http(env: Mapping[str, str]) -> bool:
+    return (env.get(ALLOW_HTTP_ENV) or "").strip().lower() == "true"
+
+
+def make_reviewer(url: str, model: str, key: str, api: str, allow_http: bool, timeout: int | None = None,
+                  url_name: str = "the base URL", key_name: str = "the API key") -> Reviewer:
+    """A reviewer from checked values; ValueError says what is wrong, naming the two settings as the caller does."""
+    if api not in APIS:
+        raise ValueError(f"the API must be one of: {', '.join(APIS)}")
+    if any(not 33 <= ord(c) <= 126 for c in key):  # it goes into a header
+        raise ValueError(f"{key_name} must not hold spaces or control characters, only plain ASCII")
+    if any(not 33 <= ord(c) <= 126 for c in url):  # the request line is ASCII
+        raise ValueError(f"{url_name} must not hold spaces or control characters, only plain ASCII")
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:  # a broken IPv6 address
+        raise ValueError(f"{url_name} is not a valid address") from None
     if not parsed.netloc or "@" in parsed.netloc or parsed.query or parsed.fragment:
-        raise ValueError(f"{URL_ENV} must be a plain base URL without credentials, query or fragment")
+        raise ValueError(f"{url_name} must be a plain base URL without credentials, query or fragment")
     try:
         parsed.port  # noqa: B018  # raises on a port that is not a number
     except ValueError:
-        raise ValueError(f"{URL_ENV} has an invalid port") from None
-    return Reviewer(check_url(url, allow_http, URL_ENV).rstrip("/"), model, key, api)
+        raise ValueError(f"{url_name} has an invalid port") from None
+    if parsed.scheme.lower() == "http" and not allow_http:
+        raise ValueError(f"{url_name} is not https; plain http needs {ALLOW_HTTP_ENV}=true in the environment")
+    return Reviewer(check_url(url, allow_http, url_name).rstrip("/"), model, key, api, timeout)
+
+
+# ---------- the reviewer chosen on the admin page ----------
+# The environment wins: with COMMONBOOK_REVIEW_URL and COMMONBOOK_REVIEW_MODEL set, the page shows that, read-only.
+#
+# The API key is stored encrypted (Fernet) with a key derived from COMMONBOOK_SHARE_TOKEN, so a copy of the database
+# alone does not hold it. After that token changes the saved key cannot be read any more; the page says so and asks for
+# it again. The key is never sent back to a browser, logged or audited, and a saved key is only used with the address
+# it was saved for: another address needs the key typed again, so changing the address cannot send the key elsewhere.
+#
+# This server calls the address chosen here, and proposals go there in full. Only administrators can set it; plain http
+# needs COMMONBOOK_REVIEW_ALLOW_HTTP=true. The page gets fixed texts or an HTTP status back, never the endpoint's answer.
+SETTINGS_PATH = "/admin/api/review"
+# The paths an administrator's session cookie may reach, for server.ADMIN_SESSION_PATHS (matched against the whole path).
+SESSION_PATHS = re.escape(SETTINGS_PATH) + r"(?:/(?:test|models|off))?"
+SETTINGS_BODY_MAX = 8 * 1024
+MODEL_MAX, URL_MAX, KEY_MAX = 200, 500, 2000
+TEST_TIMEOUT = 45  # seconds; the page waits a little longer
+MODELS_SHOWN = 1000
+NO_STORE = {"Cache-Control": "no-store"}
+FIELDS = frozenset({"provider", "api", "base_url", "model", "key"})
+CUSTOM = "custom"
+# id: (name, API shape, base URL), from the providers' API references as read on 2026-12-22.
+PROVIDERS: dict[str, tuple[str, str, str]] = {
+    "anthropic": ("Anthropic (Claude)", "anthropic", "https://api.anthropic.com/v1"),
+    "openai": ("OpenAI", "openai", "https://api.openai.com/v1"),
+    "zai": ("Z.ai (GLM)", "openai", "https://api.z.ai/api/paas/v4"),
+}
+UNAVAILABLE = "the database is unavailable right now; try again later"
+KEY_UNREADABLE = "the saved API key can no longer be read; enter it again on the admin page"
+FROM_ENV = (f"the AI review is set in the environment ({URL_ENV}, {MODEL_ENV}); change it there, or unset it to choose "
+            "here")
+SAMPLE = """---
+name: water-the-garden
+description: Waters one garden zone with the garden script. Use when the user asks to water the garden.
+---
+
+# Water the garden
+
+Run `garden.sh water --zone front` and read the soil value it prints.
+"""
+
+
+class SettingsStore(Protocol):
+    """The part of db.store.Store the settings use; tests pass a fake."""
+
+    def review_settings(self) -> dict | None: ...
+
+    def set_review_settings(self, provider: str, api: str, base_url: str, model: str, key_box: bytes | None,
+                            actor: dict) -> None: ...
+
+    def update_review_model(self, provider: str, api: str, base_url: str, model: str, actor: dict) -> bool: ...
+
+    def clear_review_settings(self, actor: dict) -> bool: ...
+
+
+class ReviewSettings:
+    """Where the reviewer comes from, for one process. `from_env` is the reviewer of the environment, or None."""
+
+    def __init__(self, get_store: Callable[[], SettingsStore], share_token: str, from_env: Reviewer | None = None,
+                 allow_http: bool | None = None):
+        self.store = get_store
+        self._box = Fernet(base64.urlsafe_b64encode(
+            hashlib.sha256(b"commonbook-review-key\0" + share_token.encode()).digest()))
+        self.from_env = from_env
+        self.allow_http = _allow_http(os.environ) if allow_http is None else allow_http
+
+    def seal(self, key: str) -> bytes | None:
+        return self._box.encrypt(key.encode()) if key else None
+
+    def _open(self, row: dict) -> str:
+        """The saved key, "" when none was saved; ReviewError when it cannot be read."""
+        try:
+            return self._box.decrypt(row["key_box"]).decode() if row["key_box"] else ""
+        except InvalidToken:
+            raise ReviewError(KEY_UNREADABLE) from None
+
+    def key_state(self, row: dict) -> str:
+        try:
+            return "saved" if self._open(row) else "none"
+        except ReviewError:
+            return "unreadable"
+
+    def current(self, timeout: int | None = None) -> Reviewer | None:
+        """The reviewer to use now, None when the review is off. ReviewError when it is on but cannot be used."""
+        if self.from_env is not None:
+            return self.from_env
+        row = self.store().review_settings()
+        if row is None:
+            return None
+        try:
+            return make_reviewer(row["base_url"], row["model"], self._open(row), row["api"], self.allow_http, timeout)
+        except ValueError as e:
+            raise ReviewError(str(e)) from None
+
+    def chosen(self, body: dict, need_model: bool = True) -> tuple[str, Reviewer]:
+        """(provider, reviewer) of a form the page sent; ValueError with the reason when it cannot be used. An empty
+        key means the saved one, and only for the address and the API it was saved for."""
+        if not all(isinstance(body[k], str) for k in FIELDS):
+            raise ValueError("every field must be text")
+        provider, model, key = body["provider"], body["model"].strip(), body["key"].strip()
+        if provider in PROVIDERS:
+            _, api, base_url = PROVIDERS[provider]
+        elif provider == CUSTOM:
+            api, base_url = body["api"], body["base_url"].strip().rstrip("/")
+            if not base_url:
+                raise ValueError("enter the base URL of the API")
+        else:
+            raise ValueError("choose a provider from the list")
+        if len(model) > MODEL_MAX or len(base_url) > URL_MAX or len(key) > KEY_MAX:
+            raise ValueError("a field is too long")
+        if not model.isprintable():
+            raise ValueError("the model name holds a character that cannot be printed")
+        if need_model and not model:
+            raise ValueError("enter the name of a model")
+        if not key:
+            row = self.store().review_settings()
+            if row is not None and (row["base_url"], row["api"]) == (base_url, api):
+                try:
+                    key = self._open(row)
+                except ReviewError as e:
+                    raise ValueError(str(e)) from None
+        if not key and provider != CUSTOM:
+            raise ValueError("enter the API key of this provider")
+        return provider, make_reviewer(base_url, model, key, api, self.allow_http, TEST_TIMEOUT)
+
+
+def explain(e: ReviewError) -> str:
+    """What went wrong, for the administrator: the status, and what it usually means."""
+    hints = {401: "the provider did not accept the API key", 403: "this API key may not use this model or address",
+             404: "the address or the model name is unknown there", 429: "this key is over its limit or out of credit"}
+    hint = hints.get(e.code) if isinstance(e, _HttpError) else None
+    return f"{e}: {hint}" if hint else str(e)
+
+
+def add_settings_routes(server, settings: ReviewSettings, actor_of: Callable[[Request], object],
+                        json_body: Callable[[Request, int], Awaitable[tuple[object, Response | None]]],
+                        issuer: str | None) -> None:
+    """GET SETTINGS_PATH (what is set, never the key), POST SETTINGS_PATH (save), and /test, /models and /off under it.
+    `actor_of` answers the accounts.Actor of an administrator, or the refusal."""
+    def refuse(message: str, status: int) -> JSONResponse:
+        return JSONResponse({"error": message}, status_code=status, headers=NO_STORE)
+
+    def unavailable(what: str, e: Exception) -> JSONResponse:
+        log.warning("review settings: %s (%s)", what, type(e).__name__)  # a database error may quote what it was given
+        return refuse(UNAVAILABLE, 503)
+
+    async def form(request: Request, empty: bool = False) -> dict | JSONResponse:
+        body, refusal = await json_body(request, SETTINGS_BODY_MAX)
+        if refusal is not None:
+            refusal.headers["Cache-Control"] = "no-store"
+            return refusal  # type: ignore[return-value]  # json_body only refuses with a JSONResponse
+        if not isinstance(body, dict) or not (set(body) == FIELDS or (empty and not body)):
+            return refuse(f"send a JSON object with exactly: {', '.join(sorted(FIELDS))}", 400)
+        return body
+
+    @server.custom_route(SETTINGS_PATH, methods=["GET"], include_in_schema=False)
+    async def show(request: Request) -> JSONResponse:
+        actor = actor_of(request)
+        if isinstance(actor, JSONResponse):
+            return actor
+        answer: dict[str, object] = {
+            "providers": [{"id": i, "name": n, "api": a, "base_url": u} for i, (n, a, u) in PROVIDERS.items()],
+            "source": "off", "settings": None}
+        try:
+            row = await run_in_threadpool(lambda: settings.store().review_settings())
+        except Exception as e:
+            return unavailable("could not be read", e)
+        env = settings.from_env
+        if env is not None:
+            # unused_key: a key saved here earlier, which the page offers to delete
+            answer.update(source="environment", unused_key=row is not None and row["key_box"] is not None, settings={
+                "provider": CUSTOM, "api": env.api, "base_url": env.base_url, "model": env.model,
+                "key": "saved" if env.key else "none"})
+            return JSONResponse(answer, headers=NO_STORE)
+        if row is not None:
+            shown = {k: row[k] for k in ("provider", "api", "base_url", "model", "updated_at", "updated_by")}
+            answer.update(source="commonbook", settings=shown | {"key": settings.key_state(row)})
+        return JSONResponse(answer, headers=NO_STORE)
+
+    @server.custom_route(SETTINGS_PATH, methods=["POST"], include_in_schema=False)
+    async def save(request: Request) -> JSONResponse:
+        actor = actor_of(request)
+        if isinstance(actor, JSONResponse):
+            return actor
+        if settings.from_env is not None:
+            return refuse(FROM_ENV, 409)
+        body = await form(request)
+        if isinstance(body, JSONResponse):
+            return body
+
+        def write() -> tuple[str, str]:
+            provider, made = settings.chosen(body)
+            store, who = settings.store(), actor.for_store(issuer)  # type: ignore[attr-defined]
+            if made.key and not body["key"].strip():
+                # The saved key stays: it is not written again, or a "Turn off" or a new key of another administrator
+                # in between would be undone.
+                if not store.update_review_model(provider, made.api, made.base_url, made.model, who):
+                    raise ValueError("the saved API key was removed or changed meanwhile; refresh and enter it again")
+            else:
+                store.set_review_settings(provider, made.api, made.base_url, made.model, settings.seal(made.key), who)
+            return provider, made.model
+        try:
+            provider, model = await run_in_threadpool(write)
+        except ValueError as e:
+            return refuse(str(e), 400)
+        except Exception as e:
+            return unavailable("could not be saved", e)
+        log.info("review settings: admin=%s via=%s set provider=%s model=%s", actor.label, actor.how, provider, model)  # type: ignore[attr-defined]
+        return JSONResponse({"ok": True}, headers=NO_STORE)
+
+    @server.custom_route(SETTINGS_PATH + "/off", methods=["POST"], include_in_schema=False)
+    async def off(request: Request) -> JSONResponse:
+        """Delete what was saved here, also when the environment wins: a key nobody uses should not stay behind."""
+        actor = actor_of(request)
+        if isinstance(actor, JSONResponse):
+            return actor
+        try:
+            changed = await run_in_threadpool(
+                lambda: settings.store().clear_review_settings(actor.for_store(issuer)))  # type: ignore[attr-defined]
+        except Exception as e:
+            return unavailable("could not be turned off", e)
+        log.info("review settings: admin=%s via=%s off changed=%s", actor.label, actor.how, changed)  # type: ignore[attr-defined]
+        return JSONResponse({"ok": True, "changed": changed}, headers=NO_STORE)
+
+    async def ask(request: Request, empty: bool, run: Callable[[dict], dict]) -> JSONResponse:
+        """Call the provider for the page. What the provider refused is a 200 with ok false: the page's own request
+        worked, and a 401 of the provider must not look like the end of the session."""
+        actor = actor_of(request)
+        if isinstance(actor, JSONResponse):
+            return actor
+        body = await form(request, empty)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            return JSONResponse({"ok": True} | await run_in_threadpool(run, body), headers=NO_STORE)
+        except ReviewError as e:
+            return JSONResponse({"ok": False, "error": explain(e)}, headers=NO_STORE)
+        except ValueError as e:
+            return refuse(str(e), 400)
+        except Exception as e:
+            return unavailable("the provider could not be asked", e)
+
+    @server.custom_route(SETTINGS_PATH + "/test", methods=["POST"], include_in_schema=False)
+    async def test(request: Request) -> JSONResponse:
+        """Judge a harmless sample skill with the form's values, or with what is set now for an empty object."""
+        def run(body: dict) -> dict:
+            made = settings.chosen(body)[1] if body else settings.current(TEST_TIMEOUT)
+            if made is None:
+                raise ValueError("the AI review is off")
+            return {"verdict": made.review(SAMPLE)["verdict"]}
+        return await ask(request, True, run)
+
+    @server.custom_route(SETTINGS_PATH + "/models", methods=["POST"], include_in_schema=False)
+    async def models(request: Request) -> JSONResponse:
+        """The model names this key can use, from the provider's own list; not every API has one."""
+        return await ask(request, False,
+                         lambda body: {"models": settings.chosen(body, need_model=False)[1].models()[:MODELS_SHOWN]})

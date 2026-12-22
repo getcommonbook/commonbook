@@ -293,6 +293,22 @@ class Chrome:
     bare: bool = False  # no navigation and no search: sign-in, sign-out and refusals
 
 
+def nav_html(items: Iterable[tuple[str, str, str]], current: str, waiting: int = 0) -> str:
+    """The portal's menu. `items` are (path, text key, icon); `current` is the path of the page it is on; `waiting`
+    the guidelines the viewer still has to confirm."""
+    links = []
+    for path, key, ico in items:
+        count = ""
+        if key == "nav_guidelines" and waiting:
+            count = (f'<span class="count" aria-hidden="true">{waiting}</span>'
+                     f'<span class="sr-only">, {esc(t("nav_waiting", count=waiting))}</span>')
+        # The page itself, or a page under it (the confirmations under Administration).
+        current_attr = (' aria-current="page"' if path == current
+                        else ' aria-current="true"' if current.startswith(path + "/") else "")
+        links.append(f'<li><a href="{esc(path)}"{current_attr}>{icon(ico)}{esc(t(key))}{count}</a></li>')
+    return f'<nav class="nav" aria-label="{esc(t("nav_label"))}"><ul>{"".join(links)}</ul></nav>\n'
+
+
 def page(chrome: Chrome, current: str, title: str, body: str, search: bool = True) -> str:
     """A whole document. `title` is plain text (the h1, or what the page is); `body` is HTML built by the portal and
     holds the page's one <h1>. `search`: the header search field (not on pages that have their own)."""
@@ -300,18 +316,7 @@ def page(chrome: Chrome, current: str, title: str, body: str, search: bool = Tru
     nav = ""
     home_current = ' aria-current="page"' if current == chrome.home else ""
     if not chrome.bare:
-        items = chrome.nav + (chrome.admin_nav if viewer.role == "admin" else ())
-        links = []
-        for path, key, ico in items:
-            count = ""
-            if key == "nav_guidelines" and chrome.waiting:
-                count = (f'<span class="count" aria-hidden="true">{chrome.waiting}</span>'
-                         f'<span class="sr-only">, {esc(t("nav_waiting", count=chrome.waiting))}</span>')
-            # The page itself, or a page under it (the confirmations under Administration).
-            current_attr = (' aria-current="page"' if path == current
-                            else ' aria-current="true"' if current.startswith(path + "/") else "")
-            links.append(f'<li><a href="{esc(path)}"{current_attr}>{icon(ico)}{esc(t(key))}{count}</a></li>')
-        nav = f'<nav class="nav" aria-label="{esc(t("nav_label"))}"><ul>{"".join(links)}</ul></nav>\n'
+        nav = nav_html(chrome.nav + (chrome.admin_nav if viewer.role == "admin" else ()), current, chrome.waiting)
     if viewer.signed_in:
         who = (f'<span class="hello"><span class="lead">{esc(t("signed_in_lead"))} </span>'
                f'{esc(viewer.name or viewer.sub)}</span>'

@@ -26,7 +26,7 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
-        c.execute("DROP TABLE IF EXISTS guideline_confirmations, admin_audit, env_token_usage, agent_tokens, "
+        c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_tokens, "
                   "person_roles, people CASCADE")
         c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_totals, searches, events, "
                   "artifact_terms, "
@@ -351,6 +351,30 @@ def test_tokens_are_hashes_with_one_active_name(store):
     assert tokens[0]["last_used_at"].startswith("2033") and usage["alice"].startswith("2033")
     assert tokens[1]["revoked_by"] == "token alice"
     assert [e["action"] for e in store.audit()] == ["token_create", "token_revoke", "token_create"]
+
+
+def test_review_settings_are_one_row_with_an_audit(store):
+    assert store.review_settings() is None and store.clear_review_settings(ALICE) is False
+    store.set_review_settings("openai", "openai", "https://api.openai.com/v1", "m-1", b"sealed", ALICE)
+    uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
+    store.set_review_settings("custom", "anthropic", "https://llm.example/v1", "m-2", None, uma)
+    row = store.review_settings()
+    assert row.pop("updated_at").startswith("20")
+    assert row == {"provider": "custom", "api": "anthropic", "base_url": "https://llm.example/v1", "model": "m-2",
+                   "key_box": None, "updated_by": "Uma"}
+    store.set_review_settings("openai", "openai", "https://api.openai.com/v1", "m-1", b"sealed", ALICE)
+    assert store.review_settings()["key_box"] == b"sealed" and store.review_settings()["updated_by"] == "token alice"
+    # another model keeps the saved key; without a key for this address and API there is nothing to keep
+    assert store.update_review_model("openai", "openai", "https://api.openai.com/v1", "m-3", ALICE) is True
+    assert (store.review_settings()["model"], store.review_settings()["key_box"]) == ("m-3", b"sealed")
+    assert store.update_review_model("custom", "openai", "https://llm.example/v1", "m-4", ALICE) is False
+    assert store.update_review_model("custom", "anthropic", "https://api.openai.com/v1", "m-4", ALICE) is False
+    assert store.clear_review_settings(ALICE) is True and store.review_settings() is None
+    assert store.update_review_model("openai", "openai", "https://api.openai.com/v1", "m-5", ALICE) is False
+    assert [(e["action"], e["actor"], e["target"]) for e in store.audit()] == [
+        ("review_off", "token alice", "model m-3"), ("review_set", "token alice", "model m-3"),
+        ("review_set", "token alice", "model m-1"),
+        ("review_set", "Uma", "model m-2"), ("review_set", "token alice", "model m-1")]
 
 
 def test_people_roles_and_removal(store):

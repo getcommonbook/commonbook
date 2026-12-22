@@ -334,7 +334,7 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | `POST /admin/api/people/<id>/revoke` | body `{"role": "admin"}`: takes the role away; a session that rests on it ends |
 | `POST /admin/api/people/<id>/forget` | deletes the person and their roles; the audit keeps its entries without the name |
 | `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in`, `me` and, with `role`, `role_granted` (`{"by", "at"}`). With the database down: the settings only, `"database": false` |
-| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
+| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`, `review_set`, `review_off`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
 
 | Status | Meaning |
 |---|---|
@@ -350,6 +350,21 @@ again after 5 seconds. A revocation takes effect at once in the process that han
 others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
 role) until it can. Environment tokens never wait for the database. Each change is logged as
 `accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
+
+#### AI review settings
+
+The routes behind **AI review** on the admin page, with the same sign-in and refusals as above. No answer ever holds the
+API key. A form is a JSON object of at most 8 KiB with exactly `provider` (`anthropic`, `openai`, `zai` or
+`custom`), `api` and `base_url` (used for `custom` only), `model` and `key`, all text; an empty `key` means the
+saved one, and only for the address and API it was saved for.
+
+| Route | What it does |
+|---|---|
+| `GET /admin/api/review` | `source` (`off`, `commonbook` or `environment`), `providers`, and `settings` with `key` as `saved`, `none` or `unreadable` |
+| `POST /admin/api/review` | body: a form. Saves it; 409 when the environment sets the reviewer |
+| `POST /admin/api/review/test` | body: a form, or `{}` for what is set now. The model judges a sample skill: `{"ok": true, "verdict": ...}`, or `{"ok": false, "error": ...}` when the provider refused or did not answer |
+| `POST /admin/api/review/models` | body: a form, `model` may be empty. `{"ok": true, "models": [...]}` from the provider's own list, or `ok` false as above |
+| `POST /admin/api/review/off` | body `{}`: deletes what was saved, the key included |
 
 #### Guideline confirmations
 
@@ -438,7 +453,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
 | `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
 | `GET /admin/api/proposals`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
-| `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
+| `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |

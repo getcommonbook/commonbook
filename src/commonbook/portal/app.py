@@ -132,6 +132,12 @@ NAV = ((START_PATH, "nav_start", "compass"), (CONNECT_PATH, "nav_connect", "plug
        (NEWS_PATH, "nav_news", "news"), (CATALOG_PATH, "nav_catalog", "search"))
 ADMIN_NAV = ((ADMIN_PATH, "nav_admin", "key"),)
 
+
+def admin_page_nav() -> str:
+    """The portal's menu for the server's own admin page (/admin), which counts as a page under Administration."""
+    return pages.nav_html(NAV + ADMIN_NAV, ADMIN_PATH + ADMIN_PAGE_PATH)
+
+
 PAGE_SIZE = 20
 SEARCH_PAGES = 5  # a search shows at most this many pages: it is a ranking, not a list
 BROWSE_PAGES = 500
