@@ -28,6 +28,9 @@ the hook, to compare your skills with the shared ones. Fewer hints work without 
 - API: `POST /skills/compare` also answers with a digest per file of the shared skill. The comparison is made on your
   machine, and the scan sends nothing it did not send before. Old hooks keep working.
 - When several indexed skills have the same name, the comparison shows the one in the shared repository.
+- Files in `node_modules` can no longer be shared, and `get_skill` leaves them out. Reject a waiting proposal that has
+  them.
+- `--skip` and `--bundle` refuse a name that fits two skills.
 
 ## 0.3.0 (2026-12-22)
 
