@@ -27,6 +27,9 @@ whether a local skill [differs from the shared version](../../guides/claude-code
 The order does not matter. An old hook works with the new server as it did. A new hook with a 0.3.0 server says
 nothing about differences.
 
+Files in a `node_modules` folder can no longer be shared, and `get_skill` no longer returns them. The hook
+already left them out. Reject a waiting proposal that has such a file and have it proposed again.
+
 ## From 0.2.0 to 0.3.0
 
 1. Back up the database. For example:

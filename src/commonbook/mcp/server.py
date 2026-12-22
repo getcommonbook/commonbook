@@ -245,7 +245,7 @@ SHARE_SKILL_DESCRIPTION = (
     f"At most {share.FILES_MAX} files besides SKILL.md, {share.FILE_MAX} characters each and {share.TOTAL_MAX} "
     "characters for all files together; path parts use letters, digits, '.', '_' and '-', with no hidden files, and "
     "no file or folder may be named SKILL.md, MCP.md, package.json or pyproject.toml (nor a README.md below the "
-    "top), since the index would read it as an entry of its own. No text may hold invisible, bidi or control "
+    "top), since the index would read it as an entry of its own, nor node_modules. No text may hold invisible, bidi or control "
     "characters other than tab and line breaks. "
     "First replace what is private in every file (names of people, customers, hosts, addresses, "
     "paths, account names) with neutral examples; then show the user the exact text of every file you would send "
@@ -1042,6 +1042,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
     shared_repo = share_target if isinstance(share_target, share.Target) else None
     digests = share.SharedDigests(shared_repo) if shared_repo is not None else None
+    look_gate: dict[str, anyio.CapacityLimiter] = {}
 
     async def gated_compare(skills: list[dict], agent: str | None) -> list[dict] | None:
         """compare_skills for the route and the tool, or None when the comparison before it did not finish within
@@ -1067,13 +1068,16 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     async def with_shared_files(answers: list[dict]) -> list[dict]:
         """The answers with, for each skill in the shared repository, {"same_description", "files": {path: object id}}
         or "problem" under "shared" in place of its folder name. Read outside the gate of the comparison and for a
-        bounded time: a slow forge costs this part, never the answer."""
+        bounded time: a slow forge costs this part, never the answer. One at a time, and not in the thread pool the
+        other routes share: with a forge that hangs, waiting comparisons would leave /hint no thread."""
         folders = sorted({a["shared"]["folder"] for a in answers if "shared" in a})
         if digests is None or not folders:
             return answers
         found: dict[str, dict[str, str] | str] = dict.fromkeys(folders, share.NOT_NOW)
-        with anyio.move_on_after(share.LOOK_SECONDS + 2):
-            found = await anyio.to_thread.run_sync(digests.of, folders, abandon_on_cancel=True)
+        if "one" not in look_gate:
+            look_gate["one"] = anyio.CapacityLimiter(1)  # made on first use, inside the running loop
+        with anyio.move_on_after(share.LOOK_SECONDS + 2):  # the wait for a turn is in the event loop, and counts too
+            found = await anyio.to_thread.run_sync(digests.of, folders, abandon_on_cancel=True, limiter=look_gate["one"])
         out = []
         for answer in answers:
             answer = dict(answer)
