@@ -177,6 +177,7 @@ Paths of the other files:
 - Each part 1 to 100 characters long, starting with a letter or digit and holding only letters, digits, `.`, `_` and
   `-`. So there is no hidden part (a name that starts with a dot), no `..` and no empty part (`//` or a `/` at the
   end).
+- No part named `node_modules`: such a folder holds generated files, and the hook leaves it out.
 - Not `SKILL.md` itself, in any case: that text goes in `skill_md`.
 - No two paths that differ only in upper and lower case, and no path that is both a file and a folder, case ignored.
 - No part named `SKILL.md`, `MCP.md`, `package.json` or `pyproject.toml`, in any case and at any depth, and no

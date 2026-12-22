@@ -2264,6 +2264,39 @@ def test_a_forge_that_fails_or_is_slow_costs_only_the_digests(gitea, monkeypatch
         assert set(_compare(client, "water garden")[0]["shared"]["files"]) == {"SKILL.md", *FILES}
 
 
+def test_a_hanging_forge_does_not_hold_up_the_hints(gitea, monkeypatch):
+    """45 compares wait for a forge that does not answer: more than the 40 threads all other routes share."""
+    release, store = threading.Event(), FakeStore([_garden_row()])
+    store.search = lambda *a, **kw: []
+    store.record_search = lambda *a, **kw: 1
+    monkeypatch.setattr(share, "_default_branch", lambda target: (release.wait(20), "main")[1])
+    server = srv.build_server(lambda: store, share_target=gitea.target)
+    with TestClient(srv.http_app(server, "0.0.0.0", srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}"))) as client:
+        answers = []
+        callers = [threading.Thread(target=lambda: answers.append(_compare(client, "water garden")[0])) for _ in range(45)]
+        for caller in callers:
+            caller.start()
+        assert _wait_for(lambda: len(store.asked) >= 40)  # without a bound of its own the 41st finds no thread
+        time.sleep(0.3)  # the last ones reach the forge part
+        started = time.monotonic()
+        assert client.post("/hint", json={"intent": "water the garden", "k": 1}, headers=_as(ALICE)).status_code == 200
+        took = time.monotonic() - started
+        for caller in callers:
+            caller.join(15)
+        release.set()
+    assert took < 1.5
+    assert [a["shared"]["problem"] for a in answers] == [share.NOT_NOW] * 45
+
+
+def test_generated_files_in_the_shared_repository_are_not_served(gitea):
+    _shared_with(gitea, FILES | {"node_modules/a.js": "lib\n", "scripts/__pycache__/x.txt": "x"})
+    assert dict(share.shared_files(gitea.target, "skill", "water-garden")[1]) == FILES
+    assert set(share.SharedDigests(gitea.target).of(["water-garden"])["water-garden"]) == {"SKILL.md", *FILES}
+    version = _version(gitea)
+    share.propose(gitea.target, NEW_SKILL, files=FILES, update=version)
+    assert gitea.removed == set()  # a new version leaves them where they are
+
+
 @pytest.mark.anyio
 async def test_a_skill_installed_from_get_skill_is_the_same_until_a_side_changes(gitea, tmp_path, monkeypatch, capsys):
     hooks = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks" / "commonbook_skills.py"
@@ -2310,7 +2343,7 @@ async def test_a_skill_installed_from_get_skill_is_the_same_until_a_side_changes
     (user / "notes.md").write_text("mine")
     out = run("user")
     assert "Differs from the shared version (1):\n  - Water Garden: only here: notes.md\n    a copy: in an earlier scan" in out
-    assert "older" not in out and (user / "notes.md").read_text() == "mine"
+    assert " older" not in out and (user / "notes.md").read_text() == "mine"
     (user / "notes.md").unlink()
     _put(gitea, "main", "skills/water-garden/empty.txt", b"no longer")
     _put(gitea, "main", "skills/water-garden/new.md", b"new")

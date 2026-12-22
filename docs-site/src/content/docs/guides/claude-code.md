@@ -271,7 +271,7 @@ The scan compares each local skill with the shared skill of the same name, and s
 |---|---|
 | `same as the shared version` | every file is the same |
 | `differs from the shared version` | a file has other text, is only in the shared version, or is only on your machine; the report names the files |
-| `not compared with the shared version` | with the reason, for example that the server could not read the shared skills in time |
+| `not compared with the shared version` | with the reason, for example that the server could not read the shared skills in time. When a file or folder of the skill is a symlink on your machine (or a folder where the shared version has a file), it says not to write the shared version over it |
 
 It says nothing when the skill of that name is in another repository than the shared one, when sharing is not set up, or when
 the server is older than this check. Skills carry no version, so the scan cannot say which of the two is newer.
@@ -283,7 +283,7 @@ The agent then shows you the lines that differ and asks what to do:
 
 | Your answer | What happens |
 |---|---|
-| Take the shared version | the agent writes the shared files over yours. **Your own changes are lost**, and text files that only you have are removed |
+| Take the shared version | the agent removes the files the scan names as only yours and writes the ones it names as different or missing. **Your own changes in those files are lost**. A file the scan did not name stays as it is |
 | Propose mine | your copy goes to the administrator as [a new version](../share-skills/#a-new-version-of-a-shared-skill), after you have seen every file |
 | Leave it | nothing changes, and you are not asked again until your copy or the shared version changes |
 | No answer | nothing; it is in the next scan again |
@@ -294,12 +294,18 @@ The hook and the scan never change a skill themselves. "Leave it" is this comman
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --leave pdf-invoices   # after a scan that reported the difference
 ```
 
+The name is that of the skill or of its folder. When two skills fit, nothing changes and the message says which names to
+use; `--skip` and `--bundle` do the same. Of a file of more than 256 KiB the scan looks only at the size and the time it was
+last changed, so touching it is enough to be asked again.
+
+The report names at most 60 files of each kind; `--json` has them all.
+
 These do not count as a difference:
 
 - line endings (Windows or Unix);
 - hidden files and folders, `__pycache__`, `node_modules` and symlinks;
 - a local file that `share_skill` leaves out or refuses, such as an image. If the shared version has a file at that path, it
-  does count.
+  does count, and so does a local file whose name differs from a shared one only in upper and lower case.
 
 With `--json` each skill has the field `shared`, or `null` when there was nothing to compare with. It holds `result` (`same`,
 `differs` or `unknown`), the paths in `changed`, `missing` (only in the shared version) and `extra` (only yours),

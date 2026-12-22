@@ -302,6 +302,9 @@ def _shown(path: object) -> str:
 # name and description of its own to the index, so no part of a path may have one of these names, in any case.
 MARKER_NAMES = ("skill.md", "mcp.md", "package.json", "pyproject.toml")
 NESTED_MARKER_NAMES = ("readme.md",)
+# Folders of generated files. The hook leaves them out (SHARE_SKIP_DIRS there), so a shared file in one could never be
+# compared, and a new version from a user's copy would drop it.
+GENERATED_NAMES = ("node_modules",)  # __pycache__, the other one, already fails _SEGMENT
 # Characters a reader does not see or that turn text around: the ones the indexer removes (detect.hidden, which says
 # where a joiner or an emoji selector may stand), and the Unicode line and paragraph separators. A byte order mark is
 # fine as the first character of a text.
@@ -329,8 +332,8 @@ def check_text(where: str, text: str) -> None:
 
 def check_path(path: object, main: str = "SKILL.md") -> list[str]:
     """The parts of one path of an extra file, after the checks every path must pass on its own: relative, POSIX,
-    inside the skill folder, safe characters, not too long or deep, not `main` itself and no name the indexer reads
-    as an entry of its own (MARKER_NAMES, NESTED_MARKER_NAMES). Raises ShareError that names the path."""
+    inside the skill folder, safe characters, not too long or deep, not `main` itself, no name the indexer reads
+    as an entry of its own (MARKER_NAMES, NESTED_MARKER_NAMES) and nothing generated (GENERATED_NAMES). Raises ShareError that names the path."""
     if not isinstance(path, str):
         raise ShareError("files must map a path to the text of that file")
     where = _shown(path)
@@ -359,6 +362,8 @@ def check_path(path: object, main: str = "SKILL.md") -> list[str]:
         if segment.lower() in MARKER_NAMES:
             raise ShareError(f"the path {where} has a part named {segment}: the index would read it as an entry "
                              "of its own; rename it")
+        if segment in GENERATED_NAMES:
+            raise ShareError(f"the path {where} has a part named {segment}, which holds generated files: leave it out")
     if len(segments) > 1 and segments[-1].lower() in NESTED_MARKER_NAMES:
         raise ShareError(f"the path {where} is a README.md in a subfolder: the index would read it as a document "
                          "of its own; rename it or move it to the top of the skill folder")
