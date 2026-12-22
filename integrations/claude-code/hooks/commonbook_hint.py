@@ -11,8 +11,9 @@ One stdlib-only script (Python 3.9+) for four hook events, dispatched on ``hook_
   like a reusable artifact (with Write, or with a shell redirect or ``tee``), or to leave plan mode with a
   plan that builds new tooling, and has not called ``find_existing`` in this session, add a hint. One hint
   per new file, at most MAX_WRITE_HINTS per session; files under temp folders and scratchpads never count.
-- PostToolUse (matcher ``Read|Bash|Skill|WebFetch|mcp__.*``): when the tool call refers to a hit the hook showed
-  earlier in this session, tell the server once per hit per session that the hit was used (see "Reuse signals").
+- PostToolUse (the file tools, Bash, Skill, WebFetch and MCP tools; install.sh has the matcher): when the tool call
+  refers to a hit the hook showed earlier in this session, tell the server once per hit per session that the hit was
+  used (see "Reuse signals").
 - Stop: when the user's skills folder holds a skill that was not there before, tell the agent to ask the user
   whether it may be shared through Commonbook; and every SCAN_DAYS days, tell it to run the skills scan
   (commonbook_skills.py) and ask which of the missing skills may be shared (see "Sharing skills").
@@ -22,7 +23,10 @@ puts the closest existing tools, skills, scripts and docs into the agent's conte
 exists without having to call a tool. Only hits not yet shown in this session, and close enough (``sim``),
 are added. Server and token come from hint.json next to the hooks folder (``COMMONBOOK_HINT_CONFIG``
 overrides the path): ``{"url": "https://host:8791/hint", "token_file": "/path/to/token"}``. Without it, or
-when the server does not answer in time, the hook falls back to the plain hints.
+when the server does not answer in time, the hook falls back to the plain hints. Slash commands, text that starts
+with a tag (such as a task notification), prompts of fewer than TASK_MIN_WORDS words and fenced code are never sent.
+Next to the prompt go the similarity floor (COMMONBOOK_HINT_MIN_SIM) and ``hook_id()``, a hash of the hook's own two
+files, so an administrator can see which version each agent runs.
 
 Security: the hits are repository text that lands in every prompt's context, so each field is stripped of
 control, zero-width, bidi and Unicode tag characters, capped, and shown inside a quoted data block. The bearer
@@ -32,9 +36,9 @@ itself produced (hook attachments and system entries), never in tool results or 
 
 Reuse signals: the hits shown on a prompt are remembered in ``<state dir>/<session>.json`` (mode 600, folder 700; at
 most STATE_HITS_MAX hits, each for STATE_TTL_SECONDS; files older than that are deleted) and reported to POST
-/signal as ``shown``. A later Read, Bash, Skill, WebFetch or MCP call that refers to one of them by a
-repository-qualified path, its URL, its skill or MCP server name, or a distinctive script name is reported as
-``used``. Only the hit's repo, kind and path, a sha256 prefix of the session id, the tool family and the seconds
+/signal as ``shown``. A later tool call that refers to one of them by a repository-qualified path, its URL, its skill
+or MCP server name (Commonbook's own get_skill and get_mcp included), or a distinctive script name is reported as
+``used``, and so is a skill typed as ``/name``. Only the hit's repo, kind and path, a sha256 prefix of the session id, the tool family and the seconds
 since the hit was shown go to the server: never the prompt, the tool input or its output. The state dir is
 ``state`` next to hint.json (``COMMONBOOK_HINT_STATE_DIR`` overrides it); ``COMMONBOOK_HINT_SIGNALS=0`` switches the
 signals off and keeps the hints.
@@ -64,7 +68,12 @@ import stat
 import sys
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl
+except ImportError:  # Windows: the state file is then written without a lock
+    fcntl = None  # type: ignore[assignment]
 
 PROMPT_MARKER = "[commonbook]"
 TASK_MARKER = "[commonbook:task]"
@@ -127,15 +136,21 @@ CANNOT_SHARE_HINT = (
 # None of the hints asks for report_outcome: the hook measures reuse itself (shown and used signals, see below).
 
 TRANSCRIPT_TAIL_BYTES = 5 * 1024 * 1024
-HINT_TIMEOUT = 2.0  # seconds for the whole /hint request; the hook itself has 5
+TRANSCRIPT_SCAN_BYTES = 128 * 1024 * 1024  # how far back shown hits are looked up, and only when there is a hit to show
+RUN_SECONDS = 4.0  # all requests of one run together end within this; Claude Code stops the hook after 5
+HINT_TIMEOUT = 2.0  # seconds for the whole /hint request
 HINT_K = 3
 HINT_INTENT_CHARS = 1000
 DEFAULT_MIN_SIM = 0.40  # cosine similarity; measured 06-12 on the live index: unrelated prompts top out at 0.37, useful hits 0.40-0.70
 MAX_WRITE_HINTS = 3  # per session: one per new file, then quiet
 TASK_MIN_WORDS = 4  # "ok", "ja doe maar", "go on" are not tasks
-DEFAULT_TEMP_ROOTS = "/tmp:/var/tmp:/dev/shm"  # override with COMMONBOOK_HINT_TEMP_ROOTS (colon-separated)
+# Next to $TMPDIR; COMMONBOOK_HINT_TEMP_ROOTS (colon-separated) replaces all of them. /private and /var/folders: macOS.
+DEFAULT_TEMP_ROOTS = "/tmp:/var/tmp:/dev/shm:/private/tmp:/private/var/tmp:/var/folders:/private/var/folders"
 PROMPT_SCAN_CHARS = 4000
 PLAN_SCAN_CHARS = 20000  # plans are longer than prompts; the build step can sit far down
+
+_deadline: Optional[float] = None  # time.monotonic() at which this run's requests must be over; set by main()
+_after_output: List[Callable[[], None]] = []  # what main() does once the hint is printed: the signals
 
 # --- build intent ----------------------------------------------------------------------------------------
 
@@ -153,7 +168,11 @@ _PHRASES = (
     (re.compile(r"\b(?:do|does|did)\s+not\b|\b(?:don't|doesn't|didn't)\b"), " dont "),
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
-_CODE_FENCE = re.compile(r"```.*?(?:```|$)", re.S)
+# A fenced block: it ends at a line with only its own fence, or at the end of the text when it is never closed. Then a
+# fence inside a line (```code```), which ends at the next one.
+_CODE_FENCE = re.compile(
+    r"^[ \t>]*(`{3,}|~{3,})[^`~\n]*\n.*?(?:^[ \t>]*\1[`~]*[ \t\r]*$|\Z)"
+    r"|(`{3,}|~{3,}).*?(?:\2[`~]*|\Z)", re.S | re.M)
 
 # Verbs whose object follows them ("write a script", "schrijf een script").
 _VERBS_BEFORE_OBJECT = frozenset(
@@ -295,7 +314,9 @@ _TEST_DIRS = frozenset(("test", "tests", "__tests__"))
 
 
 def _temp_roots() -> List[str]:
-    raw = os.environ.get("COMMONBOOK_HINT_TEMP_ROOTS", DEFAULT_TEMP_ROOTS)
+    raw = os.environ.get("COMMONBOOK_HINT_TEMP_ROOTS")
+    if raw is None:
+        raw = DEFAULT_TEMP_ROOTS + ":" + os.environ.get("TMPDIR", "")
     return [r.rstrip("/") for r in raw.split(":") if r.strip("/")]
 
 
@@ -305,6 +326,16 @@ def _is_throwaway(path: str, parts: Sequence[str]) -> bool:
         return True
     norm = os.path.normpath(path)
     return any(norm == root or norm.startswith(root + "/") for root in _temp_roots())
+
+
+def _project_folders(path: str) -> set:
+    """The folders above ``path``, lower case, that can say what the file is. In the home folder the first one is left
+    out: ~/tools and ~/bin are where people keep whole projects, so every file below them would look like a tool."""
+    norm, home = os.path.normpath(path), os.path.normpath(os.path.expanduser("~"))
+    folders = [p for p in re.split(r"[\\/]+", norm) if p][:-1]
+    if norm.startswith(home + os.sep):
+        folders = folders[len([p for p in re.split(r"[\\/]+", home) if p]) + 1 :]
+    return {p.lower() for p in folders}
 
 
 def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
@@ -328,7 +359,7 @@ def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
     return (
         os.path.splitext(name)[1].lower() in _CODE_EXTENSIONS
         or name == "SKILL.md"
-        or bool(folders & _ARTIFACT_DIRS)
+        or bool(_project_folders(path) & _ARTIFACT_DIRS)
     )
 
 
@@ -514,14 +545,16 @@ def _transcript(event: Dict[str, Any], missing_is_new: bool = False) -> Optional
         return None
 
 
+def is_command(prompt: str) -> bool:
+    """A slash command, a shell line (``!``) or text that starts with a tag, such as a task notification: not a request
+    in the user's own words, so it gets no hint and is never sent."""
+    return prompt.strip()[:1] in ("/", "<", "!")
+
+
 def is_task_prompt(prompt: str) -> bool:
-    """A prompt that asks for work, as opposed to "ok", "ja" or a slash command or system message."""
-    if not isinstance(prompt, str):
-        return False
-    text = prompt.strip()
-    if not text or text[0] in "/<!":
-        return False
-    return len(_TOKEN.findall(text)) >= TASK_MIN_WORDS
+    """A prompt that asks for work, as opposed to "ok", "ja" or a slash command or system message. Only these are sent
+    to the server."""
+    return isinstance(prompt, str) and not is_command(prompt) and len(_TOKEN.findall(prompt)) >= TASK_MIN_WORDS
 
 
 # --- what already exists, fetched from the server ---------------------------------------------------------
@@ -553,6 +586,33 @@ def _url_scheme_host(url: str) -> Optional[tuple]:
 
 
 def _post_json(url: str, token: str, body: Dict[str, Any], timeout: float, limit: int) -> bytes:
+    """_request with one deadline for all of it: name lookup, connection and the last byte of the answer. urllib's own
+    timeout starts again at every read, so a server that sends a byte now and then could hold the hook for as long as it
+    likes. The request runs in a daemon thread, which does not keep the process alive once the time is up. Within a
+    hook run the deadline of the run counts too."""
+    import threading
+
+    left = timeout if _deadline is None else min(timeout, _deadline - time.monotonic())
+    answer: List[Any] = []
+
+    def run() -> None:
+        try:
+            answer.append(_request(url, token, body, left, limit))
+        except BaseException as exc:  # raised again below, in the caller's thread
+            answer.append(exc)
+
+    if left > 0:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(left)
+    if not answer:
+        raise TimeoutError("no complete answer in time")
+    if isinstance(answer[0], BaseException):
+        raise answer[0]
+    return answer[0]
+
+
+def _request(url: str, token: str, body: Dict[str, Any], timeout: float, limit: int) -> bytes:
     """POST ``body`` as JSON with the bearer token and return at most ``limit`` bytes of a 2xx answer. Any other
     answer, a redirect included (it would send the token to whatever host it names), a timeout or a refused
     connection raises. urllib.request is imported here and not at the top: most hook runs (every Read and Bash)
@@ -606,14 +666,42 @@ def _hint_config() -> Optional[Dict[str, str]]:
 
 
 def _min_sim() -> float:
+    """COMMONBOOK_HINT_MIN_SIM as a number from 0 to 1; the default when it is not a number (nan included)."""
     try:
-        return float(os.environ.get("COMMONBOOK_HINT_MIN_SIM", DEFAULT_MIN_SIM))
+        value = float(os.environ.get("COMMONBOOK_HINT_MIN_SIM", DEFAULT_MIN_SIM))
     except ValueError:
         return DEFAULT_MIN_SIM
+    return DEFAULT_MIN_SIM if value != value else max(0.0, min(1.0, value))
+
+
+def _close(hit: Dict[str, Any], min_sim: float) -> bool:
+    """At or above the floor; a hit without a similarity counts as close."""
+    sim = hit.get("sim")
+    return not isinstance(sim, (int, float)) or isinstance(sim, bool) or sim >= min_sim
+
+
+HOOK_FILES = ("commonbook_hint.py", "commonbook_skills.py")
+
+
+def hook_id(folder: Optional[str] = None) -> str:
+    """Which version of the hook this is: 12 hex characters of a hash of its two files, nothing else of this machine.
+    The server compares it with the hook it was released with (SHIPPED_HOOK in src/commonbook/mcp/accounts.py)."""
+    folder = folder or os.path.dirname(os.path.abspath(__file__))
+    digest = hashlib.sha256()
+    for name in HOOK_FILES:
+        try:
+            with open(os.path.join(folder, name), "rb") as handle:
+                data = handle.read()
+        except OSError:
+            data = b""
+        digest.update("{} {}\n".format(name, hashlib.sha256(data).hexdigest()).encode("ascii"))
+    return digest.hexdigest()[:12]
 
 
 def fetch_hits(prompt: str) -> Optional[List[Dict[str, Any]]]:
-    """The server's closest hits for this prompt, or None when there is no config or no timely answer."""
+    """The server's hits for this prompt that are close enough, or None when there is no config or no timely answer.
+    A server that knows ``min_sim`` applies it before it cuts to k, and says so by sending it back. What it returns
+    stays: an exact name can be below the floor. An older server does not, and then the floor is applied here."""
     config = _hint_config()
     if config is None:
         return None
@@ -621,14 +709,18 @@ def fetch_hits(prompt: str) -> Optional[List[Dict[str, Any]]]:
     if not intent:
         return None
     try:
-        raw = _post_json(config["url"], config["token"], {"intent": intent, "k": HINT_K}, HINT_TIMEOUT, 256 * 1024)
+        min_sim = _min_sim()
+        # An older server ignores the last two (on /signal it would refuse an unknown field).
+        body = {"intent": intent, "k": HINT_K, "min_sim": min_sim, "hook": hook_id()}
+        raw = _post_json(config["url"], config["token"], body, HINT_TIMEOUT, 256 * 1024)
         data = json.loads(raw.decode("utf-8"))
     except Exception:  # timeouts, refused connections, HTTP errors, bad JSON: all mean "no hits from the server"
         return None
     hits = data.get("hits") if isinstance(data, dict) else None
     if not isinstance(hits, list):
         return None
-    return [h for h in hits if isinstance(h, dict) and isinstance(h.get("name"), str)]
+    return [h for h in hits if isinstance(h, dict) and isinstance(h.get("name"), str)
+            and ("min_sim" in data or _close(h, min_sim))]
 
 
 # Characters that show nothing or reorder text, and so can hide an instruction from a human reader: control and
@@ -696,19 +788,40 @@ def shown_places(transcript: str) -> set:
     return places
 
 
-def new_relevant_hits(hits: List[Dict[str, Any]], transcript: str, min_sim: float) -> List[Dict[str, Any]]:
-    """Hits close enough to the prompt (a hit without ``sim`` counts as close) and not shown in this session
-    (looked up in the hook's own rendered hit lines only, by exact place)."""
+def new_relevant_hits(hits: List[Dict[str, Any]], transcript: str, min_sim: float = 0.0) -> List[Dict[str, Any]]:
+    """Hits not shown in this session (looked up in the hook's own rendered hit lines only, by exact place), without
+    those below ``min_sim`` when it is given."""
     shown = shown_places(transcript)
     out = []
     for hit in hits:
-        sim = hit.get("sim")
-        if isinstance(sim, (int, float)) and not isinstance(sim, bool) and sim < min_sim:
+        if min_sim and not _close(hit, min_sim):
             continue
         if _where(hit) in shown:
             continue
         out.append(hit)
     return out
+
+
+def older_hints(event: Dict[str, Any]) -> str:
+    """The transcript lines with hits the hook showed, from before the tail that _transcript reads: a hit is shown once
+    per session, however long the session gets. Looks back TRANSCRIPT_SCAN_BYTES, and stops when time runs short."""
+    path = event.get("transcript_path")
+    marker = QUOTE_BEGIN.lstrip("<").encode("ascii")
+    out: List[bytes] = []
+    try:
+        with open(os.path.expanduser(str(path)), "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            position = handle.seek(max(0, size - TRANSCRIPT_SCAN_BYTES))
+            for line in handle:
+                if position >= size - TRANSCRIPT_TAIL_BYTES or (
+                        _deadline is not None and time.monotonic() > _deadline - 1):
+                    break
+                position += len(line)
+                if marker in line:
+                    out.append(line)
+    except OSError:
+        pass
+    return b"".join(out).decode("utf-8", errors="replace")
 
 
 QUOTE_BEGIN = "<<<BEGIN QUOTED REPOSITORY DATA"
@@ -732,7 +845,8 @@ def render_hits(hits: List[Dict[str, Any]]) -> str:
 
 # --- reuse signals: was a hit the hook showed used afterwards? --------------------------------------------
 
-SIGNAL_TIMEOUT = 1.5  # seconds per POST /signal; the hook itself has 5, and /hint takes at most HINT_TIMEOUT of them
+SIGNAL_TIMEOUT = 1.5  # seconds per POST /signal, within RUN_SECONDS for the whole run
+LOCK_SECONDS = 1.0  # waiting for another hook run to finish writing; after that, write anyway
 SIGNAL_TRIES = 2  # per hit: a server that did not take the signal twice is not asked again for that hit
 SIGNAL_HITS_MAX = 5  # per request; the server refuses more
 STATE_HITS_MAX = 20  # remembered hits per session, newest kept
@@ -752,7 +866,19 @@ _GENERIC_TOOL_NAMES = frozenset(
     "docker-compose docker-entrypoint pre-commit post-commit pre-push post-merge apt-get git-lfs run-tests run_tests"
     " run-all build-all install-deps setup-env".split()
 )
+# Where installed commands live: a script here is the one its name says, as if it was typed without the path.
+_COMMAND_FOLDERS = ("/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/opt/homebrew/bin", "~/bin", "~/.local/bin")
 _VIA = {"Read": "read", "Bash": "bash", "Skill": "skill", "WebFetch": "webfetch"}
+# The file tools and where their path is. Their other text (what is written, what is searched for) is not looked at.
+_FILE_TOOLS = {"Read": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path",
+               "NotebookEdit": "notebook_path", "Grep": "path", "Glob": "path"}
+_TYPED_SKILL = re.compile(r"/([A-Za-z0-9][\w.:-]*)(?=\s|$)")
+# Claude Code's own commands: typing one of these does not run a skill of that name.
+_BUILT_IN_COMMANDS = frozenset(
+    "add-dir agents bug clear compact config context cost doctor exit export feedback help hooks ide init login logout"
+    " loop mcp memory model permissions plan plugin quit release-notes rename resume review rewind sandbox schedule"
+    " security-review simplify skills stats status statusline tasks terminal-setup theme todos usage vim".split()
+)
 
 
 def signals_on() -> bool:
@@ -874,6 +1000,33 @@ def write_private(path: str, data: bytes) -> None:
         raise
 
 
+class StateLock:
+    """Held while a state file is read, changed and written back: Claude Code runs the hook once per tool call, and
+    parallel calls would overwrite each other's entries. Never held during a request. The lock ends with the process, so
+    a hook that is killed leaves nothing behind. Without a lock to get (Windows, a read-only folder) work goes on."""
+
+    def __enter__(self) -> None:
+        self._fd = -1
+        if fcntl is None:
+            return
+        try:
+            os.makedirs(_state_dir(), mode=0o700, exist_ok=True)
+            self._fd = os.open(os.path.join(_state_dir(), "lock"), os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+        except OSError:
+            return
+        give_up = time.monotonic() + LOCK_SECONDS
+        while time.monotonic() < give_up:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                time.sleep(0.01)
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+
+
 def prune_state_dir(now: float) -> None:
     """Delete state files and leftover temp files not written for STATE_TTL_SECONDS. Symlinks and other files in
     the folder are left alone; at most STATE_PRUNE_MAX entries are looked at per call."""
@@ -924,7 +1077,8 @@ def send_signal(event_name: str, session: str, records: List[Dict[str, Any]], no
 
 
 def track_shown(event: Dict[str, Any], hits: List[Dict[str, Any]], now: Optional[float] = None) -> None:
-    """Remember the hits just shown in the session's state file and report the new ones as ``shown``. Never raises."""
+    """Remember the hits just shown in the session's state file, and have the new ones reported as ``shown`` once the
+    hint is printed. Never raises."""
     if not signals_on():
         return
     try:
@@ -933,17 +1087,19 @@ def track_shown(event: Dict[str, Any], hits: List[Dict[str, Any]], now: Optional
         path = state_file(session_id)
         if path is None:
             return
-        records = load_state(path, now)
-        known = {_hit_id(r) for r in records}
-        new = []
-        for hit in hits:
-            record = _record(hit, int(now))
-            if record is not None and _hit_id(record) not in known:
-                known.add(_hit_id(record))
-                new.append(record)
+        new: List[Dict[str, Any]] = []
+        with StateLock():
+            records = load_state(path, now)
+            known = {_hit_id(r) for r in records}
+            for hit in hits:
+                record = _record(hit, int(now))
+                if record is not None and _hit_id(record) not in known:
+                    known.add(_hit_id(record))
+                    new.append(record)
+            if new:
+                save_state(path, records + new)
         if new:
-            save_state(path, records + new)
-            send_signal("shown", session_hash(session_id), new, now)
+            _after_output.append(lambda: send_signal("shown", session_hash(session_id), new, now) and None)
         prune_state_dir(now)
     except Exception:  # the hint is already decided; remembering it is a bonus
         return
@@ -977,14 +1133,18 @@ def _local_segments(word: str, cwd: Any) -> Optional[List[str]]:
 
 
 def _path_refers_to(record: Dict[str, Any], segments: List[str]) -> bool:
-    """A local path names the hit when it holds ``<repo name>/<hit path>`` (a clone of the repository), or, for a
-    skill, ``skills/<skill name>`` (an installed copy). A bare file name never counts: README.md is everywhere."""
+    """A local path names the hit when it holds ``<repo name>/<hit path>`` (a clone of the repository). A bare file
+    name never counts: README.md is everywhere."""
     hit = _segments(record["path"])
     parts = _repo_parts(record["repo"])
-    if hit and parts and _contains(segments, [parts[2]] + hit):
-        return True
+    return bool(hit and parts and _contains(segments, [parts[2]] + hit))
+
+
+def _installed_skill(record: Dict[str, Any], segments: List[str]) -> bool:
+    """A path with ``skills/<skill name>`` in it is an installed copy of a skill hit."""
     if record["kind"] != "skill":
         return False
+    hit = _segments(record["path"])
     names = {n for n in (record["name"], hit[-1] if hit else "") if _SKILL_NAME.fullmatch(n)}
     return any(segments[i] == "skills" and segments[i + 1] in names for i in range(len(segments) - 1))
 
@@ -1021,13 +1181,15 @@ def _distinctive(file_name: str) -> bool:
 
 def _command_refers_to(record: Dict[str, Any], words: List[str]) -> bool:
     """A shell command names a tool hit by its distinctive file name, with or without the extension, as a bare word
-    (a command on PATH). A word with a slash is a path and only counts through _path_refers_to: ``scripts/x.sh`` in
-    another repository is another file."""
+    (a command on PATH) or with the full path of a folder for installed commands. Any other word with a slash is a path
+    and only counts through _path_refers_to: ``scripts/x.sh`` in another repository is another file."""
     hit = _segments(record["path"])
     if record["kind"] != "tool" or not hit or not _distinctive(hit[-1]):
         return False
     names = {hit[-1], os.path.splitext(hit[-1])[0]}
-    return any(word in names for word in words if "/" not in word and "\\" not in word)
+    folders = {os.path.expanduser(folder) for folder in _COMMAND_FOLDERS}
+    return any(os.path.basename(word) in names and os.path.dirname(os.path.expanduser(word)) in folders | {""}
+               for word in words if "\\" not in word)
 
 
 def _skill_refers_to(record: Dict[str, Any], skill: Any) -> bool:
@@ -1054,31 +1216,149 @@ def _mcp_key(name: str) -> str:
     return key
 
 
+def _names(record: Dict[str, Any]) -> set:
+    """What a hit is called: its name and its folder or file, lower case."""
+    hit = _segments(record["path"])
+    return {n.strip().lower() for n in (record["name"], hit[-1] if hit else "") if n.strip()}
+
+
 def _mcp_refers_to(record: Dict[str, Any], tool_name: str) -> bool:
-    """An ``mcp__<server>__<tool>`` call uses an MCP hit whose name or folder is that server."""
+    """An ``mcp__<server>__<tool>`` call uses an MCP hit whose name or folder is that server. A server that came with a
+    plugin is called ``plugin_<plugin>_<server>``; with more underscores than that, it is not certain where the
+    server's name starts, and the call counts for nothing."""
     if record["kind"] != "mcp" or not tool_name.startswith("mcp__"):
         return False
-    server = _mcp_key(tool_name[len("mcp__"):].split("__", 1)[0])
-    hit = _segments(record["path"])
-    keys = {_mcp_key(n) for n in (record["name"], hit[-1] if hit else "") if n}
-    return len(server) >= 3 and server in keys
+    server = tool_name[len("mcp__"):].split("__", 1)[0]
+    parts = server.split("_")
+    if parts[0] == "plugin" and len(parts) == 3:
+        server = parts[2]
+    server = _mcp_key(server)
+    return len(server) >= 3 and server in {_mcp_key(n) for n in _names(record)}
+
+
+def _fetched(record: Dict[str, Any], tool_name: str, tool_input: Dict[str, Any]) -> bool:
+    """Commonbook's own get_skill and get_mcp, under whatever name the MCP server was added, for this hit's name."""
+    name = tool_input.get("name")
+    return (tool_name.startswith("mcp__") and tool_name.endswith("__get_" + record["kind"])
+            and record["kind"] in ("skill", "mcp") and isinstance(name, str) and name.strip().lower() in _names(record))
+
+
+_SHELL_TOKEN = re.compile(
+    r"(?P<skip>\\\n|[ \t\r]+)|(?P<redirect>\d*(?:&>>?|<<<|<>|<<-?|>>|>&|<&|>\||>|<))|(?P<end>&&|\|\||\|&|;;|[;&|()\n])"
+    r"|(?P<text>(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|()<>'\"\\])+)", re.S)
+_QUOTED_OR_ESCAPED = re.compile(r"'([^']*)'|\"((?:[^\"\\]|\\.)*)\"|\\(.)", re.S)
+_BEFORE_COMMAND = frozenset("{ then do else elif if while until ! time".split())
+_BLOCK_ENDS = frozenset("fi done esac else elif }".split())
+
+
+def _paths_in_command(command: str, cwd: Any, depth: int = 0) -> List[List[str]]:
+    """The segments of every relative path in a shell command, each resolved against the folder it is used in: the
+    session's, or that of a ``cd`` earlier in the command. After a ``cd`` whose target or outcome cannot be read from the
+    text the folder is unknown, and only what the word itself says is left. A file name without a slash counts when it
+    has an extension. Reading stops at text this does not understand."""
+    out: List[List[str]] = []
+    outer: List[Any] = []  # the folders to go back to at each ")"
+    words: List[str] = []  # of the current simple command, without redirect targets
+    before, changed, unsure, redirected, pos = "", False, False, False, 0
+    after_failed_cd: Optional[Tuple[Any]] = None  # `cd x || y`: y runs where the cd failed, what follows runs in x
+    command = _HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0].replace("<<", " ", 1) + "\n", command) + "\n"
+    while pos < len(command):
+        if command[pos] == "#" and (pos == 0 or command[pos - 1] in " \t\n;&|("):
+            pos = command.index("\n", pos)
+        token = _SHELL_TOKEN.match(command, pos)
+        if token is None:
+            break
+        pos = token.end()
+        if token.group("redirect"):
+            redirected = True
+        elif token.group("text"):
+            raw = token.group("text")
+            word = _QUOTED_OR_ESCAPED.sub(lambda m: next(g for g in m.groups() if g is not None), raw)
+            if depth < 2 and raw != word and re.search(r"\s", word):  # bash -c '...', ssh host '...'
+                out += _paths_in_command(word, cwd, depth + 1)
+            for part in re.split(r"[=,]", word):
+                if part[:1] in ("/", "~", "$"):
+                    continue  # says where it is by itself: used_hits looks at those
+                if "/" not in part and re.search(r"\w\.\w+$", part) and isinstance(cwd, str):
+                    part = "./" + part
+                out.append(_local_segments(part, cwd) or [])
+            if not redirected:
+                words.append(word)
+            redirected = False
+        elif token.group("end"):
+            end = token.group("end")
+            while words and words[0] in _BEFORE_COMMAND | _BLOCK_ENDS:
+                if words[0] in _BLOCK_ENDS and changed:
+                    cwd = None
+                words = words[1:]
+            moved = bool(words) and words[0] in ("cd", "pushd", "popd") and not (
+                before in ("|", "|&") or end in ("|", "|&", "&"))  # a part of a pipeline has a folder of its own
+            if moved:
+                target = [w for w in words[1:] if w not in ("-P", "-L", "--")]
+                folder = _shell_word(target[0]) if target else os.path.expanduser("~")
+                if words[0] == "popd" or before == "||" or folder in (None, "-"):
+                    folder = None
+                elif not os.path.isabs(folder):
+                    folder = os.path.join(cwd, folder) if isinstance(cwd, str) else None
+                changed, unsure = True, before == "&&"  # `a && cd x; b`: b also runs when a failed
+                cwd = folder
+            if end == "||" and moved:
+                after_failed_cd, cwd = (cwd,), None
+            elif end in (";", "\n", ";;", "&"):
+                if after_failed_cd is not None:
+                    cwd, after_failed_cd = after_failed_cd[0], None
+                if unsure:
+                    cwd, unsure = None, False
+            elif end == "||" and unsure:
+                cwd = None
+            if end == "(":
+                outer.append((cwd, changed, unsure, after_failed_cd))
+                after_failed_cd = None
+            elif end == ")" and outer:
+                cwd, changed, unsure, after_failed_cd = outer.pop()
+            before, words, redirected = end, [], False
+    return [segments for segments in out if segments]
 
 
 def used_hits(records: List[Dict[str, Any]], tool_name: str, tool_input: Dict[str, Any],
               cwd: Any = None) -> List[Dict[str, Any]]:
     """The records this tool call refers to. Conservative on purpose: a miss costs one uncounted use, a false
-    match makes the used/shown ratio lie."""
-    texts: List[str] = []
-    _strings(tool_input, texts)
-    text = "\n".join(texts)[:USE_SCAN_CHARS]
-    urls = [u.rstrip(".,;:!?") for u in _URL_IN_TEXT.findall(text)]
-    words = [w for w in _WORD_SPLIT.split(_URL_IN_TEXT.sub(" ", text)) if w]
-    paths = [segments for segments in (_local_segments(w, cwd) for w in words) if segments]
-    commands = words if tool_name == "Bash" else []
+    match makes the used/shown ratio lie. A URL or a path in the repository means one hit; a name only does when no
+    other remembered hit that this call can mean has the same name."""
+    urls: List[str] = []
+    paths: List[List[str]] = []
+    commands: List[str] = []
+    if tool_name in _FILE_TOOLS:
+        value = tool_input.get(_FILE_TOOLS[tool_name])
+        if isinstance(value, str) and value:
+            paths = [_local_segments(os.path.join(".", os.path.expanduser(value)), cwd) or []]
+    elif tool_name in _VIA or tool_name.startswith("mcp__"):
+        texts: List[str] = []
+        _strings(tool_input, texts)
+        text = "\n".join(texts)[:USE_SCAN_CHARS]
+        urls = [u.rstrip(".,;:!?") for u in _URL_IN_TEXT.findall(text)]
+        words = [w for w in _WORD_SPLIT.split(_HOME_VAR.sub("~", _URL_IN_TEXT.sub(" ", text))) if w]
+        if tool_name == "Bash":
+            commands = words
+            words = [w for w in words if w[0] in "/~"]
+            paths = _paths_in_command(str(tool_input.get("command") or "")[:USE_SCAN_CHARS], cwd)
+        paths += [segments for segments in (_local_segments(w, cwd) for w in words) if segments]
     skill = tool_input.get("skill") if tool_name == "Skill" else None
-    return [r for r in records
-            if any(_url_refers_to(r, u) for u in urls) or any(_path_refers_to(r, p) for p in paths)
-            or _command_refers_to(r, commands) or _skill_refers_to(r, skill) or _mcp_refers_to(r, tool_name)]
+    exact = [any(_url_refers_to(r, u) for u in urls) or any(_path_refers_to(r, p) for p in paths) for r in records]
+    named = [_command_refers_to(r, commands) or _skill_refers_to(r, skill) or _mcp_refers_to(r, tool_name)
+             or _fetched(r, tool_name, tool_input)
+             or tool_name != "Write" and any(_installed_skill(r, p) for p in paths)  # Write: maybe a new skill
+             for r in records]
+    meant = [i for i in range(len(records)) if exact[i] or named[i]]
+    return [records[i] for i in meant
+            if exact[i] or not any(i != j and _names(records[i]) & _names(records[j]) for j in meant)]
+
+
+def typed_skill(prompt: str) -> Optional[str]:
+    """The skill a prompt runs as ``/name``, or None. The hook cannot see whether a skill of that name exists here, so a
+    use is only counted when the name is that of a hit it showed."""
+    match = _TYPED_SKILL.match(prompt.strip())
+    return match.group(1) if match and match.group(1).lower() not in _BUILT_IN_COMMANDS else None
 
 
 def tool_family(tool_name: str) -> str:
@@ -1097,18 +1377,29 @@ def handle_posttool(event: Dict[str, Any], now: Optional[float] = None) -> None:
         if path is None or not isinstance(tool_name, str) or not isinstance(tool_input, dict):
             return None
         now = time.time() if now is None else now
+        def pending(record: Dict[str, Any]) -> bool:
+            return not record["sent"] and record["tries"] < SIGNAL_TRIES
+
         records = load_state(path, now)
-        pending = [r for r in records if not r["sent"] and r["tries"] < SIGNAL_TRIES]
-        used = used_hits(pending, tool_name, tool_input, event.get("cwd"))[:SIGNAL_HITS_MAX] if pending else []
-        if not used:
+        if not any(pending(r) for r in records):
             return None
-        for record in used:
-            record["tries"] += 1
-        save_state(path, records)  # first: a hook killed during the request must not retry without end
-        if send_signal("used", session_hash(session_id), used, now, via=tool_family(tool_name)):
+        meant = {_hit_id(r) for r in used_hits(records, tool_name, tool_input, event.get("cwd"))}
+        if not meant:
+            return None
+        with StateLock():
+            records = load_state(path, now)  # again: another tool call may have written since
+            used = [r for r in records if _hit_id(r) in meant and pending(r)][:SIGNAL_HITS_MAX]
             for record in used:
-                record["sent"] = True
-            save_state(path, records)
+                record["tries"] += 1
+            if used:
+                save_state(path, records)  # first: a hook killed during the request must not retry without end
+        if used and send_signal("used", session_hash(session_id), used, now, via=tool_family(tool_name)):
+            sent = {_hit_id(r) for r in used}
+            with StateLock():
+                records = load_state(path, now)
+                for record in records:
+                    record["sent"] = record["sent"] or _hit_id(record) in sent
+                save_state(path, records)
     except Exception:
         return None
     return None
@@ -1246,9 +1537,9 @@ def record_first_skills() -> None:
         return
 
 
-def _tool_calls(transcript: str) -> List[Tuple[str, str]]:
-    """(tool name, all text of its input) for every tool call in the transcript."""
-    out: List[Tuple[str, str]] = []
+def _tool_calls(transcript: str) -> List[Tuple[str, str, Any]]:
+    """(tool name, all text of its input, the input) for every tool call in the transcript."""
+    out: List[Tuple[str, str, Any]] = []
     for line in transcript.splitlines():
         if '"tool_use"' not in line:
             continue
@@ -1262,8 +1553,28 @@ def _tool_calls(transcript: str) -> List[Tuple[str, str]]:
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 texts: List[str] = []
                 _strings(block.get("input"), texts)
-                out.append((str(block.get("name") or ""), "\n".join(texts)))
+                out.append((str(block.get("name") or ""), "\n".join(texts), block.get("input")))
     return out
+
+
+def _worked_on(name: str, calls: List[Tuple[str, str, Any]]) -> bool:
+    """Whether a tool call of this session names the skill, as a whole word. ``web`` or ``log`` is in many commands, so
+    for a name without a dash, dot or digit the call must be about skills too (``~/.claude/skills/web``)."""
+    word = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
+    return any(word.search(text) and (_distinctive(name) or "skill" in text.lower()) for _tool, text, _input in calls)
+
+
+def _slug(name: str) -> str:
+    """The folder share_skill makes of a skill's name (share.py slug())."""
+    return _SHARE_SLUG_DROP.sub("-", name.strip().lower()).strip("-")
+
+
+def _shared_as(skill_md: Any) -> str:
+    """The folder a SKILL.md is shared in, by the name in its frontmatter; "" when there is none to read."""
+    try:
+        return _slug(_frontmatter_fields(str(skill_md), "SKILL.md").get("name", ""))
+    except NotShareable:
+        return ""
 
 
 # What share_skill takes: SKILL.md plus extra text files. These mirror the server's limits in
@@ -1363,11 +1674,9 @@ def _scan_rest(fd: int, rel: str, head: bytes, budget: List[int]) -> None:
     raise NotText("{} is not UTF-8 text (binary files cannot be shared)".format(_shown_path(rel)), "not UTF-8 text")
 
 
-def _share_frontmatter(text: str, file: str = "SKILL.md") -> Dict[str, str]:
-    """name and description from the frontmatter, read exactly as share.py's frontmatter() reads them (the server's
-    gate, not a YAML parser), then the name checked as its slug() does (it must give the shared folder's name), with
-    the same refusals as NotShareable. Keep it equal to those two functions: tests/test_skills_scan.py compares them
-    on a set of texts."""
+def _frontmatter_fields(text: str, file: str) -> Dict[str, str]:
+    """The fields of the frontmatter, read exactly as share.py's frontmatter() reads them (the server's gate, not a YAML
+    parser), or NotShareable when there is no such block."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         raise NotShareable("{} must start with a frontmatter block (--- on the first line)".format(file))
@@ -1387,13 +1696,21 @@ def _share_frontmatter(text: str, file: str = "SKILL.md") -> Dict[str, str]:
             fields[key] = "" if value in (">", "|", ">-", "|-", ">+", "|+") else value
         elif key and line[:1] in (" ", "\t"):
             fields[key] = "{} {}".format(fields[key], line.strip()).strip()
+    return fields
+
+
+def _share_frontmatter(text: str, file: str = "SKILL.md") -> Dict[str, str]:
+    """name and description from the frontmatter, with the name checked as share.py's slug() does (it must give the
+    shared folder's name) and the same refusals as NotShareable. Keep it, with _frontmatter_fields, equal to
+    frontmatter() and slug() there: tests/test_skills_scan.py compares them on a set of texts."""
+    fields = _frontmatter_fields(text, file)
     name, description = fields.get("name", ""), fields.get("description", "")
     if not name:
         raise NotShareable("the frontmatter of {} needs a name".format(file))
     if len(description) < SHARE_DESCRIPTION_MIN:
         raise NotShareable("the frontmatter of {} needs a description of at least {} characters".format(
             file, SHARE_DESCRIPTION_MIN))
-    folder = _SHARE_SLUG_DROP.sub("-", name.strip().lower()).strip("-")  # share.py slug(): the shared folder's name
+    folder = _slug(name)
     if not folder or len(folder) > SHARE_SLUG_MAX:
         raise NotShareable("the skill name must give a folder name of 1 to {} letters, digits and dashes".format(
             SHARE_SLUG_MAX))
@@ -1576,6 +1893,15 @@ def share_problem(folder: str) -> Optional[str]:
     return None
 
 
+def _local_slug(name: str) -> str:
+    """_shared_as for the SKILL.md in a local skill folder, whose name can differ from the one inside."""
+    try:
+        with open(os.path.join(_skills_dir(), name, "SKILL.md"), "rb") as handle:
+            return _shared_as(handle.read(SHARE_SKILL_MD_MAX).decode("utf-8", "replace"))
+    except OSError:
+        return ""
+
+
 def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Ask for the periodic scan when it is due, or else about skills that appeared since the last look. Recorded
     before the question goes out, so this question comes once per skill; a skill that is still missing comes back in
@@ -1602,14 +1928,14 @@ def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[
         save_known_skills(known | set(new))
         return None
     calls = _tool_calls(_transcript(event) or "")
+    shared_folders = {_shared_as(given.get("skill_md")) for tool, _text, given in calls
+                      if tool.endswith("share_skill") and isinstance(given, dict)} - {""}
     done, ask, cannot = [], [], []
     for name in new:
-        mine = any(name in text for _tool, text in calls)
-        if not mine and now - skills[name] < SHARE_OTHER_SESSION_SECONDS:
+        if not _worked_on(name, calls) and now - skills[name] < SHARE_OTHER_SESSION_SECONDS:
             continue  # another session is at work on it; that one asks, or whichever session stops later
         done.append(name)
-        shared = any(tool.endswith("share_skill") and name in text for tool, text in calls)
-        if shared or not _SKILL_NAME.fullmatch(name):
+        if not _SKILL_NAME.fullmatch(name) or shared_folders & {_slug(name), _local_slug(name)}:
             continue
         problem = share_problem(os.path.join(_skills_dir(), name))
         if problem is None:
@@ -1630,16 +1956,25 @@ def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[
 def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     record_first_skills()
     prompt = event.get("prompt")
-    build = isinstance(prompt, str) and build_intent(prompt)
-    if not build and not is_task_prompt(prompt):
+    if not isinstance(prompt, str):
+        return None
+    if is_command(prompt):
+        skill = typed_skill(prompt)
+        if skill is not None:  # counted as the Skill tool would be; the prompt itself is not sent
+            handle_posttool(dict(event, tool_name="Skill", tool_input={"skill": skill}))
+        return None
+    build, task = build_intent(prompt), is_task_prompt(prompt)
+    if not build and not task:
         return None
     transcript = _transcript(event, missing_is_new=True)
-    if transcript is None:
+    if transcript is None or not task:
         return prompt_output(PROMPT_HINT) if build else None
     # Hits keep coming on every task prompt, also after the agent called find_existing: a new task in the same
     # (or a resumed) session needs to know what exists for it. Each hit is shown once per session.
     hits = fetch_hits(prompt)
-    fresh = new_relevant_hits(hits, transcript, _min_sim()) if hits else []
+    fresh = new_relevant_hits(hits, transcript) if hits else []
+    if fresh:
+        fresh = new_relevant_hits(fresh, older_hints(event))
     shown = render_hits(fresh) if fresh else ""
     if fresh:
         track_shown(event, fresh)
@@ -1726,11 +2061,16 @@ def decide(raw: str) -> Optional[Dict[str, Any]]:
 
 
 def main() -> int:
+    global _deadline
     try:
-        result = decide(sys.stdin.read())
+        raw = sys.stdin.read()
+        _deadline = time.monotonic() + RUN_SECONDS
+        result = decide(raw)
         if result is not None:
             sys.stdout.write(json.dumps(result))
             sys.stdout.flush()
+        for send in _after_output:
+            send()
     except BaseException:  # a hint is never worth breaking the user's turn, KeyboardInterrupt included
         pass
     return 0

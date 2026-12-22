@@ -4,7 +4,8 @@ Every skill is a folder `skills/<name>/` with a `SKILL.md`, and has its eval in 
 A pull request that changes a skill runs the skill gate (`.skillgate/skillgate.py`):
 
 1. **Structure:** frontmatter with `name` (equal to the folder) and a `description` of 20 to 1024 characters.
-2. **Security:** no secrets, pipe-to-shell, destructive commands, hidden unicode or prompt-injection text.
+2. **Security:** no secrets, pipe-to-shell, destructive commands, hidden unicode or prompt-injection text, in any file
+   of the skill. A file under `skills/` that belongs to no skill fails.
 3. **Eval:** every case runs with the skill and without it. The skill passes at `min_pass` (default 80%) and only
    when it does better than no skill (`"allow_no_gain": true` turns that off, but only if the workflow allows it).
 

@@ -2,6 +2,19 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## After 0.2.0
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook, with the same `--url` and
+`--token-file`. It installs the new hook, updates the entries in `settings.json` and changes the `PostToolUse` matcher.
+Until then the old hook keeps working with the new server, and misses many uses of a hit. A new hook also works with a
+0.2.0 server.
+
+The server makes one new table, `agent_hooks`, when it first opens the database. Version 0.2.0 ignores it, so you can go
+back. What the administrator sees is in [Which hook each agent runs](../../guides/share-skills/#which-hook-each-agent-runs).
+
+With the [skill gate](../../guides/skill-gate/) in a skills repository: copy `skillgate.py` to `.skillgate/` there. Pull
+requests can then fail on files the old gate never read.
+
 ## From 0.1.0 to 0.2.0
 
 1. Back up the database. For example:

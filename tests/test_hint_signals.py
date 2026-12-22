@@ -29,6 +29,7 @@ README = {"repo": REPO, "kind": "doc", "path": "README.md", "name": "README", "w
 SKILL = {"repo": REPO, "kind": "skill", "path": "skills/pdf-invoices", "name": "pdf-invoices",
          "web_url": "https://git.example/acme/infra/src/branch/main/skills/pdf-invoices"}
 MCP = {"repo": "github.com/acme/jira-mcp", "kind": "mcp", "path": ".", "name": "@acme/jira-mcp", "web_url": None}
+SHARED_MCP = {"repo": "git.example/acme/shared", "kind": "mcp", "path": "mcps/jira", "name": "jira", "web_url": None}
 ROOT_SKILL = {"repo": "git.example/acme/kb", "kind": "skill", "path": ".", "name": "kb", "web_url": None}
 GITHUB_DOC = {"repo": "github.com/acme/handbook", "kind": "doc", "path": "docs/oncall.md", "name": "On call",
               "web_url": "https://github.com/acme/handbook/tree/main/docs/oncall.md"}
@@ -66,6 +67,30 @@ def used(hit, tool_name, tool_input, cwd=None):
     (ROOT_SKILL, "Skill", {"skill": "kb"}, None),
     (GITHUB_DOC, "WebFetch", {"url": "https://raw.githubusercontent.com/acme/handbook/main/docs/oncall.md"}, None),
     (GITHUB_DOC, "WebFetch", {"url": "https://github.com/acme/handbook/blob/main/docs/oncall.md#paging"}, None),
+    # Commonbook's own get_skill and get_mcp, whatever the server is called
+    (SKILL, "mcp__commonbook__get_skill", {"name": "pdf-invoices"}, None),
+    (SKILL, "mcp__our_catalogue__get_skill", {"name": " PDF-Invoices "}, None),
+    (SKILL, "mcp__plugin_acme_commonbook__get_skill", {"name": "pdf-invoices"}, None),
+    (SHARED_MCP, "mcp__commonbook__get_mcp", {"name": "jira"}, None),
+    (MCP, "mcp__plugin_acme_jira__search", {}, None),  # the same server, bundled with a plugin
+    # the other file tools
+    (TOOL, "Edit", {"file_path": "/home/user/repos/infra/scripts/sensor-get.sh", "old_string": "a", "new_string": "b"}, None),
+    (TOOL, "Write", {"file_path": "/home/user/repos/infra/scripts/sensor-get.sh", "content": "x"}, None),
+    (TOOL, "Grep", {"pattern": "x", "path": "scripts/sensor-get.sh"}, "/home/user/repos/infra"),
+    (TOOL, "Grep", {"pattern": "x", "path": "sensor-get.sh"}, "/home/user/repos/infra/scripts"),
+    (SKILL, "Glob", {"pattern": "**/*.py", "path": "/home/user/repos/infra/skills/pdf-invoices"}, None),
+    (SKILL, "Edit", {"file_path": "/home/user/.claude/skills/pdf-invoices/SKILL.md"}, None),
+    # after a cd in the same command
+    (TOOL, "Bash", {"command": "cd /w/infra && ./scripts/sensor-get.sh sensor.x"}, "/somewhere"),
+    (TOOL, "Bash", {"command": "cd /w/infra 2>/dev/null || exit 1; bash scripts/sensor-get.sh"}, None),
+    (TOOL, "Bash", {"command": "cd '/w/my repos/infra' && \\\n  bash scripts/sensor-get.sh"}, None),
+    (TOOL, "Bash", {"command": "cd infra; cd scripts\n./sensor-get.sh x"}, "/w"),
+    (TOOL, "Bash", {"command": "(cd /w/infra && scripts/sensor-get.sh)"}, "/w"),
+    (TOOL, "Bash", {"command": "ssh host-a 'cd /srv/infra && ./scripts/sensor-get.sh'"}, "/w"),
+    # a distinctive name in a folder for installed commands
+    (TOOL, "Bash", {"command": "/usr/local/bin/sensor-get.sh sensor.x"}, None),
+    (TOOL, "Bash", {"command": "~/.local/bin/sensor-get sensor.x | jq ."}, None),
+    (TOOL, "Bash", {"command": "$HOME/bin/sensor-get.sh"}, None),
 ])
 def test_tool_calls_that_use_a_hit(hit, tool, tool_input, cwd):
     assert used(hit, tool, tool_input, cwd)
@@ -105,9 +130,43 @@ def test_tool_calls_that_use_a_hit(hit, tool, tool_input, cwd):
     (TOOL, "Read", {"file_path": "/etc/hosts"}, None),
     (TOOL, "Bash", {"command": ""}, None),
     (TOOL, "Read", {}, None),
+    # get_skill and get_mcp for something else, of another kind, or by another tool
+    (SKILL, "mcp__commonbook__get_skill", {"name": "pdf"}, None),
+    (SKILL, "mcp__commonbook__get_mcp", {"name": "pdf-invoices"}, None),
+    (SKILL, "mcp__commonbook__forget_skill", {"name": "pdf-invoices"}, None),
+    (SHARED_MCP, "mcp__commonbook__get_skill", {"name": "jira"}, None),
+    (MCP, "mcp__plugin_acme_not_jira__search", {}, None),  # which part is the server's name is not certain
+    # text a file tool writes or looks for is not the file it works on
+    (TOOL, "Edit", {"file_path": "/w/notes.md", "old_string": "x", "new_string": "see /w/infra/scripts/sensor-get.sh"}, None),
+    (TOOL, "Write", {"file_path": "/w/notes.md", "content": TOOL["web_url"]}, None),
+    (TOOL, "Grep", {"pattern": "infra/scripts/sensor-get.sh", "path": "/w/other"}, None),
+    (TOOL, "Grep", {"pattern": "x", "path": "/w/infra/scripts"}, None),
+    (TOOL, "TodoWrite", {"todos": [{"content": "read /w/infra/scripts/sensor-get.sh"}]}, None),
+    (SKILL, "Write", {"file_path": "/home/user/.claude/skills/pdf-invoices/SKILL.md", "content": "a new one"}, None),
+    # a cd to somewhere else, one that may not hold, or one that is over
+    (TOOL, "Bash", {"command": "cd /w/other && ./scripts/sensor-get.sh"}, "/w/infra"),
+    (TOOL, "Bash", {"command": "cd $D && ./scripts/sensor-get.sh"}, "/w/infra"),
+    (TOOL, "Bash", {"command": "(cd /w/infra && ls); ./scripts/sensor-get.sh"}, "/w/other"),
+    (TOOL, "Bash", {"command": "cd /w/infra || ./scripts/sensor-get.sh"}, "/w/other"),
+    (TOOL, "Bash", {"command": "test -d x || cd /w/infra; ./scripts/sensor-get.sh"}, "/w/other"),
+    (TOOL, "Bash", {"command": "echo 'cd /w/infra; ls'; ./scripts/sensor-get.sh"}, "/w/other"),
+    (TOOL, "Bash", {"command": "cat > x <<'EOF'\ncd /w/infra\nEOF\n./scripts/sensor-get.sh"}, "/w/other"),
+    (TOOL, "Bash", {"command": "ls # cd /w/infra;\n./scripts/sensor-get.sh"}, "/w/other"),
+    # a full path outside the folders for installed commands, or a name every machine has
+    (TOOL, "Bash", {"command": "/w/other/scripts/sensor-get.sh"}, None),
+    (TOOL, "Bash", {"command": "/w/other/bin/sensor-get.sh"}, None),
+    (GENERIC_TOOL, "Bash", {"command": "/usr/local/bin/backup.sh"}, None),
 ])
 def test_tool_calls_that_do_not_use_a_hit(hit, tool, tool_input, cwd):
     assert not used(hit, tool, tool_input, cwd)
+
+
+def test_a_name_that_two_shown_hits_share_counts_for_neither():
+    other = {**SKILL, "repo": "git.example/acme/office", "web_url": None}
+    for tool, tool_input in (("mcp__commonbook__get_skill", {"name": "pdf-invoices"}), ("Skill", {"skill": "pdf-invoices"})):
+        assert hint.used_hits([rec(SKILL), rec(other)], tool, tool_input) == []
+    path = {"file_path": "/w/office/skills/pdf-invoices/SKILL.md"}
+    assert [r["repo"] for r in hint.used_hits([rec(other), rec(TOOL)], "Read", path)] == ["git.example/acme/office"]
 
 
 def test_generic_hyphenated_names_never_match_by_name():
@@ -283,7 +342,7 @@ HITS = [dict(TOOL, summary="Read a Home Assistant entity.", sim=0.7), dict(READM
 
 @pytest.fixture
 def server(tmp_path):
-    state = {"signal_status": 200, "signal_delay": 0.0, "redirect": None}
+    state = {"signal_status": 200, "signal_delay": 0.0, "redirect": None, "drip": None}
     seen = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -304,6 +363,14 @@ def server(tmp_path):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            if state["drip"] == self.path:
+                try:
+                    for i in range(len(data)):
+                        self.wfile.write(data[i:i + 1])
+                        time.sleep(0.5)
+                except OSError:
+                    pass
+                return
             self.wfile.write(data)
 
         def log_message(self, *args):
@@ -405,6 +472,58 @@ def test_a_slow_server_costs_at_most_the_signal_timeout(tmp_path, server):
     server["state"]["signal_delay"] = 4.0
     _, elapsed = run_hook(post_event("Read", {"file_path": "/home/user/repos/infra/scripts/sensor-get.sh"}), server["env"])
     assert elapsed < hint.SIGNAL_TIMEOUT + 1.5
+
+
+@pytest.mark.parametrize("prompt, count", [("/pdf-invoices for march", 1), ("/acme:pdf-invoices", 1), ("/pdf", 0),
+                                           ("/pdf-invoices/notes.md is broken, fix it", 0), ("use /pdf-invoices please now", 0)])
+def test_a_skill_typed_as_a_slash_command_is_a_use(tmp_path, server, prompt, count):
+    run_hook(prompt_event(tmp_path), server["env"])
+    run_hook(dict(prompt_event(tmp_path), prompt=prompt), server["env"])
+    uses = [s["body"] for s in signals(server["seen"]) if s["body"]["event"] == "used"]
+    assert [(u["via"], u["hits"][0]["path"]) for u in uses] == [("skill", "skills/pdf-invoices")] * count
+
+
+def test_a_built_in_command_is_not_a_use_of_a_skill_with_that_name():
+    review = {**SKILL, "path": "skills/review", "name": "review"}
+    assert hint.typed_skill("/review 12") is None and hint.typed_skill("/pdf-invoices") == "pdf-invoices"
+    assert used(review, "Skill", {"skill": "review"})  # the Skill tool runs the skill
+
+
+def test_parallel_tool_calls_do_not_lose_each_others_entries(tmp_path, server):
+    run_hook(prompt_event(tmp_path), server["env"])
+    server["state"]["signal_delay"] = 0.4  # both calls hold their own copy of the state during the request
+    calls = [post_event("Read", {"file_path": "/r/infra/scripts/sensor-get.sh"}), post_event("Skill", {"skill": "pdf-invoices"})]
+    for _ in range(3):
+        threads = [threading.Thread(target=run_hook, args=(c, server["env"])) for c in calls]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        records = json.loads((server["dir"] / (SESSION_ID + ".json")).read_text())["hits"]
+        assert [(r["sent"], r["tries"]) for r in records] == [(True, 1), (True, 1)]
+
+
+@pytest.mark.parametrize("path", ["/hint", "/signal"])
+def test_a_server_that_drips_its_answer_is_cut_off_and_the_hint_is_not_lost(tmp_path, server, path):
+    server["state"]["drip"] = path
+    out, elapsed = run_hook(prompt_event(tmp_path), server["env"])
+    assert elapsed < hint.RUN_SECONDS + 1
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert context == hint.TASK_HINT if path == "/hint" else "sensor-get.sh" in context
+
+
+def test_the_hint_is_printed_before_the_signal_is_sent(tmp_path, server):
+    server["state"]["signal_delay"] = 1.0
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COMMONBOOK_HINT")}
+    proc = subprocess.Popen([sys.executable, str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env={**env, **server["env"]})
+    proc.stdin.write(json.dumps(prompt_event(tmp_path)))
+    proc.stdin.close()
+    assert proc.stdout.read(1) == "{"
+    assert proc.poll() is None  # the hint is out while the signal is still on its way
+    assert "sensor-get.sh" in proc.stdout.read() and proc.wait(10) == 0
+    proc.stdout.close()
+    assert len(signals(server["seen"])) == 1
 
 
 def test_signals_can_be_switched_off_and_the_hints_stay(tmp_path, server):

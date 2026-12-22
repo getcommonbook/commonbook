@@ -65,6 +65,11 @@ class FakeStore:
                 self.signals.append(row + (via, h.get("seconds"), agent))
         return len(self.signals) - before
 
+    def record_hook_version(self, agent, hook):
+        if getattr(self, "fail_hook", False):
+            raise RuntimeError("db down")
+        self.hooks = {**getattr(self, "hooks", {}), agent: hook}
+
     def skills_named(self, names):
         if getattr(self, "fail_named", False):
             raise RuntimeError("db down")
@@ -717,6 +722,24 @@ def test_hint_returns_compact_hits_and_logs_as_hook():
     assert second["sim"] is None and second["summary"] == ""
     assert st.searches == [("beoordeel een melding", 2 * results.OVERFETCH, None)]
     assert st.logged[0]["agent"] == "alice:hook" and st.logged[0]["k"] == 2
+
+
+@pytest.mark.parametrize("sent, kept", [({"hook": "0123456789ab"}, {"alice": "0123456789ab"}), ({}, {"alice": None}),
+                                        ({"hook": "0123456789AB"}, {}), ({"hook": "x" * 5000}, {}), ({"hook": ["a"]}, {})])
+def test_hint_keeps_the_version_of_the_hook_that_asks(sent, kept):
+    st = FakeStore(hits=HINT_HITS)
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/hint", json={"intent": "x", **sent}, headers={"Authorization": f"Bearer {ALICE}"})
+        assert r.status_code == 200 and len(r.json()["hits"]) == 2  # whatever it says about itself
+    assert getattr(st, "hooks", {}) == kept
+
+
+def test_a_hook_version_that_cannot_be_stored_costs_no_hint():
+    st = FakeStore(hits=HINT_HITS)
+    st.fail_hook = True
+    with TestClient(_hint_app(st)) as client:
+        r = client.post("/hint", json={"intent": "x", "hook": "0123456789ab"}, headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 200 and len(r.json()["hits"]) == 2
 
 
 def test_hint_needs_the_token():

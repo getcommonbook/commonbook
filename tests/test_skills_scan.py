@@ -477,7 +477,8 @@ def server(tmp_path):
     cfg = tmp_path / "cfg"
     (cfg / "skills").mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMMONBOOK_", "CLAUDE_"))}
-    env.update(COMMONBOOK_HINT_CONFIG=str(config), CLAUDE_CONFIG_DIR=str(cfg), HOME=str(tmp_path / "home"))
+    env.update(COMMONBOOK_HINT_CONFIG=str(config), CLAUDE_CONFIG_DIR=str(cfg), HOME=str(tmp_path / "home"),
+               COMMONBOOK_HINT_STATE_DIR=str(tmp_path / "hook-state"))  # by default it is next to the script: the checkout
     yield {"state": state, "env": env, "cfg": cfg, "skills": cfg / "skills", "config": config, "port": httpd.server_port}
     httpd.shutdown()
 

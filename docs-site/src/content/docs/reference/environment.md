@@ -69,7 +69,7 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_HINT` | on | `0` switches the hook off, hints and signals both. It is the way to stop prompt text leaving the machine (see [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine)) |
 | `COMMONBOOK_HINT_CONFIG` | `~/.claude/commonbook/hint.json` | where the hook reads the hint URL and token file |
 | `COMMONBOOK_HINT_MIN_SIM` | `0.40` | the least similarity a hit needs to be shown |
-| `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp:/var/tmp:/dev/shm` | folders where new files never get a reminder |
+| `COMMONBOOK_HINT_TEMP_ROOTS` | `/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR` and the macOS ones (`/private/tmp`, `/private/var/tmp`, `/var/folders`, `/private/var/folders`) | folders where new files never get a reminder, separated by colons. What you set replaces the whole list |
 | `COMMONBOOK_HINT_SIGNALS` | on | `0` stops the reuse signals and the record of the hits shown; the hints stay |
 | `COMMONBOOK_HINT_SHARE` | on | `0` stops the questions about sharing skills, the periodic scan included (see [Sharing the skills you make](../../guides/claude-code/#sharing-the-skills-you-make)) |
 | `COMMONBOOK_HINT_SCAN_DAYS` | `7` | days between two periodic skills scans; `0` for none. The question about a new skill stays |

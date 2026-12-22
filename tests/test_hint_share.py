@@ -119,6 +119,34 @@ def test_no_question_after_share_skill_was_called(box):
     assert box.run() is None
 
 
+@pytest.mark.parametrize("command", ["ls /var/www/website", "ls web-tools tools-web my_web webs", "curl https://web.example/x",
+                                     "git add web"])
+def test_a_name_inside_another_word_is_not_that_skill(box, command):
+    box.run()
+    box.add("web")
+    box.calls(("Bash", {"command": command}))
+    assert box.run() is None  # left to the session that made it
+    box.calls(("Bash", {"command": "mkdir -p ~/.claude/skills/web"}))
+    assert "web" in box.run()
+
+
+def test_sharing_another_skill_does_not_count_as_sharing_this_one(box):
+    box.run()
+    box.add("log", age=3600)
+    box.calls(("mcp__commonbook__share_skill",
+               {"skill_md": "---\nname: catalog-sync\n---\nSee the log skill.", "files": {"a.md": "name: log"}}))
+    assert "log" in box.run()
+
+
+def test_a_skill_shared_under_the_name_in_its_frontmatter_is_not_asked_about(box):
+    box.run()
+    box.add("pdf-invoices", age=3600)
+    (box.skills / "pdf-invoices" / "SKILL.md").write_text(
+        "---\nname: \"PDF Invoices 2\"\ndescription: Does x for the tests here.\n---\n")
+    box.calls(("mcp__commonbook__share_skill", {"skill_md": "---\nname: PDF Invoices 2  # ours\n---"}))
+    assert box.run() is None
+
+
 @pytest.mark.parametrize("env", [{"COMMONBOOK_HINT_SHARE": "0"}, {"COMMONBOOK_HINT": "0"},
                                  {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, {"CI": "true"},
                                  {"CLAUDE_CODE_ENTRYPOINT": "claude-code-github-action"}, {"COMMONBOOK_HINT_CONFIG": "/nonexistent"}])

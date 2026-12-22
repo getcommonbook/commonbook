@@ -583,13 +583,18 @@ SCRIPT: str = r"""
     return token.admin === true ? "Active, administrator" : "Active";
   }
 
+  function hookState(hook) {
+    if (hook.current === true) { return "Up to date"; }
+    return hook.id ? "Another version than this server ships" : "An older version, which does not say which it is";
+  }
+
   function renderTokens(body, target) {
     acc.form.hidden = body.can_create !== true;
     if (body.database === false) {
       target.appendChild(make("p", "error", "The database is not reachable: only tokens from the environment are shown."));
     }
     var tokens = Array.isArray(body.tokens) ? body.tokens : [];
-    var t = table("Agent tokens", ["Name", "Defined in", "Created", "Last used", "State", "Action"]);
+    var t = table("Agent tokens", ["Name", "Defined in", "Created", "Last used", "Claude Code hook", "State", "Action"]);
     var active = 0;
     tokens.forEach(function (token) {
       if (!token || typeof token.name !== "string") { return; }
@@ -601,6 +606,8 @@ SCRIPT: str = r"""
       var created = timeCell(row, env ? null : token.created_at, "-");
       if (!env && token.created_by) { created.appendChild(document.createTextNode(" by " + String(token.created_by))); }
       timeCell(row, token.last_used_at, "Never");
+      var hook = cell(row, token.hook ? hookState(token.hook) + ", last seen " : "Not seen");
+      if (token.hook) { hook.appendChild(timeNode(token.hook.seen_at, "-")); }
       cell(row, tokenState(token));
       var action = cell(row, "");
       if (env) {

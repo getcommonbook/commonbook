@@ -26,7 +26,8 @@ def store():
 
     s = Store(DSN)
     with s.pool.connection() as c:
-        c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_tokens, "
+        c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_hooks, "
+                  "agent_tokens, "
                   "person_roles, people CASCADE")
         c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_totals, searches, events, "
                   "artifact_terms, "
@@ -351,6 +352,18 @@ def test_tokens_are_hashes_with_one_active_name(store):
     assert tokens[0]["last_used_at"].startswith("2033") and usage["alice"].startswith("2033")
     assert tokens[1]["revoked_by"] == "token alice"
     assert [e["action"] for e in store.audit()] == ["token_create", "token_revoke", "token_create"]
+
+
+def test_the_latest_hook_of_each_agent_is_kept(store):
+    assert store.hook_versions() == {}
+    store.record_hook_version("alice", "0123456789ab")
+    store.record_hook_version("bob", None)  # a hook from before it sent its version
+    first = store.hook_versions()
+    assert {a: s["hook"] for a, s in first.items()} == {"alice": "0123456789ab", "bob": None}
+    store.record_hook_version("alice", "ba9876543210")
+    later = store.hook_versions()
+    assert later["alice"]["hook"] == "ba9876543210" and later["alice"]["seen_at"] > first["alice"]["seen_at"]
+    assert later["bob"] == first["bob"]
 
 
 def test_review_settings_are_one_row_with_an_audit(store):
