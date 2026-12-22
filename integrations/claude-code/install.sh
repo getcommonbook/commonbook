@@ -149,7 +149,7 @@ DST_HOOKDIR="$CFG/commonbook/hooks"
 DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
 DST_SCAN="$DST_HOOKDIR/$SCAN_NAME"
 SETTINGS="$CFG/settings.json"
-SETTINGS_LOCAL="$CFG/settings.local.json"  # never written by an install, but entries may have been moved there by hand
+SETTINGS_LOCAL="$CFG/settings.local.json"  # entries may have been moved there by hand
 # Harmless when the file is gone: `python3 missing.py` exits with 2, which Claude Code takes as "block this prompt".
 HOOK_CMD="[ ! -r \"$DST_HOOK\" ] || python3 \"$DST_HOOK\""
 OLD_HOOK_CMD="python3 \"$DST_HOOK\""  # what installs before that registered
@@ -178,8 +178,12 @@ if [ "$DRY" -eq 1 ]; then PREFIX="would"; else PREFIX="did"; fi
 # jq definitions shared by install and uninstall.
 JQ_COMMON='def ours: ((.command? // "") | tostring | contains("commonbook_hint.py"));'
 
+# The events that have an entry of ours.
+JQ_EVENTS="$JQ_COMMON"'[.hooks | objects | to_entries[] | select(any(.value[]?; any(.hooks?[]?; ours))) | .key]'
+
+# $elsewhere: the events that need no entry here, because the other settings file has one.
 JQ_INSTALL="$JQ_COMMON"'
-def present(ev): any((.hooks[ev]? // [])[]?; any((.hooks? // [])[]?; ours));
+def present(ev): any($elsewhere[]; . == ev) or any((.hooks[ev]? // [])[]?; any((.hooks? // [])[]?; ours));
 def add(ev; entry): if present(ev) then . else .hooks[ev] = ((.hooks[ev]? // []) + [entry]) end;
 add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("PreToolUse"; {matcher: $pre, hooks: [{type: "command", command: $cmd, timeout: 5}]})
@@ -187,11 +191,11 @@ add("UserPromptSubmit"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 | add("Stop"; {hooks: [{type: "command", command: $cmd, timeout: 5}]})
 # Upgrade: the command of an older install becomes the current one, and an entry of ours (only our command in it) gets
 # the current matcher.
-| .hooks |= map_values(if type == "array" then map(
+| (.hooks | objects) |= map_values(if type == "array" then map(
     if ((.hooks? | type) == "array") then .hooks |= map(if (.command? == $old) then .command = $cmd else . end) else . end)
   else . end)
-| .hooks.PreToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $pre else . end)
-| .hooks.PostToolUse |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $post else . end)
+| (.hooks.PreToolUse | arrays) |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $pre else . end)
+| (.hooks.PostToolUse | arrays) |= map(if ((.hooks? // []) | length > 0 and all(.[]; ours)) then .matcher = $post else . end)
 '
 
 JQ_UNINSTALL="$JQ_COMMON"'
@@ -399,16 +403,6 @@ check_token_mode() { # $1 = token file path
   fi
 }
 
-# Whether the server this installer registered is the wanted one. The marker holds the JSON it was added with; older
-# installers left it empty, and then Claude Code is asked for the URL.
-mcp_is_current() { # $1 = wanted JSON
-  if [ -s "$MCP_MARKER" ]; then
-    [ "$(cat "$MCP_MARKER")" = "$1" ]
-  else
-    [[ "$(claude mcp get "$MCP_NAME" 2>/dev/null) " == *"$URL"[[:space:]]* ]]
-  fi
-}
-
 install_mcp() {
   [ -n "$URL" ] || return 0
   [ -r "$TOKEN_FILE" ] || { echo "error: token file not readable: $TOKEN_FILE" >&2; exit 1; }
@@ -444,7 +438,9 @@ install_mcp() {
       note_info "mcp: '$MCP_NAME' already registered, but not by this installer: left alone. See its URL with: claude mcp get $MCP_NAME"
       return
     fi
-    if mcp_is_current "$json"; then
+    # The marker holds the JSON the server was added with. Older installers left it empty: which token file that
+    # registration reads is not known then, so it is made again, once.
+    if [ "$(cat "$MCP_MARKER")" = "$json" ]; then
       note_info "mcp: '$MCP_NAME' already registered, skipped"
       return
     fi
@@ -453,7 +449,7 @@ install_mcp() {
       return
     fi
     if [ -n "${CLAUDECODE:-}" ]; then
-      echo "error: '$MCP_NAME' still points to the old server, and it cannot be changed inside a Claude Code session. Run this installer again from a normal terminal" >&2
+      echo "error: '$MCP_NAME' has to be registered again (with $URL and the token in $abs), and that cannot be done inside a Claude Code session. Run this installer again from a normal terminal" >&2
       exit 1
     fi
     claude mcp remove --scope user "$MCP_NAME" >/dev/null 2>&1 \
@@ -580,11 +576,22 @@ if [ "$UNINSTALL" -eq 1 ]; then
 else
   [ -z "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ] || check_token_mode "$TOKEN_FILE"
   check_settings "$SETTINGS"
+  check_settings "$SETTINGS_LOCAL"
   install_skill
   install_hook
   install_scan
   install_hint_config
-  if apply_settings "$SETTINGS" --arg cmd "$HOOK_CMD" --arg old "$OLD_HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER" "$JQ_INSTALL"; then
+  jq_args=(--arg cmd "$HOOK_CMD" --arg old "$OLD_HOOK_CMD" --arg pre "$PRE_MATCHER" --arg post "$POST_MATCHER")
+  moved="[]"
+  if settings_has_ours "$SETTINGS_LOCAL"; then
+    moved="$(jq -c "$JQ_EVENTS" "$SETTINGS_LOCAL")"
+    # Bring the entries that are there up to date, and add none.
+    if apply_settings "$SETTINGS_LOCAL" "${jq_args[@]}" --argjson elsewhere '["UserPromptSubmit","PreToolUse","PostToolUse","Stop"]' "$JQ_INSTALL"; then
+      note_change "settings: $PREFIX update the Commonbook hook entries in $SETTINGS_LOCAL"
+    fi
+    note_info "settings: $SETTINGS_LOCAL has Commonbook hook entries; none of those is added to $SETTINGS"
+  fi
+  if apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
   install_mcp

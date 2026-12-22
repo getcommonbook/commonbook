@@ -55,7 +55,10 @@ def used(hit, tool_name, tool_input, cwd=None):
     (TOOL, "Bash", {"command": "sensor-get sensor.outdoor_temp"}, None),  # installed without the extension
     (TOOL, "WebFetch", {"url": TOOL["web_url"], "prompt": "what does it do"}, None),
     (TOOL, "WebFetch", {"url": "https://git.example/acme/infra/raw/branch/dev/scripts/sensor-get.sh"}, None),
-    (TOOL, "mcp__gitea__get_file", {"url": "see https://git.example/acme/infra/src/commit/abc/scripts/sensor-get.sh."}, None),
+    # a tool of another MCP server that reads: the file it is pointed at
+    (TOOL, "mcp__gitea__get_file", {"url": "https://git.example/acme/infra/src/commit/abc/scripts/sensor-get.sh"}, None),
+    (TOOL, "mcp__files__readTextFile", {"path": "/home/user/repos/infra/scripts/sensor-get.sh"}, None),
+    (SKILL, "mcp__files__read_file", {"file_path": "~/.claude/skills/pdf-invoices/SKILL.md"}, None),
     (README, "Read", {"file_path": "/home/user/repos/infra/README.md"}, None),
     (SKILL, "Skill", {"skill": "pdf-invoices", "args": "invoice.pdf"}, None),
     (SKILL, "Skill", {"skill": "acme-plugin:PDF-Invoices"}, None),
@@ -143,6 +146,19 @@ def test_tool_calls_that_use_a_hit(hit, tool, tool_input, cwd):
     (TOOL, "Grep", {"pattern": "x", "path": "/w/infra/scripts"}, None),
     (TOOL, "TodoWrite", {"todos": [{"content": "read /w/infra/scripts/sensor-get.sh"}]}, None),
     (SKILL, "Write", {"file_path": "/home/user/.claude/skills/pdf-invoices/SKILL.md", "content": "a new one"}, None),
+    # a call that only mentions the hit: Commonbook's other tools, and text for another tool
+    (TOOL, "mcp__commonbook__report_outcome", {"intent": "read a sensor", "decision": "built", "artifact": TOOL["web_url"]}, None),
+    (TOOL, "mcp__commonbook__find_existing", {"intent": "something like " + TOOL["web_url"]}, None),
+    (SKILL, "mcp__commonbook__share_skill", {"skill_md": "see ~/.claude/skills/pdf-invoices/SKILL.md"}, None),
+    ({**MCP, "name": "commonbook"}, "mcp__commonbook__find_existing", {"intent": "read a sensor"}, None),
+    ({**MCP, "name": "commonbook"}, "mcp__commonbook__get_skill", {"name": "pdf-invoices"}, None),
+    (TOOL, "mcp__gitea__create_issue", {"title": "x", "body": "see " + TOOL["web_url"]}, None),
+    (TOOL, "mcp__links__add_bookmark", {"url": TOOL["web_url"]}, None),
+    (TOOL, "mcp__gitea__get_file", {"url": "not " + TOOL["web_url"]}, None),
+    (TOOL, "mcp__gitea__get_issues", {"query": TOOL["web_url"]}, None),
+    (TOOL, "mcp__files__read_file", {"path": "scripts/sensor-get.sh"}, "/w/infra"),  # the server's folder is not known
+    (TOOL, "WebFetch", {"url": "https://docs.example/", "prompt": "compare with " + TOOL["web_url"]}, None),
+    (TOOL, "Skill", {"skill": "review", "args": "/w/infra/scripts/sensor-get.sh"}, None),
     # a cd to somewhere else, one that may not hold, or one that is over
     (TOOL, "Bash", {"command": "cd /w/other && ./scripts/sensor-get.sh"}, "/w/infra"),
     (TOOL, "Bash", {"command": "cd $D && ./scripts/sensor-get.sh"}, "/w/infra"),

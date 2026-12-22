@@ -79,7 +79,8 @@ integrations/claude-code/install.sh --url https://commonbook.example.com/mcp --t
   that the token crosses the network in clear text.
 - It is safe to run twice, and a second run brings an older install up to date. Run it with another `--url` to move to
   another server: the hook and the MCP server both change. An MCP server called `commonbook` that you added yourself is
-  left alone, and the installer says so.
+  left alone, and the installer says so. Hook entries that you moved to `settings.local.json` stay there and are updated
+  there.
 - `--dry-run` shows what it would change.
 - `--uninstall` removes it again. It first takes its entries out of `settings.json` and `settings.local.json`, then
   deletes its files. When one of the two is not valid JSON, it stops with an error and removes nothing.
@@ -266,16 +267,20 @@ as `shown`. A later tool call counts as `used` only when it points at that hit w
 - a local path that holds the repository name and then the hit's path, such as `~/repos/infra/scripts/backup.sh`
   for `scripts/backup.sh` in `infra` (a clone), or `skills/<name>/` for a skill (an installed copy). A path after `cd` in
   the same command counts from that folder: `cd ~/repos/infra && ./scripts/backup.sh`;
-- the hit's URL, or the same file under another view or branch on the same forge (`blob`, `raw`, `src`);
+- the hit's URL, or the same file under another view or branch on the same forge (`blob`, `raw`, `src`), fetched with
+  WebFetch or used in a command;
+- for a tool of another MCP server: only when its name says that it reads (`read`, `get`, `fetch` or `download`), and
+  its `url`, `uri`, `path` or `file_path` is that URL or a full local path as above;
 - the skill's name in the Skill tool or typed as `/name`, or the MCP server in an `mcp__<server>__…` tool name;
 - the name of the skill or MCP server in Commonbook's own `get_skill` or `get_mcp`;
 - a distinctive script name run as a command, also with the full path of a folder such as `/usr/local/bin` or
   `~/.local/bin`: `sensor-get.sh` counts, `backup.sh` and `docker-entrypoint.sh` do not.
 
 A bare file name (`README.md`), the same path in another repository and the repository's own URL never count. For a file
-tool only the file or folder it works on counts, not the text it writes or looks for. When two hits of the session have the
-same name, that name counts for neither. A miss
-costs one uncounted use; a false match would make the numbers lie.
+tool only the file or folder it works on counts, not the text it writes or looks for. A call that only mentions a hit
+does not count either: a comment with its link, a `report_outcome` or another `find_existing`. When two hits of the
+session have the same name, that name counts for neither. A miss costs one uncounted use; a false match would make the
+numbers lie.
 
 ### What is stored
 

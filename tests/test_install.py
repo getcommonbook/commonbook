@@ -689,6 +689,43 @@ def test_uninstall_also_cleans_settings_local_json(env):
     assert json.loads(local.read_text()) == {"model": "opus"} and load(cfg) == {}
 
 
+def test_a_second_install_does_not_double_entries_in_settings_local_json(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    current = load(cfg)
+    old = json.loads(json.dumps(current))
+    old["hooks"]["PostToolUse"][0]["matcher"] = "Read"
+    old["hooks"]["Stop"][0]["hooks"][0]["command"] = f'python3 "{cfg}/commonbook/hooks/commonbook_hint.py"'
+    local = cfg / "settings.local.json"
+    local.write_text(json.dumps({"model": "opus", **old}))
+    (cfg / "settings.json").write_text("{}")
+    assert "settings.local.json" in run(env, "--dry-run").stdout
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    assert load(cfg) == {} and json.loads(local.read_text()) == {"model": "opus", **current}
+    assert "nothing to change" in run(env).stdout
+
+
+def test_an_install_adds_only_the_entries_that_neither_settings_file_has(env):
+    cfg = env["cfg"]
+    assert run(env).returncode == 0
+    s = load(cfg)
+    local = cfg / "settings.local.json"
+    local.write_text(json.dumps({"hooks": {"Stop": s["hooks"].pop("Stop")}}))
+    before = local.read_text()
+    del s["hooks"]["PreToolUse"]
+    (cfg / "settings.json").write_text(json.dumps(s))
+    assert run(env).returncode == 0
+    assert set(load(cfg)["hooks"]) == {"UserPromptSubmit", "PreToolUse", "PostToolUse"} and local.read_text() == before
+
+
+def test_an_install_stops_at_an_invalid_settings_local_json(env):
+    (env["cfg"] / "settings.local.json").write_text("{")
+    r = run(env)
+    assert r.returncode == 1 and "settings.local.json is not a JSON object" in r.stderr
+    assert [p.name for p in env["cfg"].iterdir()] == ["settings.local.json"]
+
+
 def test_uninstall_finds_its_entries_next_to_odd_ones(env):
     cfg = env["cfg"]
     assert run(env).returncode == 0
@@ -742,9 +779,15 @@ def test_an_install_from_before_the_marker_held_the_url(env):
     assert run(env, "--url", URL, *token).returncode == 0
     marker = env["cfg"] / "commonbook" / ".mcp-added-by-installer"
     marker.write_text("")
-    assert run(env, "--url", URL, *token).returncode == 0 and len(_adds(env)) == 1  # Claude Code names the same URL
-    assert run(env, "--url", URL + "2", *token).returncode == 0 and len(_adds(env)) == 3
-    assert json.loads(marker.read_text())["url"] == URL + "2" and SECRET not in marker.read_text()
+    other = env["token_file"].with_name("other-token")
+    shutil.copy(env["token_file"], other)
+    moved = ("--url", URL, "--token-file", str(other))  # the same URL: only the token file is another one
+    assert "would register 'commonbook' again" in run(env, *moved, "--dry-run").stdout
+    r = run({**env, "env": {**env["env"], "CLAUDECODE": "1"}}, *moved)
+    assert r.returncode == 1 and "from a normal terminal" in r.stderr and len(_adds(env)) == 1
+    assert run(env, *moved).returncode == 0 and len(_adds(env)) == 3
+    assert str(other) in env["stdin"].read_text() and SECRET not in marker.read_text()
+    assert run(env, *moved).returncode == 0 and len(_adds(env)) == 3  # and then nothing more
 
 
 def test_another_url_inside_a_claude_code_session_removes_nothing(env):

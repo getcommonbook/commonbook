@@ -7,7 +7,11 @@ description: What changes when you upgrade, and the one-time full reindex.
 ### Install the hook again
 
 Run `integrations/claude-code/install.sh` again on every machine with the hook, with the same `--url` and
-`--token-file`. It installs the new hook, updates the entries in `settings.json` and changes the `PostToolUse` matcher.
+`--token-file`. It installs the new hook, updates the entries in `settings.json` (or in `settings.local.json`, if you
+moved them there) and changes the `PostToolUse` matcher. Run it from a normal terminal: it registers the MCP server
+again, once, because older installs did not record which token file it uses, and that cannot be done inside a Claude
+Code session.
+
 Until then the old hook keeps working with the new server, and misses many uses of a hit. A new hook also works with a
 0.2.0 server. The `--bundle` check of the old hook does not know the new
 [character rules](../../reference/mcp/#path-and-character-rules).

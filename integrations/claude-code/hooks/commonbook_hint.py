@@ -872,6 +872,11 @@ _VIA = {"Read": "read", "Bash": "bash", "Skill": "skill", "WebFetch": "webfetch"
 # The file tools and where their path is. Their other text (what is written, what is searched for) is not looked at.
 _FILE_TOOLS = {"Read": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path",
                "NotebookEdit": "notebook_path", "Grep": "path", "Glob": "path"}
+# Commonbook's own MCP tools. Searching, sharing or reporting is not using: of these only the last two count.
+_OWN_TOOLS = frozenset("find_existing report_outcome compare_skills share_skill share_mcp get_skill get_mcp".split())
+# A tool of another MCP server that reads (a word in its name) uses the file or page that one of these arguments is.
+_READING = frozenset("read get fetch download".split())
+_READ_FROM = ("url", "uri", "path", "file_path")
 _TYPED_SKILL = re.compile(r"/([A-Za-z0-9][\w.:-]*)(?=\s|$)")
 # Claude Code's own commands: typing one of these does not run a skill of that name.
 _BUILT_IN_COMMANDS = frozenset(
@@ -1226,7 +1231,7 @@ def _mcp_refers_to(record: Dict[str, Any], tool_name: str) -> bool:
     """An ``mcp__<server>__<tool>`` call uses an MCP hit whose name or folder is that server. A server that came with a
     plugin is called ``plugin_<plugin>_<server>``; with more underscores than that, it is not certain where the
     server's name starts, and the call counts for nothing."""
-    if record["kind"] != "mcp" or not tool_name.startswith("mcp__"):
+    if record["kind"] != "mcp" or not tool_name.startswith("mcp__") or tool_name.rsplit("__", 1)[-1] in _OWN_TOOLS:
         return False
     server = tool_name[len("mcp__"):].split("__", 1)[0]
     parts = server.split("_")
@@ -1332,17 +1337,20 @@ def used_hits(records: List[Dict[str, Any]], tool_name: str, tool_input: Dict[st
         value = tool_input.get(_FILE_TOOLS[tool_name])
         if isinstance(value, str) and value:
             paths = [_local_segments(os.path.join(".", os.path.expanduser(value)), cwd) or []]
-    elif tool_name in _VIA or tool_name.startswith("mcp__"):
-        texts: List[str] = []
-        _strings(tool_input, texts)
-        text = "\n".join(texts)[:USE_SCAN_CHARS]
-        urls = [u.rstrip(".,;:!?") for u in _URL_IN_TEXT.findall(text)]
-        words = [w for w in _WORD_SPLIT.split(_HOME_VAR.sub("~", _URL_IN_TEXT.sub(" ", text))) if w]
-        if tool_name == "Bash":
-            commands = words
-            words = [w for w in words if w[0] in "/~"]
-            paths = _paths_in_command(str(tool_input.get("command") or "")[:USE_SCAN_CHARS], cwd)
-        paths += [segments for segments in (_local_segments(w, cwd) for w in words) if segments]
+    elif tool_name == "Bash":
+        command = str(tool_input.get("command") or "")[:USE_SCAN_CHARS]
+        urls = [u.rstrip(".,;:!?") for u in _URL_IN_TEXT.findall(command)]
+        commands = [w for w in _WORD_SPLIT.split(_HOME_VAR.sub("~", _URL_IN_TEXT.sub(" ", command))) if w]
+        paths = _paths_in_command(command, cwd)
+        paths += [segments for segments in (_local_segments(w, cwd) for w in commands if w[0] in "/~") if segments]
+    elif tool_name == "WebFetch":
+        urls = [str(tool_input.get("url") or "").strip()]
+    elif tool_name.startswith("mcp__") and _READING & {
+            w.lower() for w in re.findall(r"[A-Z]?[a-z]+", tool_name.rsplit("__", 1)[-1])}:
+        # The whole argument, never text that mentions the hit; a relative path starts from a folder not known here.
+        values = [v.strip() for v in map(tool_input.get, _READ_FROM) if isinstance(v, str)]
+        urls = [v for v in values if _URL_IN_TEXT.fullmatch(v)]
+        paths = [_local_segments(v, None) or [] for v in values if v[:1] in ("/", "~")]
     skill = tool_input.get("skill") if tool_name == "Skill" else None
     exact = [any(_url_refers_to(r, u) for u in urls) or any(_path_refers_to(r, p) for p in paths) for r in records]
     named = [_command_refers_to(r, commands) or _skill_refers_to(r, skill) or _mcp_refers_to(r, tool_name)
