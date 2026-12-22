@@ -53,7 +53,8 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   `SKILL.md`, a README or a script header ends up in search results. Index repositories and organisations you trust,
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
 - **The skill gate is a lint, not a security boundary.** `skill-gate` checks that a skill is findable and well formed.
-  It does not stop a determined author, and it does not scan skills for malicious content.
+  Its security check looks for known patterns, so it does not stop a determined author. A person still has to read the
+  pull request.
 
 ## What the Claude Code hook sends
 

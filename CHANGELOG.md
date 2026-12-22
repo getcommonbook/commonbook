@@ -18,8 +18,9 @@ again if you use the skill gate. The first sync reads every repository again, on
   `@modelcontextprotocol/server` or with a dependency such as `mcp (>=1.2,<2)`.
 - `commonbook-search` shows copies as one result.
 - The retrieval eval scores what agents get, so `commonbook_eval_score` can drop without a change in the search. Check
-  a `--min-recall5` gate or an alert on it. If you set `COMMONBOOK_FIND_MIN_SIM`, set it for the sync service too. In
-  the JSON report `below_threshold` is now `hidden_by_hook`.
+  a `--min-recall5` gate or an alert on it. In the JSON report `below_threshold` is now `hidden_by_hook`.
+- `compose.yaml` passes `COMMONBOOK_FIND_MIN_SIM` to the server and the sync. It reached neither before. With a compose
+  file of your own, set it for both.
 
 ### Claude Code hook
 
@@ -29,7 +30,8 @@ again if you use the skill gate. The first sync reads every repository again, on
   sends its version for this (12 characters, a hash of its own file). New table: `agent_hooks`.
 - Slash commands, notifications, short build prompts and `~~~` code blocks no longer leave the machine. The docs promised
   this already.
-- A slow server holds a prompt for at most the promised time, and the hint is no longer lost.
+- A server that answers slowly no longer costs you the hint. The hook waits at most 2 seconds for it, and stops after
+  4 seconds in all.
 - No more reminders for files in the temporary folders of macOS, or for files that only sit under `~/tools` or `~/bin`.
 - The uninstaller cleans the settings before it removes files, stops at invalid JSON, and also reads
   `settings.local.json`. A missing hook file no longer blocks prompts. Installing with another `--url` moves the MCP
@@ -54,8 +56,8 @@ again if you use the skill gate. The first sync reads every repository again, on
 - With the database down, members of the portal and agents with a token from the admin page get 503 with `Retry-After`.
   Members ended up in a sign-in loop and were locked out for ten minutes; agents got a 401. Alerts on those codes need
   a look. `/metrics` and `/hint` answer 503 when a query fails.
-- A source that cannot be listed no longer stops the sync for the others, and its repositories stay in the index. A
-  damaged `state.json` or cached clone repairs itself.
+- A source that cannot be listed no longer stops the sync for the others, and its repositories stay in search. A
+  damaged or missing `state.json` and a damaged cached clone repair themselves.
 - Old searches and signals are deleted after a failed sync cycle too.
 - The sync changes the database schema only when something is missing, and waits at most 3 seconds for a lock.
 - The AI review and the identity provider have one time limit for the whole answer.

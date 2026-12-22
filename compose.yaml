@@ -30,6 +30,8 @@ x-commonbook: &commonbook
     ORT_DISABLE_TELEMETRY: "1"
     HF_HUB_DISABLE_TELEMETRY: "1"
     DO_NOT_TRACK: "1"
+    # The least similarity a hit needs, for find_existing and for the retrieval eval of the sync; empty means 0.40.
+    COMMONBOOK_FIND_MIN_SIM: ${COMMONBOOK_FIND_MIN_SIM:-}
   volumes:
     - models:/models
   depends_on:
