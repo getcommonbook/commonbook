@@ -19,6 +19,14 @@ The server makes the column `searches.held` and the table `search_held_totals` w
 0.3.0 ignores both, so you can go back. Held hints that 0.3.0 deletes after the retention are not added to
 `commonbook_hints_held_total`.
 
+### Install the hook once more
+
+Install the hook again on every machine that has it, [as for 0.3.0](#install-the-hook-again). Its skills scan then also says
+whether a local skill [differs from the shared version](../../guides/claude-code/#does-my-copy-differ-from-the-shared-version).
+
+The order does not matter. An old hook works with the new server as it did. A new hook with a 0.3.0 server says
+nothing about differences.
+
 ## From 0.2.0 to 0.3.0
 
 1. Back up the database. For example:

@@ -16,7 +16,8 @@ One stdlib-only script (Python 3.9+) for four hook events, dispatched on ``hook_
   used (see "Reuse signals").
 - Stop: when the user's skills folder holds a skill that was not there before, tell the agent to ask the user
   whether it may be shared through Commonbook; and every SCAN_DAYS days, tell it to run the skills scan
-  (commonbook_skills.py) and ask which of the missing skills may be shared (see "Sharing skills").
+  (commonbook_skills.py) and ask which of the missing skills may be shared, and what to do with a local copy that
+  differs from the shared version (see "Sharing skills").
 
 On a prompt the hook also asks the Commonbook server itself (POST /hint, at most HINT_TIMEOUT seconds) and
 puts the closest existing tools, skills, scripts and docs into the agent's context, so the agent knows what
@@ -114,10 +115,12 @@ SCAN_HINT = (
     SHARE_MARKER + " The periodic skills scan is due (every {days:g} days). If share_skill (commonbook MCP server) is"
     " not among your tools, not even as a deferred one, do nothing and do not mention it. Otherwise run"
     " `{command}`: it sends the name and description of the user's local skills, without the ones they chose to skip,"
-    " to their Commonbook server and prints which are missing there. When none is new or similar, say nothing about it."
-    " Otherwise end your answer, in the user's language, with the missing skills by name (group a long list; a skill"
-    " marked [cannot be shared: ...] gets its reason in a few words and is not offered) and ask"
-    " which may be shared, which to never ask about again, and which to leave for the next scan. {after}"
+    " to their Commonbook server and prints which are missing there and which differ from the shared version. When none is new or similar and none"
+    " is listed under \"Differs from the shared version\", say nothing about it. Otherwise end your answer, in the user's"
+    " language, with what there is to decide. For a skill that differs, do what the scan says under that heading. The"
+    " missing skills go by name (group a long list; a skill marked [cannot be shared: ...] gets its reason in a few words"
+    " and is not offered): ask which may be shared, which to never ask about again, and which to leave for the next scan."
+    " {after}"
 )
 AFTER_ANSWER = (
     "Do not call share_skill now. For each skill they want to share: run `{command} --bundle NAME`, which prints its"

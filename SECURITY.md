@@ -75,7 +75,9 @@ outside that shape. Locally the hook keeps the hits it showed per session in `~/
 600, at most 20 hits, deleted after 24 hours); those are the same names, paths and links the agent already saw.
 `COMMONBOOK_HINT_SIGNALS=0` turns the signals and that record off. Every 7 days the hook has the agent run the skills
 scan, which sends the name, description and folder name of the local skills to `POST /skills/compare`, except those on
-the user's skip list; `COMMONBOOK_HINT_SCAN_DAYS=0` stops it. No skill's text is sent without the user's yes. More in the docs:
+the user's skip list; `COMMONBOOK_HINT_SCAN_DAYS=0` stops it. The server answers
+with digests of the shared skills of the same name, and the scan compares the local files with them on the machine itself.
+It never changes a skill. No skill's text is sent without the user's yes. More in the docs:
 `docs-site/src/content/docs/guides/claude-code.md`, section "What leaves your machine".
 
 ## Image scanning in CI

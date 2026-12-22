@@ -71,6 +71,9 @@ Any other field is refused, so the content of a skill cannot be sent along. It r
 not in the index, a similar skill is in the index (with its name, similarity and link), and a skill of this name is
 in the index (with its link). The server stores no text of the call.
 
+It compares names, not texts, so it does not say whether a local copy differs from the shared skill. For that, fetch the
+skill with [`get_skill`](#get_skill) and compare the files.
+
 Unlike the [scan script](../../guides/claude-code/#which-of-my-skills-are-not-in-commonbook-yet), the agent decides
 what it sends: there is no `--dry-run`. The tool description tells the agent to show the user the names and descriptions
 first, to wait for their OK, and to leave out what the user does not want compared.
@@ -565,7 +568,22 @@ data, `similar_min_sim` is the threshold the server used, and `skills` has one e
 | `similar` | no skill of that name, but the closest indexed skill has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75) | that skill, with `sim` |
 | `new` | neither | `null` |
 
-`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`. The server stores no text of this request:
+`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`.
+
+An `indexed` skill also has `shared` when `get_skill` gives the skill of that name. When several indexed skills have the name,
+`match` is then the one in the shared repository. `shared` has:
+
+| Field | Value |
+|---|---|
+| `same_description` | whether the description you sent is the one in the index; of a long one the first 400 characters count |
+| `files` | per path the git object id (SHA-1 or SHA-256 blob id) of each file `get_skill` gives, so a client can compare its own copy without sending it |
+| `problem` | in place of `files`: why there is nothing to compare with, such as a skill that is too large to give whole, or a forge that did not answer in time |
+
+The ids are read from the forge on each request, so a change counts as soon as it is approved. That takes two small calls to
+the forge per request. After a change the server also lists the shared skills again and reads the files it does not know
+yet. It spends at most about 6 seconds on this; the rest of the answer does not depend on it.
+
+The server stores no text of this request:
 no search is logged and no signal is written. It keeps a count per agent (`commonbook_skill_compare_requests_total`
 and `commonbook_skill_compare_skills_total` on `/metrics`, in memory, from zero at each start) and writes one log line
 with the agent name and the number of skills. One comparison runs at a time, because a request searches once per

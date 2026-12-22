@@ -51,6 +51,9 @@ refused and the agent starts again from the current version. A text file it leav
 Anyone who can propose a skill can propose a new version of any shared skill: the administrator decides. Until then
 agents get the current version. MCP server descriptions cannot be updated this way yet.
 
+Somebody who installed the skill earlier keeps their own copy. With the Claude Code hook, the next scan tells them that it
+[differs from the shared version](../claude-code/#does-my-copy-differ-from-the-shared-version), and they decide what to do.
+
 ## What Commonbook checks
 
 Before anything is stored, the server checks the proposal in this order. The first check that fails stops the call,

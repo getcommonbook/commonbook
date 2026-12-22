@@ -41,6 +41,10 @@ the body of a skill, not other files, not full paths. Run it with `--dry-run` fi
 sent. The server stores no text of that request: it keeps a count per agent and logs the agent name and the number
 of skills.
 
+For a skill of the same name in the shared skills, the server answers with a digest per file of the shared version. The scan
+compares your copy with those [on your machine](#does-my-copy-differ-from-the-shared-version). No text or digest of your
+files is sent.
+
 To see whether `share_skill` could take a skill, the skills scan and the `Stop` hook also read the other files of
 each skill folder on your machine. They send none of it. Files leave your machine only when the agent shares a
 skill, after you have seen every file and said yes.
@@ -146,7 +150,8 @@ A skill on your machine does not reach Commonbook by itself. The hook makes sure
   matter how the skill was made: the hook compares the folder names in `~/.claude/skills` with the ones it saw before.
   A new skill that no tool call of this session names is left to the session that made it for 15 minutes.
 - **Every 7 days** (`COMMONBOOK_HINT_SCAN_DAYS`), and the first time after the install, the agent runs the skills scan
-  below, lists the skills that are not in Commonbook, and asks which may be shared.
+  below, lists the skills that are not in Commonbook, and asks which may be shared. For a skill that
+  [differs from the shared version](#does-my-copy-differ-from-the-shared-version) it asks what to do.
 
 For each skill you can say:
 
@@ -280,6 +285,52 @@ characters is cut for the comparison, and the output says for which skills. `--j
 Nothing is uploaded or shared: the scan only reports. The body and the answer of the request are in
 [HTTP endpoints](../../reference/mcp/#http-endpoints).
 
+### Does my copy differ from the shared version
+
+The scan compares each local skill with the shared skill of the same name, and says one of these behind it:
+
+| The scan says | Meaning |
+|---|---|
+| `same as the shared version` | every file is the same |
+| `differs from the shared version` | a file has other text, is only in the shared version, or is only on your machine; the report names the files |
+| `not compared with the shared version` | with the reason, for example that the server could not read the shared skills in time |
+
+It says nothing when the skill of that name is in another repository than the shared one, when sharing is not set up, or when
+the server is older than this check. Skills carry no version, so the scan cannot say which of the two is newer.
+
+A name alone does not prove that your skill is a copy. The report says how sure it is: the two were the same in an earlier
+scan, some files are the same, the description is the same, or only the name is.
+
+The agent then shows you the lines that differ and asks what to do:
+
+| Your answer | What happens |
+|---|---|
+| Take the shared version | the agent writes the shared files over yours. **Your own changes are lost**, and text files that only you have are removed |
+| Propose mine | your copy goes to the administrator as [a new version](../share-skills/#a-new-version-of-a-shared-skill), after you have seen every file |
+| Leave it | nothing changes, and you are not asked again until your copy or the shared version changes |
+| No answer | nothing; it is in the next scan again |
+
+The hook and the scan never change a skill themselves. "Leave it" is this command, which sends nothing:
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --leave pdf-invoices   # after a scan that reported the difference
+```
+
+These do not count as a difference:
+
+- line endings (Windows or Unix);
+- hidden files and folders, `__pycache__`, `node_modules` and symlinks;
+- a local file that `share_skill` leaves out or refuses, such as an image. If the shared version has a file at that path, it
+  does count.
+
+With `--json` each skill has the field `shared`, or `null` when there was nothing to compare with. It holds `result` (`same`,
+`differs` or `unknown`), the paths in `changed`, `missing` (only in the shared version) and `extra` (only yours),
+`same_files` and `shared_files` (how many), `likeness` (`earlier`, `files`, `description` or `name`), `left`, `linked` (your skill
+folder is a symlink) and `problem`.
+
+With only the MCP connection there is no such check: ask the agent to fetch the skill with `get_skill` and compare it with
+yours.
+
 ## Was the hit used?
 
 Agents do not report their decisions reliably: on the reference install they made no `report_outcome` call in 180
@@ -310,6 +361,7 @@ numbers lie.
 |---|---|---|
 | Your machine: `~/.claude/commonbook/state/<session>.json` (mode 600, folder 700) | per hit shown in the session: repository, kind, path, name, link, when it was shown, whether it was reported | at most 20 hits per session, each for 24 hours; files older than 24 hours are deleted |
 | Your machine: `skills-known`, `skills-scanned` and `skills-scan-asked` in the same folder | the folder names of your skills, and when the last scan was done and asked for | until `install.sh --uninstall` |
+| Your machine: `skills-copies` in the same folder (mode 600) | per skill that has a shared version: its folder, whether the two were ever the same, and a hash of the difference last reported and of the one you chose to leave | until the skill folder is gone, or `install.sh --uninstall` |
 | Your machine: `~/.claude/commonbook/skills-skip.json` (mode 600) | the skills you never want to be asked about | until you take them off |
 | The server: `hint_signals` | `shown` or `used`, the token name, a 16-character sha256 prefix of the session id, repository, kind and path, and for `used` the tool family and the seconds since it was shown | `COMMONBOOK_SEARCH_RETENTION_DAYS` (default 30 days); pruned rows stay counted in `hint_signal_totals` |
 
