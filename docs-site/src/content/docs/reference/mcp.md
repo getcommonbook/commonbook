@@ -149,6 +149,7 @@ indexed under the name and description the administrator saw. A refusal says wha
   plain value. Write `description: >` then, and put the text on the next line, indented.
 - `name` and `description` are there once each and are text. A name such as `2024` needs quotes.
 - The name is at most 120 characters, and gives a folder name of 1 to 64 lower case letters, digits and single dashes.
+- The block is at most 8192 characters.
 - The description is at least 20 characters. The index keeps the first 400; `find_existing` shows 200 of them.
 
 The Claude Code hook has no YAML parser. It checks the dashes, the name and the length of the description; only the

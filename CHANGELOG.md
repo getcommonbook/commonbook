@@ -25,7 +25,11 @@ again if you use the skill gate. The first sync reads every repository again, on
 ### Claude Code hook
 
 - More real use of a hit is counted: `get_skill` and `get_mcp`, edits, a skill typed as `/name`, and a script run after
-  `cd` or by its full path.
+  `cd` or by its full path. Text that only mentions a hit no longer counts: a `report_outcome`, a comment with its link,
+  a WebFetch prompt. Expect fewer `used` signals from MCP tools.
+- Run `install.sh` from a normal terminal. It registers the MCP server again, once, so that a new `--token-file` takes
+  effect. Hook entries you moved to `settings.local.json` stay there and are updated; the installer stops when that file
+  is invalid JSON.
 - The admin page shows for each token which hook it last used, and whether that is the one this server ships. The hook
   sends its version for this (12 characters, a hash of its own file). New table: `agent_hooks`.
 - Slash commands, notifications, short build prompts and `~~~` code blocks no longer leave the machine. The docs promised
@@ -41,9 +45,10 @@ again if you use the skill gate. The first sync reads every repository again, on
 ### Sharing skills
 
 - `share_skill` and `share_mcp` refuse frontmatter that the index cannot read, and say what to change. Such a proposal
-  could be approved and then never show up in a search.
+  could be approved and then never show up in a search. The frontmatter of a proposal can be at most 8192 characters.
 - The check for private details also finds quoted names (`"api_key": "..."`), Google and npm keys, Slack webhooks, and
   addresses or home folders before a full stop.
+- One broken proposal or a very large pull request no longer hides the other proposals on the admin page.
 - More invisible characters are refused. The joiners that Persian and Hindi need, and those in emoji, are allowed.
 - A proposal that was changed on the forge stays in the list, with only a button to reject it. It used to disappear and
   keep its name taken. API: `unreadable` in `GET /admin/api/proposals`.
@@ -58,6 +63,7 @@ again if you use the skill gate. The first sync reads every repository again, on
   a look. `/metrics` and `/hint` answer 503 when a query fails.
 - A source that cannot be listed no longer stops the sync for the others, and its repositories stay in search. A
   damaged or missing `state.json` and a damaged cached clone repair themselves.
+- A file with odd YAML values no longer fails its whole repository.
 - Old searches and signals are deleted after a failed sync cycle too.
 - The sync changes the database schema only when something is missing, and waits at most 3 seconds for a lock.
 - The AI review and the identity provider have one time limit for the whole answer.
