@@ -125,6 +125,19 @@ def test_a_skill_at_the_top_of_a_repository_does_not_swallow_the_repository(tmp_
         ("skill", "."), ("tool", "scripts/run.sh"), ("doc", "docs/x.md"), ("skill", "skills/inner")}
 
 
+def test_a_folder_hides_its_files_exactly_when_its_skill_md_is_a_skill_entry(tmp_path):
+    # The indexer makes a skill of every regular file named SKILL.md it walks, frontmatter or not (_skill): a
+    # template docs/SKILL.md is a skill entry, so docs/ is a skill folder. One it does not walk or a symlink is not.
+    _w(tmp_path, "docs/SKILL.md", "# Template\n\nCopy this file to start a skill.\n")
+    _w(tmp_path, "docs/guide.md", "# Guide\n\nPart of the docs/ skill now.\n")
+    _w(tmp_path, "node_modules/x/SKILL.md", "---\nname: ignored\n---\n")
+    _w(tmp_path, "node_modules/x/docs/y.md", "# Y\n\nNever walked.\n")
+    _w(tmp_path, "guides/docs/z.md", "# Z\n\nA document.\n")
+    (tmp_path / "guides" / "docs" / "SKILL.md").symlink_to(tmp_path / "docs" / "SKILL.md")
+    arts = {(a.kind, a.path) for a in detect(tmp_path)}
+    assert arts == {("skill", "docs"), ("doc", "guides/docs/z.md")}
+
+
 def test_files_inside_an_mcp_server_folder_stay_entries_of_their_own(tmp_path):
     _w(tmp_path, "mcp/jira/package.json", json.dumps(
         {"name": "jira-mcp", "description": "Jira over MCP", "dependencies": {"@modelcontextprotocol/sdk": "1"}}))

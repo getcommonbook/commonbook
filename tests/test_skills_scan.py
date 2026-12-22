@@ -922,7 +922,8 @@ def test_share_limits_match_the_server():
     hook = scan_mod._hook()
     mirrored = {"SKILL_MD_MAX": hook.SHARE_SKILL_MD_MAX, "FILES_MAX": hook.SHARE_FILES_MAX,
                 "FILE_MAX": hook.SHARE_FILE_MAX, "TOTAL_MAX": hook.SHARE_TOTAL_MAX, "PATH_MAX": hook.SHARE_PATH_MAX,
-                "DEPTH_MAX": hook.SHARE_DEPTH_MAX, "DESCRIPTION_MIN": hook.SHARE_DESCRIPTION_MIN}
+                "DEPTH_MAX": hook.SHARE_DEPTH_MAX, "DESCRIPTION_MIN": hook.SHARE_DESCRIPTION_MIN,
+                "SLUG_MAX": hook.SHARE_SLUG_MAX}
     found = {}
     for name in mirrored:
         m = re.search(r"^{} = ([0-9* ]+?)\s*(?:#.*)?$".format(name), source, re.M)
@@ -952,7 +953,19 @@ FRONTMATTER_CASES = [
     "  ---  \nname: odd\ndescription: spaces around the dashes\n  ---\n",
     "---\r\nname: odd\r\ndescription: windows line ends are fine\r\n---\r\n",
     "",
+    # The name must give the folder name of the shared skill (share.slug): 1 to 64 letters, digits and dashes.
+    "---\nname: \u00e9\u00e8\u00ea\u00df\ndescription: only letters outside ASCII here\n---\n",
+    "---\nname: " + "a" * 70 + "\ndescription: a name of seventy letters here\n---\n",
+    "---\nname: " + "a" * 64 + "\ndescription: a name of sixty-four letters\n---\n",
+    "---\nname: --- !!! ---\ndescription: a name of signs and dashes\n---\n",
+    "---\nname: Water Garden 2\ndescription: spaces and capitals are fine\n---\n",
 ]
+
+
+def _server_gate(text):
+    """What propose() runs on the main text of a skill: frontmatter(), then slug() of its name."""
+    from commonbook.sources import share
+    return share.slug(share.frontmatter(text)["name"])
 
 
 @pytest.mark.parametrize("text", FRONTMATTER_CASES)
@@ -960,7 +973,7 @@ def test_the_hook_reads_the_frontmatter_exactly_as_share_skill_does(text):
     from commonbook.sources import share
     hook = scan_mod._hook()
     try:
-        share.frontmatter(text)
+        _server_gate(text)
         server = None
     except share.ShareError as exc:
         server = str(exc)
@@ -977,7 +990,7 @@ def test_the_frontmatter_cases_hold_both_outcomes():
     refused = 0
     for text in FRONTMATTER_CASES:
         try:
-            share.frontmatter(text)
+            _server_gate(text)
         except share.ShareError:
             refused += 1
     assert 4 <= refused <= len(FRONTMATTER_CASES) - 4
@@ -989,6 +1002,7 @@ def test_share_names_and_characters_match_the_server():
     assert hook.SHARE_MARKER_NAMES == share.MARKER_NAMES
     assert hook.SHARE_NESTED_MARKER_NAMES == share.NESTED_MARKER_NAMES
     assert hook._SHARE_HIDDEN.pattern == share._HIDDEN.pattern
+    assert hook._SHARE_SLUG_DROP.pattern == share._SLUG_DROP.pattern
 
 
 SKILL_TEXT = "---\nname: odd\ndescription: does odd things for the tests\n---\nbody\n"
@@ -1009,6 +1023,8 @@ ROUND_TRIP_POOL = [
     ("img/logo.png", b"\x89PNG\r\n\x1a\n\x00\x00"), ("latin.txt", b"caf\xe9\n"), ("bad name.png", b"\x00\x01"),
     ("a/b/c/d/e/deep.bin", b"\x00"), ("huge.bin", b"\x00" * (600 * 1024)), ("x/SKILL.md", b"\xff\xfe"),
     ("late.txt", b"x" * 9000 + b"\xff"),  # past the first bytes the hook looks at
+    ("late-nul.bin", b"x" * 9000 + b"\x00" * 300_000),  # binary past the first bytes, and over every size limit
+    ("late-bad.txt", b"x" * 300_000 + b"\xc3"),  # cut off in a character at its very end
 ]
 
 
