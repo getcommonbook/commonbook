@@ -69,6 +69,7 @@ function adminRoutes(extra: Record<string, Route> = {}, config: Record<string, b
   return {
     "GET /admin/api/config": () => ({ status: 200, body: config }),
     "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [PROPOSAL] } }),
+    "GET /admin/api/proposals/handled": () => ({ status: 200, body: { proposals: [] } }),
     "GET /admin/api/tokens": () => ({ status: 200, body: { can_create: true, database: true, tokens: [
       { name: "ci-bot", source: "database", created_at: "2026-12-01T08:00:00+00:00", last_used: null },
     ] } }),
@@ -577,4 +578,40 @@ describe("review a proposal with AI", () => {
     await poll();
     expect(button(d).parentElement!.querySelector(".error")!.textContent).toContain("the server was restarted");
   }, 10000);
+});
+
+describe("handled proposals", () => {
+  test("each shows its outcome, who decided and the AI review; a decision refreshes the list", async () => {
+    let items: unknown[] = [];
+    const { $, d } = page(adminRoutes({
+      "GET /admin/api/proposals/handled": () => ({ status: 200, body: { proposals: items } }),
+      ["POST /admin/api/proposals/" + PROPOSAL.id + "/reject"]: () => ({ status: 200, body: { ok: true } }),
+    }), "t");
+    await settle();
+    expect($("#handled").textContent).toBe("No proposal was approved or rejected yet.");
+    items = [
+      { id: 7, kind: "skill", name: "disk-report", outcome: "rejected", at: "2026-12-21T10:00:00Z", by: "Ada", review: { verdict: "doubt", summary: "Check <b>sudo</b>.", points: ["one point"] } },
+      { id: 5, kind: "mcp", name: "old-server", outcome: "approved", at: "2026-12-20T10:00:00Z", by: null, review: null },
+    ];
+    ([...d.querySelectorAll("article.proposal button")].find((b) => b.textContent === "Reject") as HTMLElement).click();
+    $("#confirm-yes").click();
+    await settle();
+    const [first, second] = [...d.querySelectorAll("details.handled")] as HTMLDetailsElement[];
+    expect(first.open).toBe(false);
+    expect(first.querySelector("summary")!.textContent).toContain("Rejected");
+    expect(first.querySelector("summary")!.textContent).toContain("21 Dec 2026, 10:00 UTC by Ada (id 7)");
+    expect(first.querySelector(".answer")!.textContent).toBe("AI reviewVerdict: doubtCheck <b>sudo</b>.one point");
+    expect(second.textContent).toContain("ApprovedMCP serverNo AI review");
+    expect(second.textContent).toContain("by whom is not recorded");
+  });
+
+  test("a list that cannot be read says so and leaves the proposals alone; signing out clears it", async () => {
+    const { $, d } = page(adminRoutes({ "GET /admin/api/proposals/handled": () => ({ status: 503, body: { error: "try again later" } }) }), "t");
+    await settle();
+    expect($("#handled").textContent).toBe("try again later");
+    expect(d.querySelectorAll("article.proposal").length).toBe(1);
+    $("#signout").click();
+    expect($("#handled-view").hidden).toBe(true);
+    expect($("#handled").textContent).toBe("");
+  });
 });

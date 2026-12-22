@@ -9,6 +9,9 @@
   thinking model with a large skill, so such proposals stayed without a review. The admin page shows next to the button
   that the AI is reading and for how long, and why a review failed.
 - Admin page: messages of a section stay in view while you scroll through it.
+- Admin page: **Handled proposals** lists the newest 50 that were approved or rejected, with the outcome, who decided and
+  the AI review. API: `GET /admin/api/proposals/handled`. The audit now records who approved or rejected a proposal
+  (new column `admin_audit.proposal`, added at start).
 
 ## 0.2.0 (2026-12-22)
 

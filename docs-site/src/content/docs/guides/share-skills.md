@@ -191,6 +191,11 @@ index, the skill: its scripts, documents and `README.md` files are not listed as
 (see [What it finds](../../start/how-it-works/#what-it-finds)). Rejecting closes the proposal and removes its branch.
 Nothing is sent back to the user.
 
+**Handled proposals** on the same page lists the newest 50 that were approved or rejected: the outcome, when, who
+decided and the AI review as it was. Who decided comes from the [audit trail](#audit-trail), so it is not known for a
+proposal handled before Commonbook recorded that, or on the forge itself. A review is only shown while `COMMONBOOK_SHARE_TOKEN` is the one
+it was signed with.
+
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
 open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
 or the bot account may not merge in that repository: see the setup below.

@@ -167,6 +167,12 @@ class FakeGitea:
                                           "base": {"ref": body["base"]},
                                           "html_url": f"https://git.example/acme/skills/pulls/{number}"}
                     return self._answer(201, fake.pulls[number])
+                if rest == "/pulls" and "state=closed" in query:
+                    asked = urllib.parse.parse_qs(query)
+                    size, page = int(asked["limit"][0]), int(asked["page"][0])
+                    closed = [p | {"head": p["head"] | {"label": p["head"]["ref"], "ref": f"refs/pull/{n}/head"}}
+                              for n, p in sorted(fake.pulls.items(), reverse=True) if p["state"] == "closed"]
+                    return self._answer(200, closed[(page - 1) * size:page * size])
                 if rest == "/pulls":
                     return self._answer(200, [p for p in fake.pulls.values() if p["state"] == "open"])
                 if rest.startswith("/branches/"):
@@ -190,13 +196,13 @@ class FakeGitea:
                         return self._answer(fake.merge_status, {})
                     if body.get("head_commit_id") != pull["head"]["sha"]:
                         return self._answer(409, {})
-                    pull.update(state="closed", merged=True)
+                    pull.update(state="closed", merged=True, merged_at="2026-12-20T10:00:00Z", closed_at="2026-12-20T10:00:00Z")
                     for (branch, f), content in list(fake.files.items()):
                         if branch == pull["head"]["ref"]:
                             fake.files[("main", f)] = content
                     return self._answer(200, {})
                 if self.command == "PATCH":
-                    pull.update(body)
+                    pull.update(body, **({"closed_at": "2026-12-21T10:00:00Z"} if body.get("state") == "closed" else {}))
                 return self._answer(200, pull)
 
             do_GET = do_POST = do_PATCH = do_DELETE = _handle
@@ -1507,3 +1513,54 @@ def test_a_proposal_gets_minutes_of_the_model_not_the_time_of_one_request():
 
     judge = review_mod.within(review_mod.Reviewer("https://x.example", "m"), review_mod.PROPOSAL_TIMEOUT)
     assert judge.timeout == review_mod.PROPOSAL_TIMEOUT >= 300
+
+
+# ---------- approved and rejected proposals, with the AI review ----------
+def test_handled_proposals_keep_their_review(gitea):
+    approved = share.propose(gitea.target, SKILL)
+    share.attach_review(gitea.target, 7, GOOD, approved["sha"])
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Pdf Tools"))
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Still Open"))
+    assert share.handled(gitea.target) == []
+    share.approve(gitea.target, 7, approved["sha"])
+    share.reject(gitea.target, 8)
+    assert share.handled(gitea.target) == [
+        {"id": 8, "kind": "skill", "name": "pdf-tools", "outcome": "rejected", "at": "2026-12-21T10:00:00Z", "review": None},
+        {"id": 7, "kind": "skill", "name": "water-garden", "outcome": "approved", "at": "2026-12-20T10:00:00Z", "review": GOOD}]
+    gitea.pulls[7]["body"] = gitea.pulls[7]["body"].replace("commonbook-review:", "commonbook-review:QUFB")  # not signed so
+    assert share.handled(gitea.target)[1]["review"] is None
+
+
+def test_other_closed_pull_requests_are_not_handled_proposals(gitea):
+    share.propose(gitea.target, SKILL)
+    share.reject(gitea.target, 7)
+    good = gitea.pulls[7]
+    gitea.pulls[8] = good | {"number": 8, "head": good["head"] | {"ref": "feature/x"}}
+    gitea.pulls[9] = good | {"number": 9, "head": good["head"] | {"repo": {"full_name": "mallory/skills"}}}
+    gitea.pulls[10] = good | {"number": 10, "head": good["head"] | {"repo": None}}
+    gitea.pulls[11] = good | {"number": 11, "base": {"ref": "other"}}
+    assert [p["id"] for p in share.handled(gitea.target)] == [7]
+
+
+def test_at_most_fifty_handled_proposals_are_read(gitea):
+    share.propose(gitea.target, SKILL)
+    share.reject(gitea.target, 7)
+    gitea.pulls = {n: gitea.pulls[7] | {"number": n} for n in range(7, 80)}
+    gitea.calls.clear()
+    found = share.handled(gitea.target)
+    assert [p["id"] for p in found] == list(range(79, 29, -1))
+    assert len(gitea.calls) == 3  # the default branch and two pages
+
+
+def test_the_handled_list_is_for_administrators(gitea):
+    share.propose(gitea.target, SKILL)
+    with _admin_client(gitea) as client:
+        path = srv.ADMIN_API + "/handled"
+        assert client.get(path).status_code == 401 and client.get(path, headers=_as(BOB)).status_code == 403
+        assert client.get(path, headers=_as(ALICE)).json() == {"proposals": []}
+        assert client.post(f"{srv.ADMIN_API}/7/reject", headers=_as(ALICE), json={}).json() == {"ok": True}
+        r = client.get(path, headers=_as(ALICE))
+        assert r.headers["cache-control"] == "no-store"
+        assert [(p["name"], p["outcome"], p["by"]) for p in r.json()["proposals"]] == [("water-garden", "rejected", None)]
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json() == {"proposals": []}
+    assert srv.ADMIN_SESSION_PATHS.fullmatch(path)

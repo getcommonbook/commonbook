@@ -147,6 +147,13 @@ main:focus{outline:none}
 .proposal details.file>summary{cursor:pointer;margin-block-end:var(--s2)}
 .proposal details.file>summary h4{display:inline;margin:0;font-family:var(--mono)}
 .proposal ul{padding-inline-start:1.25rem}
+.handled{border-block-start:1px solid var(--line)}
+.handled>summary{cursor:pointer;padding-block:var(--s3)}
+.handled>summary h3{display:inline;font-size:var(--t-m);margin:0;overflow-wrap:anywhere}
+.handled>summary .facts{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block-start:var(--s2)}
+.handled .answer{padding-block-end:var(--s4);max-inline-size:44rem}
+.handled .answer h4{font-size:var(--t-m);font-family:var(--sans);margin-block:0 var(--s2)}
+.handled .answer ul{padding-inline-start:1.25rem}
 .actions{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-block:var(--s4) 0}
 td .actions{margin:0}
 dialog{border:0;border-radius:var(--r-card);padding:clamp(var(--s5),4vw,var(--s6));background:var(--surface);color:var(--ink);
@@ -209,6 +216,7 @@ dialog .actions{margin-block-start:var(--s5)}
   <nav class="adminnav" id="section-nav" aria-label="Sections of this page" hidden>
     <ul>
       <li><a href="#list-view">Proposals <span class="dotn sun" id="count-proposals" hidden></span></a></li>
+      <li><a href="#handled-view">Handled</a></li>
       <li id="nav-review" hidden><a href="#review-view">AI review</a></li>
       <li id="nav-tokens" hidden><a href="#tokens-view">Tokens <span class="dotn" id="count-tokens" hidden></span></a></li>
       <li id="nav-people" hidden><a href="#people-view">People <span class="dotn" id="count-people" hidden></span></a></li>
@@ -225,6 +233,11 @@ dialog .actions{margin-block-start:var(--s5)}
     <p id="empty" class="none" hidden>No proposals waiting. New ones appear here when an agent shares a skill or an MCP server.</p>
     <p id="list-error" class="error" role="alert" hidden></p>
     <div id="proposals"></div>
+  </section>
+  <section id="handled-view" class="section" aria-labelledby="handled-title" tabindex="-1" hidden>
+    <h2 id="handled-title"><!--icon:inbox-->Handled proposals</h2>
+    <p class="hint">The newest 50 proposals that were approved or rejected. Open one to read its AI review.</p>
+    <div id="handled"></div>
   </section>
 <!--ACCOUNTS_SECTIONS-->
 </main>
@@ -279,6 +292,8 @@ dialog .actions{margin-block-start:var(--s5)}
     empty: document.getElementById("empty"),
     listError: document.getElementById("list-error"),
     proposals: document.getElementById("proposals"),
+    handledView: document.getElementById("handled-view"),
+    handled: document.getElementById("handled"),
     dialog: document.getElementById("confirm-dialog"),
     dialogTitle: document.getElementById("confirm-title"),
     dialogText: document.getElementById("confirm-text"),
@@ -446,6 +461,7 @@ dialog .actions{margin-block-start:var(--s5)}
     el.listView.hidden = true;
     el.nav.hidden = true;
     clearAccounts();
+    clearHandled();
     el.proposals.textContent = "";
     el.bar.hidden = true;
     el.who.textContent = "";
@@ -462,6 +478,7 @@ dialog .actions{margin-block-start:var(--s5)}
   function showList(who) {
     el.signinView.hidden = true;
     el.listView.hidden = false;
+    el.handledView.hidden = false;
     el.nav.hidden = false;
     el.bar.hidden = false;
     // The header shows the name on a wide screen, the line under the heading on a narrow one; only one is displayed.
@@ -677,6 +694,7 @@ dialog .actions{margin-block-start:var(--s5)}
       if (result.status === 200 && result.body && result.body.ok === true) {
         card.remove();
         setStatus(spec.done(name), "ok");
+        loadHandled();
         updateEmpty();
         el.status.focus();
         return;
@@ -794,6 +812,60 @@ dialog .actions{margin-block-start:var(--s5)}
     setCount("proposals", n);
   }
 
+  // ----- handled proposals: what became of them, and the AI review as it was -----
+  var handledSerial = 0;
+  function clearHandled() {
+    handledSerial++;
+    el.handledView.hidden = true;
+    el.handled.textContent = "";
+  }
+
+  function renderHandled(item) {
+    var name = String(item.name);
+    var review = item.review && typeof item.review === "object" ? item.review : null;
+    var box = make("details", "handled");
+    var summary = make("summary", "");
+    summary.appendChild(make("h3", "", name));
+    var facts = make("div", "facts");
+    var approved = item.outcome === "approved";
+    facts.appendChild(make("span", approved ? "chip ok" : "chip sun", approved ? "Approved" : "Rejected"));
+    facts.appendChild(make("span", "chip", item.kind === "mcp" ? "MCP server" : "Skill"));
+    facts.appendChild(make("span", review && review.verdict === "ok" ? "chip ok" : review ? "chip sun" : "chip line",
+      review ? "AI review: " + String(review.verdict) : "No AI review"));
+    var when = make("span", "hint");
+    when.appendChild(timeNode(item.at, "date unknown"));
+    when.appendChild(document.createTextNode((item.by ? " by " + String(item.by) : ", by whom is not recorded") +
+      " (id " + String(item.id) + ")"));
+    facts.appendChild(when);
+    summary.appendChild(facts);
+    box.appendChild(summary);
+    var answer = make("div", "answer");
+    renderReview(answer, review);
+    box.appendChild(answer);
+    return box;
+  }
+
+  function loadHandled() {
+    var serial = ++handledSerial;
+    function show(node) {
+      el.handled.textContent = "";
+      el.handled.removeAttribute("aria-busy");
+      if (node) { el.handled.appendChild(node); }
+    }
+    if (!el.handled.children.length) { el.handled.appendChild(make("p", "hint", "Loading...")); }
+    el.handled.setAttribute("aria-busy", "true");
+    request("GET", API + "/handled").then(function (result) {
+      if (serial !== handledSerial || handleAuth(result.status, result.body)) { return; }
+      if (result.status !== 200 || !result.body || !Array.isArray(result.body.proposals)) {
+        show(make("p", "error", errorText(result.status, result.body)));
+        return;
+      }
+      var items = result.body.proposals.filter(function (item) { return item && typeof item === "object"; });
+      show(items.length ? null : make("p", "none", "No proposal was approved or rejected yet."));
+      items.forEach(function (item) { el.handled.appendChild(renderHandled(item)); });
+    }, function (err) { if (serial === handledSerial) { show(make("p", "error", err.message)); } });
+  }
+
   function validFile(file) {
     return file && typeof file === "object" && typeof file.path === "string" && file.path !== "" &&
       typeof file.text === "string";
@@ -827,6 +899,7 @@ dialog .actions{margin-block-start:var(--s5)}
     setCount("proposals", null);
     setBusy(el.refresh, true);
     loadAccounts();
+    loadHandled();
     request("GET", API).then(function (result) {
       if (serial !== loadSerial) { return; }
       loaded();
@@ -872,6 +945,7 @@ dialog .actions{margin-block-start:var(--s5)}
     if (isBusy(el.signout)) { return; }
     loadSerial++;
     el.proposals.textContent = "";
+    clearHandled();
     clearAccounts();
     setStatus("", "");
     if (mode !== "oidc") {

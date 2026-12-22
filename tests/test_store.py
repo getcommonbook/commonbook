@@ -486,3 +486,20 @@ def test_guideline_confirmations_keep_the_first_time_per_version(store):
     assert store.forget_person(one, ALICE) is True  # removing the person on the admin page removes their confirmations
     assert store.confirmations_of(ISSUER, "u-1") == [] and len(store.confirmations()) == 2
     assert store.set_role(store.list_people()[0]["id"], "member", True, ALICE) is True  # the portal's role
+
+
+def test_who_handled_a_proposal(store):
+    uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
+    store.record_proposal("proposal_approve", 7, "water-garden", ALICE)
+    store.record_proposal("proposal_reject", 8, "pdf-tools", uma)
+    store.record_proposal("proposal_reject", 8, "pdf-tools", ALICE)
+    store.record_proposal("proposal_reject", 9, "old-tool", uma)
+    assert store.proposal_handlers([7, 8, 10]) == {(7, "water-garden"): "token alice", (8, "pdf-tools"): "token alice"}
+    assert store.proposal_handlers([9]) == {(9, "old-tool"): "Uma"}
+    assert store.proposal_handlers([]) == {}
+    assert [(e["action"], e["target"]) for e in store.audit()][:2] == [
+        ("proposal_reject", "proposal old-tool"), ("proposal_reject", "proposal pdf-tools")]
+    with store.pool.connection() as c:
+        c.execute("DELETE FROM people WHERE subject = 'u-9'")
+    assert store.proposal_handlers([9]) == {(9, "old-tool"): "a removed person"}
+    store.ensure_account_tables()  # once more on tables that have the column
