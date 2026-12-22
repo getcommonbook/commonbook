@@ -756,11 +756,18 @@ def shared(target: Target, kind: str, name: str) -> str:
         raise
 
 
+def _too_big(size: object) -> bool:
+    """Whether a file of `size` bytes (the size of a folder listing's entry, when there is one) is surely over
+    FILE_MAX characters: one character is at most 4 bytes of UTF-8."""
+    return isinstance(size, int) and not isinstance(size, bool) and size > FILE_MAX * 4
+
+
 def _folder_files(target: Target, folder: str) -> tuple[list[str], int]:
     """The paths of the plain files below `folder` on the default branch (relative to it, sorted), at most
     FILES_MAX + 1 of them and DEPTH_MAX deep, and how many entries were left out without a path: a file past
-    FILES_MAX + 1, a symlink or submodule (not text files), a folder at DEPTH_MAX parts (every file in it would be
-    too deep) and a folder past the listing limit. A folder that is not looked into counts once, whatever it holds."""
+    FILES_MAX + 1, a file over FILE_MAX by its listed size (never fetched), a symlink or submodule (not text files), a
+    folder at DEPTH_MAX parts (every file in it would be too deep) and a folder past the listing limit. A folder that
+    is not looked into counts once, whatever it holds."""
     paths: list[str] = []
     more = 0
     todo, listed = [""], 0
@@ -776,6 +783,8 @@ def _folder_files(target: Target, folder: str) -> tuple[list[str], int]:
             kind = entry.get("type")  # type: ignore[union-attr]
             if kind == "dir" and relative.count("/") < DEPTH_MAX - 1:
                 todo.append(relative)
+            elif kind == "file" and _too_big(entry.get("size")):  # type: ignore[union-attr]
+                more += 1  # never fetched: its answer could be over ANSWER_MAX
             elif kind == "file" and len(paths) < FILES_MAX + 1:
                 paths.append(relative)
             else:
@@ -809,9 +818,10 @@ def _servable(paths: list[str], main: str) -> tuple[list[str], int]:
 def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[str, str]], int]:
     """An approved shared skill (or MCP server) with its extra files: the SKILL.md (or MCP.md), the other text files
     of its folder as (path, text) sorted by path, and how many files or folders were left out. All texts together
-    stay within TOTAL_MAX characters and at most FILES_MAX extra files, each at most FILE_MAX. Left out and counted: what
-    _folder_files leaves out (symlinks, submodules, folders too deep or past the listing limit), a file at a path a
-    proposal could not have (_servable), one over FILE_MAX or the rest of the total, and one that is not UTF-8 text
+    stay within TOTAL_MAX characters and at most FILES_MAX extra files, each at most FILE_MAX. Left out and counted:
+    what _folder_files leaves out (symlinks, submodules, files over FILE_MAX by their listed size, folders too deep or
+    past the listing limit), a file at a path a proposal could not have (_servable), one over FILE_MAX or the rest of
+    the total, one whose answer is cut off at ANSWER_MAX or is not the JSON asked for, and one that is not UTF-8 text
     or holds a character check_text refuses."""
     folder, file, _ = SHARED[kind]
     name = slug(name)
@@ -823,7 +833,10 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
         extra: list[tuple[str, str]] = []
         budget = TOTAL_MAX - len(main)
         for path in paths:
-            text = _text_at(target, f"{folder}/{name}/{path}", None)
+            try:
+                text = _text_at(target, f"{folder}/{name}/{path}", None)
+            except ValueError:  # an answer cut off at ANSWER_MAX (a file too big, unlisted size) or not the JSON asked
+                text = None
             try:
                 check_text(path, text or "")
             except ShareError:

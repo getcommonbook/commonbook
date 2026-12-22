@@ -1275,6 +1275,8 @@ SHARE_TOTAL_MAX = 512 * 1024  # characters of SKILL.md and all extra files toget
 SHARE_PATH_MAX = 200  # characters of one relative path
 SHARE_DEPTH_MAX = 5  # path segments of one file, its own name included (a/b/c/d/e.md)
 SHARE_DESCRIPTION_MIN = 20  # characters of the frontmatter description, as share.py's frontmatter() reads it
+SHARE_SLUG_MAX = 64  # characters of the folder name share_skill makes of the name (share.py slug())
+_SHARE_SLUG_DROP = re.compile(r"[^a-z0-9]+")  # what slug() turns into one dash
 _SHARE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 # Names the indexer reads as an index entry of their own: no part of a path may have one, in any case, and no file
 # below the top may be a README.md (share.py MARKER_NAMES and NESTED_MARKER_NAMES).
@@ -1288,6 +1290,7 @@ _SHARE_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2
 SHARE_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
 SHARE_WALK_MAX = 1000  # folder entries looked at per skill, skipped ones included: the Stop hook has 5 seconds
 SHARE_SNIFF_BYTES = 8192  # first bytes of a file read to tell text from binary before its size is weighed
+SHARE_SCAN_MAX = 16 * 1024 * 1024  # bytes of a file over the size limit read (and dropped) to find a binary one
 _UTF8_MAX_BYTES = 4  # one character is at most 4 bytes of UTF-8
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _SAFE_PATH_CHAR = re.compile(r"[^A-Za-z0-9._/-]")
@@ -1320,10 +1323,45 @@ def _not_text(data: bytes, rel: str, whole: bool) -> None:
     raise NotText("{} is not UTF-8 text (binary files cannot be shared)".format(_shown_path(rel)), "not UTF-8 text")
 
 
+def _utf8_tail(data: bytes) -> Optional[bytes]:
+    """The bytes of a character cut off at the end of ``data`` (empty when none), or None when ``data`` is not UTF-8
+    apart from that."""
+    for drop in range(_UTF8_MAX_BYTES):
+        try:
+            data[:len(data) - drop].decode("utf-8")
+            return data[len(data) - drop:]
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _scan_rest(fd: int, rel: str, head: bytes) -> None:
+    """For a file over its size limit whose first bytes, ``head``, are text: read on from ``fd`` in blocks, keeping
+    none of them, up to SHARE_SCAN_MAX bytes in all, and raise NotText at the first NUL byte or bytes that are not
+    UTF-8 (a character cut off at the end of the file counts as not UTF-8). Returns when it finds neither: then the
+    file is text that is too long, or too long to tell."""
+    tail = _utf8_tail(head)
+    read = len(head)
+    while tail is not None and read < SHARE_SCAN_MAX:
+        block = os.read(fd, min(64 * 1024, SHARE_SCAN_MAX - read))
+        if not block:
+            if tail:
+                tail = None
+            break
+        read += len(block)
+        if b"\x00" in block:
+            raise NotText("{} is binary (binary files cannot be shared)".format(_shown_path(rel)), "binary")
+        tail = _utf8_tail(tail + block)
+    if tail is None:
+        raise NotText("{} is not UTF-8 text (binary files cannot be shared)".format(_shown_path(rel)),
+                      "not UTF-8 text")
+
+
 def _share_frontmatter(text: str, file: str = "SKILL.md") -> Dict[str, str]:
     """name and description from the frontmatter, read exactly as share.py's frontmatter() reads them (the server's
-    gate, not a YAML parser), with the same refusals as NotShareable. Keep it equal to that function:
-    tests/test_skills_scan.py compares the two on a set of texts."""
+    gate, not a YAML parser), then the name checked as its slug() does (it must give the shared folder's name), with
+    the same refusals as NotShareable. Keep it equal to those two functions: tests/test_skills_scan.py compares them
+    on a set of texts."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         raise NotShareable("{} must start with a frontmatter block (--- on the first line)".format(file))
@@ -1349,6 +1387,10 @@ def _share_frontmatter(text: str, file: str = "SKILL.md") -> Dict[str, str]:
     if len(description) < SHARE_DESCRIPTION_MIN:
         raise NotShareable("the frontmatter of {} needs a description of at least {} characters".format(
             file, SHARE_DESCRIPTION_MIN))
+    folder = _SHARE_SLUG_DROP.sub("-", name.strip().lower()).strip("-")  # share.py slug(): the shared folder's name
+    if not folder or len(folder) > SHARE_SLUG_MAX:
+        raise NotShareable("the skill name must give a folder name of 1 to {} letters, digits and dashes".format(
+            SHARE_SLUG_MAX))
     return {"name": name, "description": description}
 
 
@@ -1361,9 +1403,10 @@ def _shown_path(path: str) -> str:
 
 def _read_text(path: str, rel: str, limit: int, too_long: str) -> str:
     """The text of the regular file at ``path``, at most ``limit`` characters, read without following a symlink and
-    without blocking. Raises NotText when it is binary or not UTF-8 (told from its first SHARE_SNIFF_BYTES before
-    its size counts, so a large image is binary, not too long), and NotShareable when it is anything but a regular
-    file or is longer (then with ``too_long`` as the reason). Reads at most SHARE_SNIFF_BYTES plus ``limit``
+    without blocking. Raises NotText when it is binary or not UTF-8, and NotShareable when it is anything but a
+    regular file or is longer (then with ``too_long`` as the reason). A file over the limit is NotText when its first
+    SHARE_SNIFF_BYTES, or any later bytes up to SHARE_SCAN_MAX (read in blocks and dropped, _scan_rest), are not
+    text, so a large binary file is left out, not too long. Keeps at most SHARE_SNIFF_BYTES plus ``limit``
     characters' worth of bytes."""
     try:
         info = os.lstat(path)
@@ -1397,6 +1440,7 @@ def _read_text(path: str, rel: str, limit: int, too_long: str) -> str:
                     _not_text(b"".join(chunks), rel, whole=False)
                     want = max(cap + 1, SHARE_SNIFF_BYTES + 1)
                     if size > cap or os.fstat(fd).st_size > cap:
+                        _scan_rest(fd, rel, b"".join(chunks))  # a binary file is left out, not too long
                         raise NotShareable(too_long)
                     continue
                 break
@@ -1426,8 +1470,8 @@ def skill_bundle(folder: str) -> Dict[str, Any]:
     limit. Left out, never sent and listed in ``left_out`` with the path as _shown_path shows it: a hidden file or
     folder ("hidden", never read or walked), a SHARE_SKIP_DIRS name ("generated", never read or walked), and a file
     that is not text ("binary": it holds a NUL byte; "not UTF-8 text"), whatever its name, depth or size. The
-    frontmatter of SKILL.md must pass share_skill's gate (_share_frontmatter). Never reads more than SHARE_TOTAL_MAX
-    characters' worth of bytes (times four) of shared text plus SHARE_SNIFF_BYTES of each other file, and never
+    frontmatter of SKILL.md must pass share_skill's gate (_share_frontmatter). Keeps no more than SHARE_TOTAL_MAX
+    characters' worth of bytes (times four) of shared text, reads at most SHARE_SCAN_MAX of any other file, and never
     looks at more than SHARE_WALK_MAX entries."""
     try:
         if not stat.S_ISDIR(os.lstat(folder).st_mode):

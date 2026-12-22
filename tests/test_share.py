@@ -68,6 +68,7 @@ class FakeGitea:
         self.page_size = 50
         self.tree_page = 1000
         self.cut_recursive = False  # every recursive listing says "truncated", as when Gitea hits its own limit
+        self.no_sizes = False  # a folder listing without the size of each entry
         self.snapshots: dict[str, dict[str, tuple[str, str]]] = {}  # commit id -> {path: (content, type)}
         self.bases: dict[str, str] = {}  # branch -> the snapshot it was made from
         self.removed: set[tuple[str, str]] = set()  # (branch, path) of a snapshot file the branch deletes
@@ -97,10 +98,14 @@ class FakeGitea:
                                  if b == ref and f.startswith(file + "/")})
                 if not inside:
                     return self._answer(404, {})
-                return self._answer(200, [{"name": n, "path": f"{file}/{n}",
-                                           "type": fake.types.get((ref, f"{file}/{n}"),
-                                                                  "file" if (ref, f"{file}/{n}") in fake.files else "dir")}
-                                          for n in inside])
+                def entry(n):
+                    path = f"{file}/{n}"
+                    kind = fake.types.get((ref, path), "file" if (ref, path) in fake.files else "dir")
+                    raw = fake.files.get((ref, path))
+                    # Gitea's ContentsResponse: size in bytes, 0 for a folder; a listing holds no content
+                    size = len(base64.b64decode(raw)) if raw is not None else 0
+                    return {"name": n, "path": path, "type": kind, **({} if fake.no_sizes else {"size": size})}
+                return self._answer(200, [entry(n) for n in inside])
 
             def _tree(self, sha, asked):
                 view = fake.commit(sha)
@@ -1234,6 +1239,27 @@ def test_shared_files_leave_out_a_file_over_the_file_limit_and_count_it(gitea):
     _put(gitea, "main", "skills/water-garden/over.md", b"x" * (share.FILE_MAX + 1))
     main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
     assert [p for p, _ in extra] == ["fits.md"] and left_out == 1
+
+
+BIG = 2 * 1024 * 1024  # bytes: its contents answer (base64 in JSON) is far over ANSWER_MAX
+
+
+def test_a_file_too_big_by_its_listed_size_is_counted_and_never_fetched(gitea):
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    _put(gitea, "main", "skills/water-garden/big.md", b"x" * BIG)
+    _put(gitea, "main", "skills/water-garden/ok.md", b"ok\n")
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert main == SKILL and extra == [("ok.md", "ok\n")] and left_out == 1
+    assert not any(path.split("?")[0].endswith("/big.md") for _, path, _, _ in gitea.calls)
+
+
+def test_a_file_whose_answer_is_too_big_is_counted_when_the_listing_has_no_size(gitea):
+    gitea.no_sizes = True
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    _put(gitea, "main", "skills/water-garden/big.md", b"x" * BIG)
+    _put(gitea, "main", "skills/water-garden/ok.md", b"ok\n")
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert main == SKILL and extra == [("ok.md", "ok\n")] and left_out == 1
 
 
 def test_shared_files_count_symlinks_submodules_and_folders_too_deep(gitea):
