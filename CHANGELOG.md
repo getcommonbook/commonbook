@@ -31,7 +31,9 @@ the hook, to compare your skills with the shared ones. Fewer hints work without 
 - When several indexed skills have the same name, the comparison shows the one in the shared repository.
 - Files in `node_modules` can no longer be shared, and `get_skill` leaves them out. Reject a waiting proposal that has
   them.
-- `--skip` and `--bundle` refuse a name that fits two skills.
+- `--skip`, `--exclude` and `--bundle` look for the name of a skill first, and for the name of its folder only when no
+  skill has that name. `--exclude NAME` no longer also leaves out another skill whose folder has that name. A name that
+  still fits two skills is refused.
 
 ## 0.3.0 (2026-12-22)
 
