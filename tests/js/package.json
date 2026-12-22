@@ -7,6 +7,6 @@
     "license-checker-rseidelsohn": "5.0.1"
   },
   "dependencies": {
-    "jsdom": "26.1.0"
+    "jsdom": "31.3.0"
   }
 }
