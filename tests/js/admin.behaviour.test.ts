@@ -509,34 +509,72 @@ describe("AI review", () => {
 });
 
 describe("review a proposal with AI", () => {
-  test("the button gives a waiting proposal its review, bound to the commit shown", async () => {
-    const { $, d, calls } = page(adminRoutes({
-      ["POST /admin/api/proposals/" + PROPOSAL.id + "/review"]: () => ({ status: 200, body: { ok: true, review: { verdict: "doubt", summary: "Unclear.", points: ["<b>x</b>"] } } }),
-    }), "t");
+  const REVIEW = "/admin/api/proposals/" + PROPOSAL.id + "/review";
+  const answers = (body: () => unknown, post = { status: 202, body: { ok: true } as unknown }, proposal = { ...PROPOSAL, review: null } as object) =>
+    adminRoutes({
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [proposal] } }),
+      ["POST " + REVIEW]: () => post,
+      ["GET " + REVIEW + "?sha=" + SHA]: () => ({ status: 200, body: body() }),
+      ["GET " + REVIEW]: () => ({ status: 200, body: body() }),
+    });
+  const button = (d: Document) => [...d.querySelectorAll("article.proposal button")].find((b) => /AI/.test(b.textContent!)) as HTMLElement;
+  const poll = async () => { await new Promise((r) => setTimeout(r, 2100)); await settle(); };
+
+  test("a click shows at once, next to the button, that the AI is reading; the answer lands in the same place", async () => {
+    let state: unknown = { state: "running", seconds: 1 };
+    const { $, d, calls } = page(answers(() => state), "t");
     await settle();
-    const button = () => [...d.querySelectorAll("article.proposal button")].find((b) => /with AI/.test(b.textContent!)) as HTMLElement;
-    button().click();
+    const pre = d.querySelector("article.proposal pre");
+    expect(button(d).textContent).toBe("Review with AI");
+    button(d).focus();
+    button(d).click();
+    const box = button(d).parentElement!;
+    expect(button(d).textContent).toBe("AI is reading...");
+    expect(button(d).getAttribute("aria-disabled")).toBe("true");
+    expect(box.querySelector("progress")).not.toBeNull();
+    expect(box.textContent).toContain("The AI is reading this proposal 0:00");
+    expect(d.querySelector(".summary")!.textContent).toContain("AI is reading");
+    button(d).click();  // busy: ignored
     await settle();
-    const call = calls.find((c) => c.path.endsWith("/review") && c.method === "POST")!;
-    expect(JSON.parse(call.body!)).toEqual({ sha: PROPOSAL.sha });
-    const card = d.querySelector("article.proposal")!;
-    expect(card.textContent).toContain("AI review: doubt");
-    expect(card.textContent).toContain("<b>x</b>");
-    expect(button().textContent).toBe("Review again with AI");
-    expect(d.querySelectorAll("article.proposal").length).toBe(1);
+    const posts = calls.filter((c) => c.path === REVIEW && c.method === "POST");
+    expect(posts.map((c) => JSON.parse(c.body!))).toEqual([{ sha: PROPOSAL.sha }]);
+    await poll();
+    expect(d.querySelector("progress")).not.toBeNull();
+    state = { state: "done", review: { verdict: "doubt", summary: "Unclear.", points: ["<b>x</b>"] } };
+    await poll();
+    expect(d.querySelector("progress")).toBeNull();
+    expect(d.querySelector(".summary")!.textContent).toContain("AI review: doubt");
+    expect(button(d).parentElement!.textContent).toContain("<b>x</b>");
+    expect(button(d).textContent).toBe("Review again with AI");
+    expect(d.activeElement).toBe(button(d));
+    expect(d.querySelector("article.proposal pre")).toBe(pre);  // the text being read is left alone
     expect($("#status").textContent).toContain(": doubt.");
+  }, 10000);
+
+  test("a failure is told next to the button, which offers to try again", async () => {
+    const { d } = page(answers(() => ({ state: "failed", error: "the review endpoint did not answer in time" })), "t");
+    await settle();
+    button(d).click();
+    await settle();
+    await poll();
+    expect(button(d).parentElement!.querySelector(".error")!.textContent).toBe("The AI review failed: the review endpoint did not answer in time.");
+    expect(button(d).textContent).toBe("Try the AI review again");
+    expect(button(d).getAttribute("aria-disabled")).toBeNull();
+  }, 10000);
+
+  test("without a provider it says so at once", async () => {
+    const { d } = page(answers(() => ({}), { status: 409, body: { error: "the AI review is off; choose a provider first under AI review" } }), "t");
+    await settle();
+    button(d).click();
+    await settle();
+    expect(button(d).parentElement!.querySelector(".error")!.textContent).toContain("choose a provider first");
   });
 
-  test("without a provider it says so, and the button works again", async () => {
-    const { $, d } = page(adminRoutes({
-      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [{ ...PROPOSAL, review: null }] } }),
-      ["POST /admin/api/proposals/" + PROPOSAL.id + "/review"]: () => ({ status: 409, body: { error: "the AI review is off; choose a provider first under AI review" } }),
-    }), "t");
+  test("a review that runs is picked up again after a refresh of the page", async () => {
+    const { d } = page(answers(() => ({ state: "none" }), undefined, { ...PROPOSAL, review: null, review_state: { state: "running", seconds: 75 } }), "t");
     await settle();
-    const button = [...d.querySelectorAll("article.proposal button")].find((b) => b.textContent === "Review with AI") as HTMLElement;
-    button.click();
-    await settle();
-    expect($("#status").textContent).toContain("choose a provider first");
-    expect(button.getAttribute("aria-disabled")).toBeNull();
-  });
+    expect(d.querySelector(".elapsed")!.textContent).toBe("1:15");
+    await poll();
+    expect(button(d).parentElement!.querySelector(".error")!.textContent).toContain("the server was restarted");
+  }, 10000);
 });

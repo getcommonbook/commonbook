@@ -132,11 +132,12 @@ or that is about an older version of the text, is not shown. After you replace t
 The review is advice. The administrator decides, and an AI review can be wrong or be fooled by a skill that is written
 to steer it. The skill text goes to the review endpoint, so choose an endpoint you trust with it: a model that runs
 on your own network is the safest choice. If the review fails (the endpoint is down, or its answer is not usable), the
-proposal has no review and the page says "No AI review". The reason goes to the server log.
+proposal has no review and the page says "No AI review". The reason is shown there too, until the server restarts, and goes to the server log.
 
 **Review with AI** on a waiting proposal asks the model then and there: for a proposal made before the review was set
-up, or one whose review failed. **Review again with AI** replaces an earlier review. The page waits up to 45 seconds for
-the model and says what went wrong if it does not answer.
+up, or one whose review failed. **Review again with AI** replaces an earlier review. The model gets five
+minutes. The page shows that it is reading and for how long; you can go on or leave the page, the answer is kept. When it
+fails, the reason stands next to the button.
 
 ## How the administrator approves or rejects
 

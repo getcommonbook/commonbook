@@ -673,7 +673,8 @@ def test_admin_lists_approves_and_rejects(gitea, caplog):
         listed = client.get(srv.ADMIN_API, headers=_as(ALICE))
         assert listed.status_code == 200
         assert [(p["id"], p["name"]) for p in listed.json()["proposals"]] == [(7, "water-garden"), (8, "pdf-tools")]
-        assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "files", "created", "checks", "review"}
+        assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "files", "created", "checks", "review",
+                                                       "review_state"}
         assert listed.headers["cache-control"] == "no-store"
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 400
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": "x"}).status_code == 400
@@ -1400,8 +1401,31 @@ async def test_the_tool_schema_refuses_more_files_than_the_limit(gitea):
 GOOD = {"verdict": "doubt", "summary": "Unclear.", "points": ["no owner"]}
 
 
+class SlowReviewer(FakeReviewer):
+    """Answers only after finish is set, as a thinking model does with a large skill."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.started, self.finish = threading.Event(), threading.Event()
+
+    def review(self, skill_md, files=None):
+        self.started.set()
+        assert self.finish.wait(10)
+        return super().review(skill_md, files)
+
+
 def _review(client, token=ALICE, sha=f"{7:040x}", number=7):
     return client.post(f"{srv.ADMIN_API}/{number}/review", headers=_as(token), json={"sha": sha})
+
+
+def _review_state(client, sha=f"{7:040x}"):
+    r = client.get(f"{srv.ADMIN_API}/7/review", headers=_as(ALICE), params={"sha": sha})
+    assert r.status_code == 200
+    return r.json()
+
+
+def _waiting(client):
+    return client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]
 
 
 def test_an_administrator_lets_the_ai_judge_a_waiting_proposal(gitea, caplog):
@@ -1409,14 +1433,33 @@ def test_an_administrator_lets_the_ai_judge_a_waiting_proposal(gitea, caplog):
     share.propose(gitea.target, SKILL, files=FILES)
     reviewer = FakeReviewer(GOOD)
     with _admin_client(gitea, reviewer=reviewer) as client:
-        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"] is None
-        assert _review(client).json() == {"ok": True, "review": GOOD}
-        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"] == GOOD
+        assert _waiting(client)["review"] is None and _waiting(client)["review_state"] is None
+        assert _review_state(client) == {"state": "none"}
+        r = _review(client)
+        assert r.status_code == 202 and r.json() == {"ok": True}
+        assert _wait_for(lambda: _review_state(client) == {"state": "done", "review": GOOD})
+        assert _waiting(client)["review"] == GOOD
         reviewer.answer = GOOD | {"verdict": "ok"}  # once more: the new answer replaces the old one
-        assert _review(client).json()["review"]["verdict"] == "ok"
-        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"][0]["review"]["verdict"] == "ok"
+        assert _review(client).status_code == 202
+        assert _wait_for(lambda: _review_state(client).get("review", {}).get("verdict") == "ok")
+        assert _waiting(client)["review"]["verdict"] == "ok"
     assert reviewer.seen == [SKILL, SKILL] and dict(reviewer.seen_files[0]) == FILES
-    assert "admin=alice via=token review proposal=7" in caplog.text and "verdict=ok" in caplog.text
+    assert "admin=alice via=token review proposal=7" in caplog.text and "AI review of proposal 7: ok after" in caplog.text
+
+
+def test_a_review_that_takes_long_runs_on_while_the_page_asks(gitea):
+    share.propose(gitea.target, SKILL)
+    reviewer = SlowReviewer(GOOD)
+    with _admin_client(gitea, reviewer=reviewer) as client:
+        assert _review(client).status_code == 202  # answered while the model is still reading
+        assert reviewer.started.wait(5)
+        assert _review_state(client) == {"state": "running", "seconds": 0}
+        assert _waiting(client)["review_state"]["state"] == "running"  # also after a refresh of the page
+        assert _review_state(client, sha="e" * 40) == {"state": "none"}
+        assert _review(client).status_code == 202  # a second click joins the review that runs
+        reviewer.finish.set()
+        assert _wait_for(lambda: _review_state(client)["state"] == "done")
+    assert reviewer.seen == [SKILL]
 
 
 def test_a_review_on_request_is_refused_when_it_should_be(gitea):
@@ -1424,11 +1467,14 @@ def test_a_review_on_request_is_refused_when_it_should_be(gitea):
     reviewer = FakeReviewer(GOOD)
     with _admin_client(gitea, reviewer=reviewer) as client:
         assert client.post(f"{srv.ADMIN_API}/7/review", json={"sha": f"{7:040x}"}).status_code == 401
+        assert client.get(f"{srv.ADMIN_API}/7/review").status_code == 401
         assert _review(client, token=BOB).status_code == 403
+        assert client.get(f"{srv.ADMIN_API}/7/review", headers=_as(BOB)).status_code == 403
         assert client.post(f"{srv.ADMIN_API}/7/review", headers=_as(ALICE), json={}).status_code == 400
         changed = _review(client, sha="e" * 40)
         assert changed.status_code == 409 and "changed after you opened it" in changed.json()["error"]
         assert _review(client, number=99).status_code == 404
+        assert _review_state(client) == {"state": "none"}
     assert reviewer.seen == [] and "commonbook-review" not in gitea.pulls[7]["body"]
     with _admin_client(gitea) as client:
         off = _review(client)
@@ -1436,34 +1482,28 @@ def test_a_review_on_request_is_refused_when_it_should_be(gitea):
     assert srv.ADMIN_SESSION_PATHS.fullmatch(f"{srv.ADMIN_API}/7/review")
 
 
-def test_a_failed_review_on_request_says_why_and_can_be_tried_again(gitea):
+def test_a_failed_review_says_why_and_can_be_tried_again(gitea):
     from commonbook.review import ReviewError
 
     share.propose(gitea.target, SKILL)
     reviewer = FakeReviewer(GOOD, ReviewError("the review endpoint did not answer in time"))
     with _admin_client(gitea, reviewer=reviewer) as client:
-        r = _review(client)
-        assert r.status_code == 200 and r.json() == {"ok": False, "error": "the review endpoint did not answer in time"}
+        assert _review(client).status_code == 202
+        failed = {"state": "failed", "error": "the review endpoint did not answer in time"}
+        assert _wait_for(lambda: _review_state(client) == failed)
+        assert _waiting(client)["review_state"] == failed
         reviewer.error = None
-        assert _review(client).json()["ok"] is True
+        assert _review(client).status_code == 202
+        assert _wait_for(lambda: _review_state(client)["state"] == "done")
+        reviewer.error = RuntimeError("boom")  # a mistake of ours is not shown in full
+        _review(client)
+        assert _wait_for(lambda: _review_state(client)["state"] == "failed")
+        assert "boom" not in _review_state(client)["error"]
+        assert _waiting(client)["review"] == GOOD  # the earlier answer stays
 
 
-def test_one_review_on_request_at_a_time_per_proposal(gitea):
-    share.propose(gitea.target, SKILL)
-    started, finish = threading.Event(), threading.Event()
+def test_a_proposal_gets_minutes_of_the_model_not_the_time_of_one_request():
+    from commonbook import review as review_mod
 
-    class Slow(FakeReviewer):
-        def review(self, skill_md, files=None):
-            started.set()
-            assert finish.wait(5)
-            return super().review(skill_md, files)
-
-    with _admin_client(gitea, reviewer=Slow(GOOD)) as client:
-        first = {}
-        t = threading.Thread(target=lambda: first.update(_review(client).json()))
-        t.start()
-        assert started.wait(5)
-        second = _review(client)
-        finish.set()
-        t.join(5)
-    assert second.status_code == 409 and "already reading" in second.json()["error"] and first["ok"] is True
+    judge = review_mod.within(review_mod.Reviewer("https://x.example", "m"), review_mod.PROPOSAL_TIMEOUT)
+    assert judge.timeout == review_mod.PROPOSAL_TIMEOUT >= 300

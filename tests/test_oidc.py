@@ -879,9 +879,9 @@ def test_the_page_signs_out_only_on_the_not_an_administrator_answer():
     page = srv.admin_page_html()
     assert f'var NOT_ADMIN = "{srv.NOT_ADMIN_TOKEN}";' in page
     assert "if (status === 403 && body && body.error === NOT_ADMIN) {" in page
-    # 4 in admin_page (approve or reject, the AI review of a proposal, the review list, the session's end); 6 in accounts_page (every list through
+    # 5 in admin_page (approve or reject, starting and following an AI review, the review list, the session's end); 6 in accounts_page (every list through
     # fetchInto, revoking and creating a token, a change to a person, the CSV download, the AI review)
-    assert page.count("handleAuth(result.status, result.body)") == 10 and "handleAuth(result.status)" not in page
+    assert page.count("handleAuth(result.status, result.body)") == 11 and "handleAuth(result.status)" not in page
     assert "This account is not an administrator." not in page
 
 

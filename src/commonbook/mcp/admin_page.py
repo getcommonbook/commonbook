@@ -126,6 +126,12 @@ main{padding-block:var(--s2) var(--s8)}
 main:focus{outline:none}
 .status{min-block-size:1.6rem;margin:var(--s2) 0 var(--s3);overflow-wrap:anywhere}
 .status:empty{min-block-size:0;margin:0}
+/* a message of a section stays in view while the section is longer than the window */
+.section>.status:not(:empty){position:sticky;inset-block:0;z-index:1;background:var(--surface);padding-block:var(--s2)}
+.reviewing{margin-block:var(--s3);max-inline-size:34rem}
+.reviewing progress{display:block;inline-size:100%;block-size:.6rem;accent-color:var(--accent)}
+.reviewing p{margin-block:0 var(--s2)}
+.elapsed{font-variant-numeric:tabular-nums}
 .status.ok{color:var(--ok);font-weight:600}
 .status.bad,.error{color:var(--danger);font-weight:600;overflow-wrap:anywhere}
 .note{background:var(--sun);color:var(--ink);border-radius:var(--r-btn);padding:var(--s3) var(--s4);margin-block-end:var(--s5)}
@@ -544,8 +550,9 @@ dialog .actions{margin-block-start:var(--s5)}
   }
 
   // ----- proposals -----
-  function renderReview(card, review) {
+  function renderReview(card, review, waiting) {
     card.appendChild(make("h4", "", "AI review"));
+    if (waiting && !review) { return; }
     if (!review || typeof review !== "object") {
       card.appendChild(make("p", "none", "No AI review"));
       return;
@@ -573,8 +580,11 @@ dialog .actions{margin-block-start:var(--s5)}
     when.appendChild(document.createTextNode(" (id " + String(proposal.id) + ")"));
     line.appendChild(when);
     var verdict = proposal.review && typeof proposal.review === "object" ? String(proposal.review.verdict) : "";
-    line.appendChild(make("span", verdict === "ok" ? "chip ok" : verdict ? "chip sun" : "chip line",
-      verdict ? "AI review: " + verdict : "No AI review"));
+    var ai = proposal.review_state ? proposal.review_state.state : "";
+    line.appendChild(ai === "running" ? make("span", "chip line", "AI is reading") :
+      ai === "failed" && !verdict ? make("span", "chip sun", "AI review failed") :
+      make("span", verdict === "ok" ? "chip ok" : verdict ? "chip sun" : "chip line",
+        verdict ? "AI review: " + verdict : "No AI review"));
     var findings = stringList(proposal.checks).length;
     line.appendChild(make("span", findings ? "chip sun" : "chip line",
       findings === 1 ? "1 finding" : findings ? findings + " findings" : "No findings"));
@@ -592,10 +602,7 @@ dialog .actions{margin-block-start:var(--s5)}
     var isMcp = proposal.kind === "mcp";
     card.appendChild(summaryLine(proposal, isMcp));
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
-    renderReview(card, proposal.review);
-    var judge = actionButton(proposal.review ? "Review again with AI" : "Review with AI", "btn sm soft", name);
-    judge.addEventListener("click", function () { reviewProposal(judge, proposal, name, card); });
-    card.appendChild(judge);
+    card.appendChild(reviewBox(proposal, name, card));
 
     var file = isMcp ? "MCP.md" : "SKILL.md";
     card.appendChild(make("h4", "", file));
@@ -683,33 +690,102 @@ dialog .actions{margin-block-start:var(--s5)}
     });
   }
 
-  // The AI judges one proposal; the card is drawn again with the answer. The text goes to the provider only here, on
-  // a click. It may take a while, so the other buttons stay usable, and the card may be gone when the answer comes.
-  var REVIEW_MS = 55000;  // the server gives up on the model after 45 seconds
-  function reviewProposal(trigger, proposal, name, card) {
-    if (isBusy(trigger)) { return; }
-    var serial = loadSerial;
-    setBusy(trigger, true);
-    setStatus("The AI is reading " + name + ". This can take up to a minute.", "");
-    request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + "/review",
-            { sha: String(proposal.sha || "") }, REVIEW_MS).then(function (result) {
-      if (serial !== loadSerial || !card.isConnected || handleAuth(result.status, result.body)) { return; }
-      setBusy(trigger, false);
-      if (result.status === 200 && result.body && result.body.ok === true && result.body.review) {
-        proposal.review = result.body.review;
-        card.replaceWith(renderProposal(proposal));
-        setStatus("AI review of " + name + ": " + String(proposal.review.verdict) + ".", "ok");
-        el.status.focus();
-        return;
-      }
-      setStatus(errorText(result.status, result.body), "bad");
-      if (focusable(trigger)) { trigger.focus(); }
-    }, function (err) {
-      if (serial !== loadSerial || !card.isConnected) { return; }
-      setBusy(trigger, false);
-      setStatus(err.message, "bad");
-      if (focusable(trigger)) { trigger.focus(); }
-    });
+  // The AI review of one proposal: its answer, a button to ask for one, and while the AI reads how long it has been
+  // at it. All of it sits together, where the administrator clicks. The text goes to the provider only on a click.
+  var POLL_MS = 2000;
+  var POLL_MISSES = 5;  // answers that did not come before the page gives up asking
+  function reviewBox(proposal, name, card) {
+    var box = make("div", "");
+    var state = proposal.review_state && typeof proposal.review_state === "object" ? proposal.review_state : {};
+    var running = state.state === "running";
+    renderReview(box, proposal.review, running);
+    var status = make("div", running ? "reviewing" : "");
+    if (running) {
+      var line = make("p", "");
+      line.appendChild(make("strong", "", "The AI is reading this proposal "));
+      var elapsed = make("span", "elapsed", "");
+      elapsed.setAttribute("aria-hidden", "true");  // not a new announcement every second
+      line.appendChild(elapsed);
+      status.appendChild(line);
+      var bar = make("progress", "");
+      bar.setAttribute("aria-label", "AI review of " + name);
+      status.appendChild(bar);
+      status.appendChild(make("p", "hint", "This can take a few minutes. You can go on or leave this page: the answer is kept."));
+      showElapsed(box, elapsed, Date.now() - 1000 * (Number(state.seconds) || 0));
+    } else if (state.state === "failed") {
+      status.appendChild(make("p", "error", "The AI review failed: " + String(state.error || "unknown reason").replace(/\\.$/, "") + "."));
+    }
+    box.appendChild(status);
+    var label = running ? "AI is reading..." : state.state === "failed" ? "Try the AI review again" :
+      proposal.review ? "Review again with AI" : "Review with AI";
+    var judge = actionButton(label, "btn sm soft", name);
+    setBusy(judge, running);
+    judge.addEventListener("click", function () { if (!isBusy(judge)) { startReview(proposal, name, card, box); } });
+    box.appendChild(judge);
+    if (running) { window.setTimeout(function () { pollReview(proposal, name, card, box, 0); }, POLL_MS); }
+    return box;
+  }
+
+  function showElapsed(box, node, since) {
+    function tick() {
+      var s = Math.max(0, Math.floor((Date.now() - since) / 1000));
+      node.textContent = Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
+      window.setTimeout(function () { if (box.isConnected) { tick(); } }, 1000);
+    }
+    tick();
+  }
+
+  // Draw the review part again after a change, and only that: the administrator may be reading the text below it.
+  function redrawReview(proposal, name, card, box, state) {
+    var hadFocus = box.contains(document.activeElement);
+    proposal.review_state = state;
+    var fresh = reviewBox(proposal, name, card);
+    box.replaceWith(fresh);
+    card.querySelector(".summary").replaceWith(summaryLine(proposal, proposal.kind === "mcp"));
+    if (hadFocus) { fresh.querySelector("button").focus({ preventScroll: true }); }
+  }
+
+  function startReview(proposal, name, card, box) {
+    var fresh = null;
+    redrawReview(proposal, name, card, box, { state: "running", seconds: 0 });
+    setStatus("The AI is reading " + name + ".", "");
+    fresh = card.querySelector(".reviewing").parentNode;
+    fresh.setAttribute("data-asking", "");  // no questions about it before the server took it on
+    function failed(why) {
+      if (!fresh.isConnected) { return; }
+      redrawReview(proposal, name, card, fresh, { state: "failed", error: why });
+      setStatus("The AI review of " + name + " failed.", "bad");
+    }
+    request("POST", reviewPath(proposal), { sha: String(proposal.sha || "") }).then(function (result) {
+      if (!fresh.isConnected || handleAuth(result.status, result.body)) { return; }
+      if (result.status !== 202) { failed(errorText(result.status, result.body)); return; }
+      fresh.removeAttribute("data-asking");
+    }, function (err) { failed(err.message); });
+  }
+
+  function reviewPath(proposal) { return API + "/" + encodeURIComponent(String(proposal.id)) + "/review"; }
+
+  function pollReview(proposal, name, card, box, misses) {
+    function later(n) { window.setTimeout(function () { pollReview(proposal, name, card, box, n); }, POLL_MS); }
+    function failed(why) {
+      redrawReview(proposal, name, card, box, { state: "failed", error: why });
+      setStatus("The AI review of " + name + " failed.", "bad");
+    }
+    function missed(why) { if (misses + 1 < POLL_MISSES) { later(misses + 1); } else { failed(why); } }
+    if (!box.isConnected) { return; }
+    if (box.hasAttribute("data-asking")) { later(misses); return; }
+    request("GET", reviewPath(proposal) + "?sha=" + encodeURIComponent(String(proposal.sha || ""))).then(function (result) {
+      if (!box.isConnected || handleAuth(result.status, result.body)) { return; }
+      var body = result.body;
+      if (result.status !== 200 || !body) { missed(errorText(result.status, body)); return; }
+      if (body.state === "running") { later(0); return; }
+      if (body.state === "failed") { failed(String(body.error || "")); return; }
+      if (body.state !== "done") { failed("the server was restarted while the AI was reading"); return; }
+      if (!body.review) { missed("the answer could not be read; refresh the page"); return; }
+      proposal.review = body.review;
+      redrawReview(proposal, name, card, box, null);
+      setStatus("AI review of " + name + ": " + String(proposal.review.verdict) + ".", "ok");
+    }, function (err) { if (box.isConnected) { missed(err.message); } });
   }
 
   function updateEmpty() {
