@@ -47,7 +47,8 @@ again if you use the skill gate. The first sync reads every repository again, on
 - `share_skill` and `share_mcp` refuse frontmatter that the index cannot read, and say what to change. Such a proposal
   could be approved and then never show up in a search. The frontmatter of a proposal can be at most 8192 characters.
 - The check for private details also finds quoted names (`"api_key": "..."`), Google and npm keys, Slack webhooks, and
-  addresses or home folders before a full stop.
+  addresses or home folders before a full stop. A value with a letter and a digit after a name such as `password` or
+  `token` is refused when in doubt; plain code, paths and web addresses pass.
 - One broken proposal or a very large pull request no longer hides the other proposals on the admin page.
 - More invisible characters are refused. The joiners that Persian and Hindi need, and those in emoji, are allowed.
 - A proposal that was changed on the forge stays in the list, with only a button to reject it. It used to disappear and
@@ -62,7 +63,8 @@ again if you use the skill gate. The first sync reads every repository again, on
   Members ended up in a sign-in loop and were locked out for ten minutes; agents got a 401. Alerts on those codes need
   a look. `/metrics` and `/hint` answer 503 when a query fails.
 - A source that cannot be listed no longer stops the sync for the others, and its repositories stay in search. A
-  damaged or missing `state.json` and a damaged cached clone repair themselves.
+  damaged or missing `state.json` and a damaged cached clone repair themselves. A repository that its own source no
+  longer lists still leaves search.
 - A file with odd YAML values no longer fails its whole repository.
 - Old searches and signals are deleted after a failed sync cycle too.
 - The sync changes the database schema only when something is missing, and waits at most 3 seconds for a lock.
