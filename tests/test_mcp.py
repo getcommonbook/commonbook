@@ -1759,18 +1759,31 @@ def test_hint_is_not_floored_by_find_existing():
 @pytest.mark.parametrize("intent", [
     "yes, carry out the plan", "Go ahead with all steps please", "work in parallel where possible",
     "use as many agents as needed", "ja, voer het plan maar uit", "werk zoveel mogelijk parallel met meerdere agents",
-    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2"])
+    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2",
+    "make no assumptions", "stel vragen waar nodig"])
 def test_a_go_ahead_gets_no_hint(intent):
     assert results.hold_reason(intent) == results.HELD_GO
 
 
 @pytest.mark.parametrize("intent", [
     "[from billing-agent] The export is done, 214 invoices, no errors.",
-    "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer. Kun je dat zien?",
+    "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer. Heb je dat al gezien?",
+    "[relay from ops, session 4] The exporter on db-2 runs again. You don't need to do anything.",
     "[Cross-session idle notice] The session you follow is idle now.",
     "[from ops] Update: the export runs again.", "[from ops] Done: review-hook installed.",
     "[from ops] Rotated the token. All the exports run again, in the new bucket.",
     "[van ops] Ik heb de exporter herstart. Alle facturen staan in het archief, ook de oude.",
+    "[from ops] Thanks for the report.", "[van ops] Dank voor de melding, het is opgelost.",
+    # a sentence without a small word in front can be a report too
+    "[from ops] Migration of db-2 completed. Exporter runs on db-3 again.", "[from ops] Tests passed on db-2 and db-3",
+    "[van ops] Exporter staat weer aan op db-2. Back-up van gisteren teruggezet op db-3.",
+    "[van ops] Antwoord op je bericht: exporter draait weer op db-2.",
+    "[van ops] De back-up (van db-2) draait op db-3; exporter 0.4 op db-2, versie 18 op db-3.",
+    "[van ops] Daarna herstart exporter 2 op db-3. Morgen meld ik de uitkomst.", "[van ops] Finance wil het overzicht zelf maken.",
+    # the words of a request, in passing
+    "[from ops] The export runs again. The script that finance needed is in the archive. No restart was needed.",
+    "[van ops] De export draait weer. Het script dat finance nodig had staat in het archief. Finance moet nog kijken.",
+    "[van ops] Wijzig zelf niets aan de exporter op db-2",
     '<pasted_content id="1"> [van ops:2] De migratie is klaar.',
     "<task-notification> <status>completed</status> The background job ended."])
 def test_a_report_from_another_agent_gets_no_hint(intent):
@@ -1786,13 +1799,38 @@ def test_a_report_from_another_agent_gets_no_hint(intent):
     "ok now the invoices of last year", "1. yes 2. rotate the logs",
     "yes, check why the export fails", "ja, zoek uit waarom de export faalt", "yes, merge the invoice branch",
     "akkoord. Herstart daarna de exporter", "yes to 1, for 2 rename the bucket",
+    "make an agent for this", "make a plan with all steps", "yes, use this plan and make an agent for each step",
+    "stel een plan op voor de volgende stappen", "werk het plan uit in stappen", "plan the work for the next ten steps",
     # another agent asks for something
     "[from billing-agent] Can you check why the export stopped?", "[from billing-agent] Check the export of last night",
     "[van facturen-agent] Taak: lees het exportlog", "[from ops] No action needed except: rotate the token",
     "[from ops] Rotate the token of the exporter", "[from ops] The export is done. Archive the invoices of last year.",
     "[from ops] Approved, now rotate the token", "[from ops] You must move the invoices first",
     "[van ops] Herstart de exporter op db-2", "[van ops] Akkoord. Verplaats daarna alle facturen naar het archief.",
+    # ... with a verb the server does not know
+    "[from ops] Investigate why the export fails", "[from ops] Deploy exporter 0.4 to db-2",
+    "[from ops] Rotate tokens on db-2 and db-3", "[from ops] Move exporter 2 to db-2",
+    "[from ops] Next: migrate db-2 to version 18", "[from ops] Set up monitoring for the exporter",
+    "[from ops] Explain how the exporter handles VAT", "[from ops] Bring the exporter back up on db-2",
+    "[van ops] Onderzoek waarom de export faalt", "[van ops] Migreer db-2 naar versie 18",
+    "[van ops] Stuur finance een overzicht van facturen", "[van ops] Genereer een rapport van de facturen",
+    "[van ops] Onderzoek of de exporter op db-2 draait", "[from ops] 1) Migrate db-2 to version 18 2) Archive invoices of May",
+    "[from ops] FYI, rotate the token of db-2", "[from ops] I want this fixed",
+    "[from ops] Thanks, move exporter 2 to db-2", "[from ops] The export is done. Archive invoices of last year.",
+    # ... by saying what is needed, or whether you can
+    "[from ops] We need a script that rotates the logs", "[from ops] I need a dashboard for the invoice export",
+    "[from ops] Your task is to migrate db-2 to version 18", "[van ops] Ik heb een script nodig dat logs roteert",
+    "[van ops] We hebben een dashboard nodig voor de facturen", "[van ops] Er moet een back-up komen van db-2",
+    "[van ops] Kunnen jullie de export nakijken", "[van ops] Wil jij de export nakijken",
+    # ... next to "no action needed"
+    "[from ops] No action needed for the export. Can you rotate the token of db-2?",
+    "[from ops] No action needed. Move exporter 2 to db-2",
+    "[van ops] Voor de export is geen actie nodig. Maak wel een script voor de back-up.",
+    "[from ops] We need a script that rotates the logs. No action needed for now.",
     # a person shows something, or an alert that is the work
+    "[Request from finance] an overview with two rates", "[Bug report from staging] the menu is too wide", "[Mail van finance] de totalen kloppen niet, dank",
+    "[from the manual](https://docs.example) it is done with a token", "[from Finance] the totals are done by hand",
+    "[Notes from the meeting] the export is done", "[from:me] the export is done",
     "[Image #1] the header overlaps the menu", "[Screenshot from staging] the header overlaps the menu",
     "[Alert from monitoring] disk almost full on db-2", "<pasted_content id=\"1\"> Traceback, most recent call last",
     "the message [from billing-agent] says the export is done", ""])
@@ -1808,7 +1846,9 @@ def test_a_message_that_was_cut_off_may_still_ask_for_something():
 
 
 def test_the_gate_takes_little_time_on_the_longest_prompt():
-    for text in ("[" * 1000, "[from " + "van " * 250, "<a> " * 250, "<" * 1000, "yes " * 250, "no action needed " * 60):
+    for text in ("[" * 1000, "[from " + "van " * 250, "<a> " * 250, "<" * 1000, "yes " * 250, "no action needed " * 60,
+                 "[from a] " + "the export is done. " * 50, "[from a] " + "ge" * 480, "[from a] " + ". and " * 160,
+                 "[from a] " + "no action needed. " * 55, "[cross-session " + "session " * 120, "werk " * 200):
         started = time.perf_counter()
         results.hold_reason(text[:1000], ("agent>",), 1000)
         assert time.perf_counter() - started < 0.1

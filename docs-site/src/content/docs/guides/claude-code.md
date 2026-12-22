@@ -126,19 +126,20 @@ Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../
 ### When you get no hint
 
 A prompt that asks for no new work gets no hint. The server decides this from the words of the prompt, in English and
-Dutch, without a language model. When it is not sure, it shows the hint. It holds back:
+Dutch, without a language model. When it is not sure about the prompt of a person, it shows the hint. A message from
+another agent gets a hint only when it asks for work. The server holds back:
 
 | Reason in the search log | What |
 |---|---|
-| `agent_message` | a message from another agent or a program that asks for nothing. It is recognised by a header at the start that names a sender, such as `[from billing-agent]`, `[relay van ops, pane 2]` or `[Cross-session idle notice]`, or by a tag such as `<task-notification>`. With a question or a task in it ("can you check…", "Check the export") the hint is shown, unless the message says that no action is needed. A message of 1000 characters or more also gets the hint: the server does not see how it ends |
-| `go_ahead` | a prompt of only approval, choices and words on how to work ("go ahead with all steps", "yes to 1 and 3, no to 2", "work in parallel where possible"). A question, or a yes with anything else next to it ("yes, check why the export fails"), still gets the hint |
+| `agent_message` | a message from another agent or a program, unless it asks for work. It asks for work with an order ("Rotate the tokens on db-2"), a request ("can you check…"), a question, or by saying what is needed ("We need a script that…"). A message that only reports gets no hint, and neither does one that says that no action is needed and asks for nothing else. The server reads the form of the sentences, so it can miss an order in other words. A message of 1000 characters or more that does not say that no action is needed gets the hint: the server does not see how it ends. A message counts as one from another agent when it starts with `[from billing-agent]` (one name, with a small first letter), with `[relay van ops, pane 2]` (a name and a pane or session), with `[Cross-session idle notice]`, or with a tag such as `<task-notification>`. A title that a person writes, such as `[Request from Finance]`, does not count |
+| `go_ahead` | a prompt of only approval, choices and words on how to work ("go ahead with all steps", "yes to 1 and 3, no to 2", "work in parallel where possible"). A question, a yes with anything else next to it ("yes, check why the export fails") and a prompt that asks to make something ("make an agent for this") still get the hint |
 | `test_folder` | hits below a folder named `test`, `tests`, `testing`, `testen`, `__tests__`, `testdata` (also `test-data` and `test_data`), `testgegevens`, `trial`, `trials`, `proef`, `proeven`, `sample`, `samples`, `voorbeeldbestanden`, `fixture`, `fixtures`, `__fixtures__`, `attachment`, `attachments`, `bijlage` or `bijlagen`. The next best hits take their places. Only the whole name of a folder counts, so `tools/test-runner/run.sh` stays, and so does a file that the prompt names |
 
 `find_existing` has none of these rules and still finds everything.
 
 If your agents send each other messages that start in another way, name those starts in
 `COMMONBOOK_HINT_AGENT_PREFIXES` on the server, separated by commas: `Relay>>,Bot:`. `COMMONBOOK_HINT_GATE=0` on the server
-turns all of this off. Both need a restart of the server; nothing changes on the machines with the hook.
+turns all of this off, so that every message from an agent gets its hint too. Both need a restart of the server; nothing changes on the machines with the hook.
 
 A build prompt still gets the hook's own reminder, because the hook adds that without the server.
 
