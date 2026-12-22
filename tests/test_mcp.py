@@ -244,7 +244,9 @@ async def test_report_outcome_rejects_bad_arguments(args):
 
 # ---------- the one store ----------
 @pytest.mark.anyio
-async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results):
+async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(srv, "_monotonic", lambda: now[0])
     opened = []
 
     def factory():
@@ -256,10 +258,62 @@ async def test_unreachable_store_is_a_clear_tool_error_and_retried(fake_results)
     holder = srv.OneStore(factory)
     async with Client(srv.build_server(holder.get)) as client:
         first = await client.call_tool("find_existing", {"intent": "pdf"})
+        at_once = await client.call_tool("find_existing", {"intent": "pdf"})
+        assert at_once.is_error and len(opened) == 1  # a database that was just down is not asked for every call
+        now[0] += srv.OPEN_RETRY_SECONDS
         second = await client.call_tool("find_existing", {"intent": "pdf"})
     assert first.is_error and srv.UNAVAILABLE in _text(first)
     assert not second.is_error
     assert len(opened) == 2
+
+
+def test_a_store_that_does_not_open_holds_nobody_up(monkeypatch):
+    monkeypatch.setattr(srv, "OPEN_WAIT_SECONDS", 0.2)
+    release, opened = threading.Event(), []
+
+    def factory():
+        opened.append(1)
+        release.wait(10)
+        return FakeStore()
+
+    holder = srv.OneStore(factory)
+    waited = []
+
+    def call():
+        started = time.monotonic()
+        with pytest.raises(srv.ToolError):
+            holder.get()
+        waited.append(time.monotonic() - started)
+
+    threads = [threading.Thread(target=call) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(waited) == 6 and max(waited) < 1.5 and len(opened) == 1  # together, not one after the other
+    release.set()
+    deadline = time.monotonic() + 5
+    while holder._store is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert isinstance(holder.get(), FakeStore) and len(opened) == 1  # the opening went on and is used
+
+
+def test_a_store_that_opens_after_the_server_stopped_is_closed():
+    release, made = threading.Event(), FakeStore()
+
+    def factory():
+        release.wait(5)
+        return made
+
+    holder = srv.OneStore(factory)
+    caller = threading.Thread(target=lambda: pytest.raises(srv.ToolError, holder.get))
+    caller.start()
+    while holder._opening is None:
+        time.sleep(0.01)
+    holder.close()
+    release.set()
+    caller.join(5)
+    assert made.closed and holder._store is None
 
 
 def test_one_store_opens_once_under_concurrency():
@@ -297,6 +351,9 @@ class FakePool:
 
             def __exit__(self, *exc):
                 return False
+
+            def transaction(self):
+                return self
 
             def execute(self, sql, params=None):
                 pool.executed.append((sql, params))
@@ -745,6 +802,15 @@ def test_hint_store_down_is_503():
     assert r.status_code == 503 and r.json()["error"] == srv.UNAVAILABLE
 
 
+def test_hint_is_503_when_the_search_fails(caplog):
+    st = FakeStore()
+    st.search = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("password=hunter2"))
+    with TestClient(_hint_app(st)) as client:  # raises when the server does not handle it
+        r = client.post("/hint", json={"intent": "x"}, headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 503 and r.json()["error"] == srv.UNAVAILABLE
+    assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text
+
+
 def test_hint_log_failure_still_answers():
     st = FakeStore(hits=HINT_HITS)
     st.fail_search_log = True
@@ -1006,10 +1072,31 @@ def test_metrics_failure_is_not_cached(monkeypatch):
         return original()
 
     st.usage = usage
-    with TestClient(_hint_app(st), raise_server_exceptions=False) as client:
-        assert client.get("/metrics").status_code == 500
+    with TestClient(_hint_app(st)) as client:
+        r = client.get("/metrics")
+        assert r.status_code == 503 and "db down" not in r.text
         fail[0] = False
         assert client.get("/metrics").status_code == 200
+
+
+def test_metrics_scrapes_do_not_queue_behind_a_slow_one(monkeypatch):
+    monkeypatch.setattr(srv, "METRICS_WAIT_SECONDS", 0.1)
+    started, release = threading.Event(), threading.Event()
+
+    def render():
+        started.set()
+        release.wait(5)
+        return "text"
+
+    cache = srv._MetricsCache(render)
+    first = threading.Thread(target=cache.get)
+    first.start()
+    started.wait(5)
+    with pytest.raises(srv.ToolError):
+        cache.get()
+    release.set()
+    first.join(5)
+    assert cache.get() == "text"
 
 
 def test_metrics_cache_is_per_server():
@@ -1385,7 +1472,7 @@ class _OpenedStore:
 @pytest.mark.parametrize("fail_tables", [False, True])
 def test_open_store_creates_the_signal_tables_and_survives_a_failure(monkeypatch, caplog, fail_tables):
     opened = _OpenedStore(fail_tables)
-    monkeypatch.setattr(srv, "Store", lambda: opened)
+    monkeypatch.setattr(srv, "Store", lambda **kw: opened)
     monkeypatch.setattr(srv.embed, "embed_query", lambda q: None)
     assert srv.open_store() is opened and not opened.closed
     assert opened.tables == (0 if fail_tables else 1)
@@ -1394,7 +1481,7 @@ def test_open_store_creates_the_signal_tables_and_survives_a_failure(monkeypatch
 
 def test_open_store_closes_the_pool_when_the_models_do_not_load(monkeypatch):
     opened = _OpenedStore()
-    monkeypatch.setattr(srv, "Store", lambda: opened)
+    monkeypatch.setattr(srv, "Store", lambda **kw: opened)
 
     def no_model(q):
         raise RuntimeError("model download failed")
@@ -1408,8 +1495,55 @@ def test_open_store_closes_the_pool_when_the_models_do_not_load(monkeypatch):
 def test_ensure_signal_tables_runs_only_the_signal_ddl():
     pool = FakePool()
     _store_with(pool).ensure_signal_tables()
-    sqls = [" ".join(sql.split()) for sql, _ in pool.executed]
+    sqls = _ddl(pool)
     assert len(sqls) == 3 and all("hint_signal" in s for s in sqls)
+
+
+def _ddl(pool):
+    """The statements that change the schema, in order."""
+    return [s for s in (" ".join(sql.split()) for sql, _ in pool.executed) if s.startswith(("CREATE ", "ALTER "))]
+
+
+def test_ensure_changes_nothing_when_the_schema_is_complete(monkeypatch):
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
+    pin = (store_mod.embed.DENSE_MODEL, store_mod.embed.SPARSE_MODEL, 384)
+    empty = FakePool(fetchone=pin)
+    _store_with(empty).ensure()
+    everything = _ddl(empty)
+    assert len(everything) > 20
+    # What the catalogue says once all of that has run.
+    there = []
+    for s in everything:
+        words = s.replace("(", " ").split()
+        if s.startswith("ALTER TABLE") and "ADD COLUMN" in s:
+            there.append(("column", f"{words[2]}.{words[8]}"))
+        elif s.startswith("ALTER TABLE"):
+            there.append(("plain", f"{words[2]}.{words[5]}"))
+        else:
+            kind = "extension" if words[1] == "EXTENSION" else "relation"
+            there.append((kind, words[words.index("EXISTS") + 1]))
+
+    full = FakePool(fetchone=pin, fetchall=there)
+    st = _store_with(full)
+    st.ensure()
+    st.ensure_signal_tables()
+    st.ensure_account_tables()
+    st.ensure_portal_tables()
+    assert _ddl(full) == []  # every one of them takes a lock that searches and the server wait for
+
+    # After an upgrade: only what is missing, and it does not queue for its lock for long.
+    upgrade = FakePool(fetchone=pin, fetchall=[t for t in there if t != ("column", "admin_audit.proposal")])
+    _store_with(upgrade).ensure()
+    assert _ddl(upgrade) == ["ALTER TABLE admin_audit ADD COLUMN IF NOT EXISTS proposal bigint"]
+    sqls = [s for s, _ in upgrade.executed]
+    assert sqls[sqls.index(next(s for s in sqls if s.startswith("ALTER "))) - 1].startswith("SET LOCAL lock_timeout")
+
+
+def test_ensure_still_refuses_another_model_when_the_schema_is_complete(monkeypatch):
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
+    pool = FakePool(fetchone=("another/model", store_mod.embed.SPARSE_MODEL, 384), fetchall=[("relation", "cb_meta")])
+    with pytest.raises(SystemExit, match="another/model"):
+        _store_with(pool).ensure()
 
 
 # ---------- find_existing relevance floor (COMMONBOOK_FIND_MIN_SIM) ----------

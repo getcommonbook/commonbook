@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -824,6 +825,8 @@ def test_sign_out_clears_the_cookie(gitea, idp, caplog):
         assert r.status_code == 204
         cleared = _set_cookies(r)["__Host-commonbook-admin"]
         assert "Max-Age=0" in cleared and "Secure" in cleared and "Path=/" in cleared
+        member = _set_cookies(r)["__Host-commonbook-member"]  # the portal's session, for whoever has one
+        assert "Max-Age=0" in member and "samesite=lax" in member.lower()
         assert client.get(oidc.ME_PATH).status_code == 401
         assert client.get(srv.ADMIN_API).status_code == 401
     finally:
@@ -1019,14 +1022,33 @@ def test_no_secret_in_logs_or_error_texts(gitea, idp, caplog):
     ("/admin/%63allback?code=c-1&state=s-1", "/admin/%63allback?(hidden)"),
     ("/admin/callback", "/admin/callback"),
     ("/admin/api/proposals?x=1", "/admin/api/proposals?x=1"),
+    ("/portal/catalog?q=my+private+question", "/portal/catalog?(hidden)"),
+    ("/portal/catalog/?q=my+private+question", "/portal/catalog/?(hidden)"),
+    ("/%70ortal/faq?q=my+private+question", "/%70ortal/faq?(hidden)"),
+    ("/portal/login?next=%2Fportal%2Fcatalog%3Fq%3Dprivate", "/portal/login?(hidden)"),
+    ("/portal/no-such-page?q=private", "/portal/no-such-page?(hidden)"),
+    ("/portal?q=private", "/portal?(hidden)"),
+    ("/portal/faq", "/portal/faq"),
 ])
-def test_the_access_log_hides_the_callback_query(path, shown):
+def test_the_access_log_hides_the_callback_and_portal_queries(path, shown):
     # The arguments uvicorn's access log passes (uvicorn/protocols/http/h11_impl.py): client, method, path, version,
     # status.
     record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
                                ("127.0.0.1:5000", "GET", path, "1.1", 303), None)
-    assert srv.HideCallbackQuery().filter(record) is True
+    assert srv.HideQueries().filter(record) is True
     assert record.getMessage() == f'127.0.0.1:5000 - "GET {shown} HTTP/1.1" 303'
+
+
+def test_the_access_log_filter_is_there_without_a_sign_in(monkeypatch):
+    import uvicorn
+
+    for name in [k for k in os.environ if k.startswith("COMMONBOOK_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access, "filters", [])
+    assert srv.main(["--transport", "http"]) == 0
+    assert [type(f) for f in access.filters] == [srv.HideQueries]
 
 
 def test_seal_and_unseal():

@@ -1,17 +1,20 @@
 # Roadmap
 
-## v0.1 (in progress)
-- M0 Foundation: license, CLA, CI with license scan and SBOM, compose with Postgres and Zoekt.
-- M1 Indexer: GitHub and Gitea, detect skills, MCP servers, scripts/CLIs and docs; CODEOWNERS, version, last commit.
-- M2 Search + MCP: `find_existing` (hybrid search) and `report_outcome`.
-- M3 Plan-phase skill and hook for Claude Code.
-- M4 Retrieval eval (30 intents, recall@5 >= 80%) and dogfooding.
-- M5 Skills-as-code template with an eval gate (separate repo, Apache-2.0).
-- M6 Documentation site.
-- M7 Release v0.1.0.
+What works today is in [Status](docs-site/src/content/docs/project/status.md), and what changed per version in
+[CHANGELOG.md](CHANGELOG.md).
 
-## Not in v0.1
-Extension requests to owners, publishing to org skills, duplicate clusters, ROI dashboard,
-agent directory, team routing, shared memory, portal chat, auth/SSO/audit, Helm, phone-home telemetry.
+## Done
+
+- v0.1.0: the indexer for GitHub and Gitea, hybrid search on Postgres with pgvector, the MCP server, the skill and hook
+  for Claude Code, the retrieval eval, the skill gate and the documentation site.
+- v0.2.0: sharing skills and MCP servers, the admin page with an AI review, agent tokens, roles and an audit, sign-in
+  with an identity provider, and the portal.
+
+## Not built
+
+Ideas without a date: extension requests to owners, publishing to org skills, duplicate clusters, a dashboard of what
+reuse saves, an agent directory, team routing, shared memory, chat on the portal, a Helm chart.
+
+Telemetry that phones home will not come.
 
 New ideas: open an issue with the label `after-v1`.

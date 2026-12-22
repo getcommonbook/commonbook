@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import pytest
 
@@ -351,6 +351,74 @@ def test_a_timeout_is_a_review_error(llm, monkeypatch):
     with pytest.raises(review.ReviewError, match="in time") as e:
         llm((200, chat(json.dumps(OK)), 2)).reviewer().review(SKILL)
     assert KEY not in str(e.value)
+
+
+@pytest.fixture(params=["headers", "body"])
+def trickle(request):
+    """The port of a server that sends its answer one byte at a time, each well within any timeout per read."""
+    stop = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            self.wfile.write(head + (b"X-Slow: " if request.param == "headers" else b"Content-Length: 9999\r\n\r\n"))
+            try:
+                while not stop.wait(0.05):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+            except OSError:  # the client gave up
+                pass
+
+        do_POST = do_GET
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_port
+    stop.set()
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("ask", ["openai", "anthropic", "models"])
+def test_the_time_limit_is_for_the_whole_answer(trickle, monkeypatch, ask):
+    monkeypatch.setattr(review, "TIMEOUT_SECONDS", 0.5)
+    made = review.Reviewer(f"http://127.0.0.1:{trickle}/v1", "m", KEY, "openai" if ask == "models" else ask)
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(made.models() if ask == "models" else made.review(SKILL))
+        except review.ReviewError as e:
+            outcome.append(str(e))
+
+    caller = threading.Thread(target=run, daemon=True)
+    caller.start()
+    caller.join(3)
+    assert outcome == ["the review endpoint did not answer in time"]
+
+
+def test_the_identity_providers_time_limit_is_for_the_whole_answer(trickle, monkeypatch):
+    from commonbook.mcp import oidc
+
+    monkeypatch.setattr(oidc, "TIMEOUT_SECONDS", 0.5)
+    provider = oidc.Provider(None)  # _get_json reads nothing of the configuration
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(provider._get_json(f"http://127.0.0.1:{trickle}/x", "token endpoint"))
+        except oidc.OidcError as e:
+            outcome.append(str(e))
+
+    caller = threading.Thread(target=run, daemon=True)
+    caller.start()
+    caller.join(3)
+    assert outcome == ["the identity provider's token endpoint did not answer in time"]
 
 
 def test_a_refused_connection_is_a_review_error():

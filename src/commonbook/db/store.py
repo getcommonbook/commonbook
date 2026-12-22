@@ -185,7 +185,44 @@ def check_signal(event: object, session: object, hits: object, via: object = Non
     return list(out.values())
 
 
-def _create_signal_tables(c) -> None:
+# What is in the schema already, as _Schema names it.
+_CATALOGUE = """WITH mine AS (SELECT r.oid, r.relname, r.relkind FROM pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace
+                              WHERE n.nspname = current_schema()),
+                     cols AS (SELECT m.relname || '.' || a.attname AS name, a.attstorage
+                              FROM mine m JOIN pg_attribute a ON a.attrelid = m.oid
+                              WHERE m.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped)
+                SELECT 'extension', extname::text FROM pg_extension
+                UNION ALL SELECT 'relation', relname::text FROM mine
+                UNION ALL SELECT 'column', name FROM cols
+                UNION ALL SELECT 'plain', name FROM cols WHERE attstorage = 'p'"""
+_DDL = (("extension", re.compile(r"CREATE EXTENSION IF NOT EXISTS (\w+)")),
+        ("relation", re.compile(r"CREATE (?:TABLE|(?:UNIQUE )?INDEX) IF NOT EXISTS (\w+)")),
+        ("column", re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)")),
+        ("plain", re.compile(r"ALTER TABLE (\w+) ALTER COLUMN (\w+) SET STORAGE PLAIN")))
+LOCK_TIMEOUT = "3s"  # how long a change of the schema waits for its lock; every query on the table waits behind it
+
+
+class _Schema:
+    """Runs the statements that make the schema, each only when the catalogue lacks what it makes: also a statement
+    with IF NOT EXISTS takes its lock first, and the sync runs all of them on every cycle. A lock that does not come
+    within LOCK_TIMEOUT is an error; the next cycle tries again."""
+
+    def __init__(self, c):
+        self._c = c
+        self._there = {(kind, name) for kind, name in c.execute(_CATALOGUE).fetchall()}
+
+    def execute(self, ddl: str) -> None:
+        found = next(((kind, ".".join(m.groups())) for kind, pattern in _DDL if (m := pattern.match(ddl))), None)
+        if found is None:
+            raise ValueError(f"_Schema does not know how to see whether this is needed: {ddl[:60]}")
+        if found in self._there:
+            return
+        with self._c.transaction():
+            self._c.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            self._c.execute(ddl)
+
+
+def _create_signal_tables(c: _Schema) -> None:
     # Reuse signals: one row per (event, session, hit). No text of the prompt or the tool call: the hit's id, a hash of
     # the session id, the tool family and the seconds between shown and used.
     c.execute(f"""CREATE TABLE IF NOT EXISTS hint_signals (
@@ -221,7 +258,7 @@ class TokenLimit(ValueError):
     """create_token: the most active tokens there may be are there already."""
 
 
-def _create_account_tables(c) -> None:
+def _create_account_tables(c: _Schema) -> None:
     # People who signed in with the identity provider: who they are there (issuer + subject), the name and e-mail it
     # gave, and whether its groups or e-mail list made them an administrator at their last sign-in ('group', 'email'
     # or ''). Remove a person with forget_person; the audit keeps the entry without the name.
@@ -324,7 +361,7 @@ _WHO = """CASE WHEN {t} IS NOT NULL THEN 'token ' || {t}
                ELSE NULL END"""
 
 
-def _create_portal_tables(c) -> None:
+def _create_portal_tables(c: _Schema) -> None:
     # After _create_account_tables: a confirmation points at a person.
     # When each artifact was first loaded and when its content last changed, for the portal's news. Kept per
     # (repo, kind, path) after the artifact is gone, so one that comes back is not new again. `initial` marks the rows
@@ -372,15 +409,16 @@ def check_confirmation(issuer: object, subject: object, guideline: object, versi
 
 
 class Store:
-    def __init__(self, dsn: str = DSN):
+    def __init__(self, dsn: str = DSN, open_wait: float = 60.0, wait: float = 30.0):
+        """`open_wait`: seconds to wait for the first connection; `wait`: for one of the pool, on each query."""
         from psycopg_pool import ConnectionPool
 
         self.pool = ConnectionPool(
-            dsn, min_size=1, max_size=4, timeout=30, open=False,
+            dsn, min_size=1, max_size=4, timeout=wait, open=False,
             # jit=off: on tables this small, JIT compilation costs more than the query (measured on the prototype).
             kwargs={"autocommit": True, "connect_timeout": 10, "options": "-c statement_timeout=60000 -c jit=off"},
         )
-        self.pool.open(wait=True, timeout=60)
+        self.pool.open(wait=True, timeout=open_wait)
 
     def close(self):
         self.pool.close()
@@ -389,8 +427,9 @@ class Store:
     def ensure(self):
         d = embed.dim()
         with self.pool.connection() as c:
-            c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            c.execute("""CREATE TABLE IF NOT EXISTS cb_meta (
+            s = _Schema(c)
+            s.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            s.execute("""CREATE TABLE IF NOT EXISTS cb_meta (
                 id integer PRIMARY KEY CHECK (id = 1), dense_model text NOT NULL, sparse_model text NOT NULL,
                 dim integer NOT NULL, created_at timestamptz NOT NULL DEFAULT now())""")
             c.execute("INSERT INTO cb_meta (id, dense_model, sparse_model, dim) VALUES (1, %s, %s, %s) ON CONFLICT DO NOTHING",
@@ -399,9 +438,9 @@ class Store:
             if tuple(row) != (embed.DENSE_MODEL, embed.SPARSE_MODEL, d):
                 raise SystemExit(f"database was built with {row[0]}/{row[1]} ({row[2]}-dim), not {embed.DENSE_MODEL}/"
                                  f"{embed.SPARSE_MODEL} ({d}-dim): use a fresh database for another model")
-            c.execute("""CREATE TABLE IF NOT EXISTS repos (
+            s.execute("""CREATE TABLE IF NOT EXISTS repos (
                 key text PRIMARY KEY, commit_sha text NOT NULL, loaded_at timestamptz NOT NULL DEFAULT now())""")
-            c.execute(f"""CREATE TABLE IF NOT EXISTS artifacts (
+            s.execute(f"""CREATE TABLE IF NOT EXISTS artifacts (
                 id           bigserial PRIMARY KEY,
                 repo         text NOT NULL REFERENCES repos (key) ON DELETE CASCADE,
                 kind         text NOT NULL CHECK (kind IN {KINDS}),
@@ -417,15 +456,15 @@ class Store:
                 body         text NOT NULL DEFAULT '',
                 embedding    vector({d}) NOT NULL,
                 UNIQUE (repo, kind, path))""")
-            c.execute("ALTER TABLE artifacts ALTER COLUMN embedding SET STORAGE PLAIN")
-            c.execute("""CREATE TABLE IF NOT EXISTS artifact_terms (
+            s.execute("ALTER TABLE artifacts ALTER COLUMN embedding SET STORAGE PLAIN")
+            s.execute("""CREATE TABLE IF NOT EXISTS artifact_terms (
                 token    bigint NOT NULL,
                 artifact bigint NOT NULL REFERENCES artifacts (id) ON DELETE CASCADE,
                 w        real NOT NULL,
                 PRIMARY KEY (token, artifact) INCLUDE (w))""")
-            c.execute("CREATE INDEX IF NOT EXISTS artifact_terms_artifact ON artifact_terms (artifact)")
+            s.execute("CREATE INDEX IF NOT EXISTS artifact_terms_artifact ON artifact_terms (artifact)")
             # Outcomes outlive a re-index: they point at repo/kind/path, not at an artifact row id.
-            c.execute("""CREATE TABLE IF NOT EXISTS events (
+            s.execute("""CREATE TABLE IF NOT EXISTS events (
                 id       bigserial PRIMARY KEY,
                 at       timestamptz NOT NULL DEFAULT now(),
                 intent   text NOT NULL,
@@ -433,9 +472,9 @@ class Store:
                 outcome  text NOT NULL CHECK (outcome IN ('reused','extended','built')),
                 reason   text)""")
             # Who reported it: the token name over HTTP, COMMONBOOK_AGENT over stdio, NULL when unknown.
-            c.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS agent text")
+            s.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS agent text")
             # Every find_existing call, so searches without a reported outcome are visible too.
-            c.execute("""CREATE TABLE IF NOT EXISTS searches (
+            s.execute("""CREATE TABLE IF NOT EXISTS searches (
                 id     bigserial PRIMARY KEY,
                 at     timestamptz NOT NULL DEFAULT now(),
                 agent  text,
@@ -444,44 +483,46 @@ class Store:
                 kinds  text[],
                 hits   jsonb NOT NULL,
                 ms     int NOT NULL)""")
-            c.execute("CREATE INDEX IF NOT EXISTS searches_at ON searches (at)")
+            s.execute("CREATE INDEX IF NOT EXISTS searches_at ON searches (at)")
             # Searches deleted by the retention, counted per agent ('' for none), so usage() totals never go down.
-            c.execute("""CREATE TABLE IF NOT EXISTS search_totals (
+            s.execute("""CREATE TABLE IF NOT EXISTS search_totals (
                 agent text PRIMARY KEY,
                 pruned bigint NOT NULL DEFAULT 0)""")
             # The indexer version a repository was loaded from: a new version reloads it even at the same commit.
-            c.execute("ALTER TABLE repos ADD COLUMN IF NOT EXISTS index_version int")
+            s.execute("ALTER TABLE repos ADD COLUMN IF NOT EXISTS index_version int")
             # Older rows hold the date of the head commit, which says nothing about the item: no date until they reload.
             c.execute("""UPDATE artifacts SET last_commit = NULL FROM repos WHERE repos.key = artifacts.repo
                          AND last_commit IS NOT NULL AND coalesce(index_version, 0) < %s""", (ITEM_DATES_VERSION,))
             # Every retrieval eval run (commonbook-eval --record, or the sync after a change): scores plus the cases.
-            c.execute("""CREATE TABLE IF NOT EXISTS eval_runs (
+            s.execute("""CREATE TABLE IF NOT EXISTS eval_runs (
                 id        bigserial PRIMARY KEY,
                 at        timestamptz NOT NULL DEFAULT now(),
                 gold_sha  text NOT NULL,
                 artifacts int NOT NULL,
                 report    jsonb NOT NULL)""")
-            _create_signal_tables(c)
-            _create_account_tables(c)
-            _create_portal_tables(c)
+            _create_signal_tables(s)
+            _create_account_tables(s)
+            _create_portal_tables(s)
 
     def ensure_portal_tables(self):
         """Only the portal's tables, and the people table they point at. The portal calls this once before it first
         uses them, so it works right after an upgrade, before the sync job's next cycle runs ensure()."""
         with self.pool.connection() as c:
-            _create_account_tables(c)
-            _create_portal_tables(c)
+            s = _Schema(c)
+            _create_account_tables(s)
+            _create_portal_tables(s)
 
     def ensure_signal_tables(self):
         """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
         work right after an upgrade, before the sync job's next cycle runs ensure()."""
         with self.pool.connection() as c:
-            _create_signal_tables(c)
+            _create_signal_tables(_Schema(c))
 
     def ensure_account_tables(self):
         """Only the tables of tokens, people, roles and the audit, for the same reason as ensure_signal_tables."""
         with self.pool.connection() as c:
-            _create_account_tables(c)
+            s = _Schema(c)
+            _create_account_tables(s)
 
     # ---------- tokens, people and roles (mcp/accounts.py) ----------
     def account_snapshot(self, issuer: str | None) -> tuple[list[tuple[int, str, bytes]], list[str]]:
@@ -832,17 +873,27 @@ class Store:
                 continue
             self.drop_repo(key)
             stats["dropped"] += 1
-        try:
-            stats["searches_pruned"] = self.prune_searches()
-        except Exception as e:  # the search log is housekeeping, never a reason to fail the load
-            stats["searches_pruned"] = None
-            stats["failed"].append(f"search log retention: {type(e).__name__}: {str(e)[:300]}")
-        try:
-            stats["signals_pruned"] = self.prune_hint_signals()
-        except Exception as e:  # same: housekeeping
-            stats["signals_pruned"] = None
-            stats["failed"].append(f"signal retention: {type(e).__name__}: {str(e)[:300]}")
-        return stats
+        pruned = self.prune()
+        stats["failed"] += pruned.pop("failed")
+        return {**stats, **pruned}
+
+    def prune(self) -> dict:
+        """Delete the searches and reuse signals that are past their retention: how many of each, None for one that
+        failed, and why in `failed`. Never raises: this is housekeeping, no reason to fail a load. The sync also calls
+        this after a cycle that failed, when the tables may not be there yet: then there is nothing to delete."""
+        from psycopg.errors import UndefinedTable
+
+        out: dict = {"failed": []}
+        for key, what, run in (("searches_pruned", "search log", self.prune_searches),
+                               ("signals_pruned", "signal", self.prune_hint_signals)):
+            try:
+                out[key] = run()
+            except UndefinedTable:
+                out[key] = 0
+            except Exception as e:
+                out[key] = None
+                out["failed"].append(f"{what} retention: {type(e).__name__}: {str(e)[:300]}")
+        return out
 
     def prune_searches(self, days: int | None = None) -> int:
         """Delete searches older than `days` (default: retention_days(); 0 deletes nothing). Returns how many.

@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 
 import jwt  # PyJWT with cryptography: a dependency of the MCP SDK (mcp requires pyjwt[crypto])
 
+from ..review import fetch
 from ..search.results import clean_text
 from ..sources.forges import check_url
 
@@ -83,7 +84,7 @@ SESSION_DEFAULT = 8 * 3600
 SESSION_MIN, SESSION_MAX = 300, 24 * 3600
 LOGIN_SECONDS = 600  # how long a started sign-in may take
 MIN_SECRET_LENGTH = 32  # the session key is derived from the client secret, so it must be hard to guess
-TIMEOUT_SECONDS = 10
+TIMEOUT_SECONDS = 10  # for each whole answer of the provider
 ANSWER_MAX = 256 * 1024  # bytes read of one answer of the provider
 DISCOVERY_SECONDS = 3600  # how long the discovery document and the keys are kept
 RETRY_SECONDS = 30  # after a failed discovery, the next try waits this long
@@ -364,9 +365,8 @@ class Provider:
                                      headers={"Accept": "application/json", "User-Agent": "commonbook-oidc",
                                               **(headers or {})})
         try:
-            with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
-                raw = r.read(ANSWER_MAX + 1)
-                content_type = r.headers.get("Content-Type", "")
+            raw, answered = fetch(_OPENER, req, TIMEOUT_SECONDS, ANSWER_MAX + 1)
+            content_type = answered.get("Content-Type", "")
         except urllib.error.HTTPError as e:
             e.close()
             raise OidcError(f"the identity provider's {what} answered with HTTP {e.code}") from None
@@ -534,6 +534,7 @@ class Finished:
     groups: frozenset[str] = frozenset()  # from the groups claim, for the portal's member check
     to: str = "admin"  # where the sign-in was started: one of DESTINATIONS, never a URL
     back: str = ""  # a page of that destination to return to (back_path), checked again by the destination
+    recorded: bool = True  # False: the database did not take this sign-in (accounts.after_sign_in)
 
 
 # Where a sign-in can return to. A fixed name in the signed pre-login cookie, so the callback never redirects to an
@@ -630,6 +631,14 @@ class OidcLogin:
                 self._spent.pop(digest, None)
                 raise OidcError(TOO_MANY_FOR_SUBJECT, 429)
             mine.append((expires, digest))
+
+    def uncount(self, sub: str) -> None:
+        """Take back the subject's last _count_subject: Commonbook could not finish that sign-in because its database
+        was down, and trying again must not lock the person out."""
+        with self._spent_lock:
+            mine = self._by_subject.get(sub)
+            if mine:
+                self._spent.pop(mine.pop()[1], None)
 
     def finish(self, params: Mapping[str, str], login_cookie: str | None) -> Finished:
         """Finish a sign-in from the callback's query parameters and the pre-login cookie. OidcError with a status for

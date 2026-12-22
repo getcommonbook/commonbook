@@ -25,11 +25,13 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -88,6 +90,31 @@ Answer with one JSON object and nothing else, with exactly these fields:
 
 class ReviewError(Exception):
     """A review that could not be made. The message is safe to show: never the key, never what the endpoint said."""
+
+
+def fetch(opener: urllib.request.OpenerDirector, req: urllib.request.Request, seconds: float,
+          size: int) -> tuple[bytes, Mapping[str, str]]:
+    """The first `size` bytes of an answer and its headers, or TimeoutError when they are not there `seconds` after
+    the start. urllib's own timeout is per read, so an endpoint that sends a byte now and then would hold the caller
+    for as long as it likes. Hence a thread, which the caller waits for no longer than that; it ends with the answer
+    or at its first read after the deadline. Also for the identity provider (mcp/oidc.py)."""
+    done: Future[tuple[bytes, Mapping[str, str]]] = Future()
+    deadline = time.monotonic() + seconds
+
+    def run() -> None:
+        try:
+            with opener.open(req, timeout=seconds) as r:
+                raw = bytearray()
+                while len(raw) < size and (part := r.read1(size - len(raw))):
+                    raw += part
+                    if time.monotonic() > deadline:
+                        raise TimeoutError
+                done.set_result((bytes(raw), r.headers))
+        except BaseException as e:
+            done.set_exception(e)
+
+    threading.Thread(target=run, name="commonbook-fetch", daemon=True).start()
+    return done.result(timeout=seconds)
 
 
 @dataclass(frozen=True)
@@ -158,8 +185,7 @@ class Reviewer:
         if deadline is not None:
             limit = max(1, deadline - time.monotonic())
         try:
-            with _OPENER.open(req, timeout=limit) as r:
-                raw = r.read(ANSWER_MAX + 1)
+            raw, _ = fetch(_OPENER, req, limit, ANSWER_MAX + 1)
         except urllib.error.HTTPError as e:
             e.close()
             raise _HttpError(e.code) from None

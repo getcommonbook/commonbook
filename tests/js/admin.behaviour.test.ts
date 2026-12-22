@@ -678,3 +678,87 @@ describe("handled proposals", () => {
     expect($("#handled").textContent).toBe("");
   });
 });
+
+describe("answers that come late, fail or stand alone", () => {
+  const later = (ms: number, body: unknown) => new Promise<Answer>((r) => setTimeout(() => r({ status: 200, body }), ms));
+  const submit = (p: ReturnType<typeof page>, form: string) => p.$(form).dispatchEvent(new p.w.Event("submit", { cancelable: true }));
+
+  test("a wrong token is called that, whichever of the page's requests is refused first", async () => {
+    const routes = adminRoutes();
+    for (const key of Object.keys(routes)) {
+      if (!key.endsWith("/config")) { routes[key] = () => ({ status: 401, body: { error: "unauthorized" } }); }
+    }
+    const p = page(routes);
+    await settle();
+    (p.$("#token") as HTMLInputElement).value = "wrong";
+    submit(p, "#signin-form");
+    await settle();
+    expect(p.$("#signin-error").textContent).toBe("This token was not accepted.");
+  });
+
+  test("a session that cannot be checked says what the server said", async () => {
+    const p = page(adminRoutes({ "GET /admin/api/me": () => ({ status: 503, body: { error: "the database is down" } }) },
+      { oidc: true, tokens: false, accounts: true, portal: true }));
+    await settle();
+    expect(p.$("#signin-error").textContent).toBe("the database is down");
+  });
+
+  test("Refresh while the names load does not leave them loading", async () => {
+    const names = "GET /admin/api/confirmations?guideline=working-with-ai";
+    const answer = (await adminRoutes()[names]({} as any)).body;
+    const p = page(adminRoutes({ [names]: () => later(60, answer) }), "t");
+    await settle();
+    submit(p, "#confirm-filter");
+    p.$("#refresh").click();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(p.$("#confirmation-people").textContent).toContain("Cy");
+    expect(p.$("#confirmation-people").textContent).not.toContain("Loading");
+    expect(p.$("#confirmation-people").hasAttribute("aria-busy")).toBe(false);
+  });
+
+  test("the last guideline asked for is the one shown, also when an earlier answer comes later", async () => {
+    const people = (name: string) => [{ name, state: "open" }];
+    const p = page(adminRoutes({
+      "GET /admin/api/confirmations": () => ({ status: 200, body: { people_known: 3, guidelines: [{ id: "a", title: "AAA" }, { id: "b", title: "BBB" }] } }),
+      "GET /admin/api/confirmations?guideline=a": () => later(80, { guideline: { title: "AAA" }, people: people("Ann") }),
+      "GET /admin/api/confirmations?guideline=b": () => later(10, { guideline: { title: "BBB" }, people: people("Ben") }),
+    }), "t");
+    await settle();
+    for (const id of ["a", "b"]) {
+      (p.$("#confirm-guideline") as HTMLSelectElement).value = id;
+      submit(p, "#confirm-filter");
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(p.$("#confirmation-people").textContent).toContain("Ben");
+    expect(p.$("#confirmation-people").textContent).not.toContain("Ann");
+  });
+
+  test("one change is one change, and an error's own full stop is the only one", async () => {
+    const p = page(adminRoutes({
+      "GET /admin/api/audit": () => ({ status: 200, body: { entries: [
+        { at: "2026-12-18T09:00:00+00:00", actor: "alice", action: "token_create", target: "ci-bot" }] } }),
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [
+        { ...PROPOSAL, review: null, review_state: { state: "failed", error: "The provider refused the key." } }] } }),
+    }), "t");
+    await settle();
+    expect(p.$("#audit-shown").textContent).toBe("Showing 1 change.");
+    (p.$("#audit-filter") as HTMLSelectElement).value = "token_create";
+    p.$("#audit-filter").dispatchEvent(new p.w.Event("change"));
+    expect(p.$("#audit-shown").textContent).toBe("Showing 1 of 1 change.");
+    expect(p.$(".proposal .error").textContent).toBe("The AI review failed: The provider refused the key.");
+  });
+
+  test("a button's accessible name starts with its visible text", async () => {
+    const p = page(adminRoutes({ "POST /admin/api/tokens": () => ({ status: 201, body: { token: "tok" } }) }), "t");
+    await settle();
+    (p.$("#token-name") as HTMLInputElement).value = "bot";
+    submit(p, "#token-form");
+    submit(p, "#confirm-filter");
+    await settle();
+    const named = [...p.d.querySelectorAll("button[aria-label],a[aria-label]")];
+    expect(named.map((n) => n.textContent)).toContain("Copy token");
+    expect(named.map((n) => n.textContent)).toContain("Download as CSV");
+    const wrong = named.filter((n) => !n.getAttribute("aria-label")!.startsWith(n.textContent!.trim()));
+    expect(wrong.map((n) => [n.textContent, n.getAttribute("aria-label")])).toEqual([]);
+  });
+});

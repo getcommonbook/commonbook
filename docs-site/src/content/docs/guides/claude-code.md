@@ -54,7 +54,7 @@ the stored prompts (see [What is stored](../production/#what-is-stored)).
 | No question about sharing skills and no periodic scan | `COMMONBOOK_HINT_SHARE=0` |
 | The question about a new skill, but no periodic scan | `COMMONBOOK_HINT_SCAN_DAYS=0` |
 | One skill never sent or asked about | `commonbook_skills.py --skip NAME` |
-| Shorter retention on the server | `COMMONBOOK_SEARCH_RETENTION_DAYS=1` in `.env`; the sync deletes after each cycle. `0` keeps everything forever |
+| Shorter retention on the server | `COMMONBOOK_SEARCH_RETENTION_DAYS=1` in `.env`; the sync deletes on each cycle, also one that fails. `0` keeps everything forever |
 
 The hook reads these when it runs, so a change applies from the next prompt.
 

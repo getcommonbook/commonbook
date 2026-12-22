@@ -99,6 +99,7 @@ ROUTE_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, G
 RETURN_PATHS = frozenset({HOME_PATH, START_PATH, CONNECT_PATH, GUIDELINES_PATH, GUIDELINE_PATH, FAQ_PATH, NEWS_PATH,
                           CATALOG_PATH, ITEM_PATH, ADMIN_PATH, CONFIRMATIONS_PATH})
 NEXT = "next"
+SKIPPED_SHOWN = 50  # left-out content files the administration page names; the log has them all
 RETURN_FIELDS_MAX = 10
 
 
@@ -262,22 +263,32 @@ def titled(status: int, title: str) -> str:
     return f"{t(prefix)}: {title}" if prefix else title
 
 
-def standalone(status: int, title: str, body: str, sign_in: str | None = None) -> Response:
+def standalone(status: int, title: str, body: str, sign_in: str | None = None,
+               extra: Mapping[str, str] | None = None) -> Response:
     """A page without navigation or search, for someone who is not (or no longer) signed in: a refused sign-in, a
     sign-in that could not start, the signed-out page. `body` is HTML built here and holds the h1."""
     chrome = pages.Chrome(Viewer("anonymous"), sign_in, NAV, ADMIN_NAV, LOGOUT_PATH, HOME_PATH, CATALOG_PATH,
                           FAQ_PATH + "#" + HELP_ID, bare=True)
     return Response(pages.page(chrome, "", titled(status, title), body), status_code=status,
                     media_type="text/html; charset=utf-8",
-                    headers=PAGE_HEADERS)
+                    headers={**PAGE_HEADERS, **(extra or {})})
+
+
+def cannot_check(back: str) -> Response:
+    """The 503 page for someone whose session or sign-in cannot be checked because the database is down: nothing of
+    the portal's content, and a link to the page they wanted (`back`, as return_target allows it)."""
+    action = f'<a class="btn" href="{esc(return_target(back))}">{esc(t("try_again"))}</a>'
+    title = t("cannot_check_title")
+    return standalone(503, title, pages.state("alert", title, [t("cannot_check")], action, err=True),
+                      extra=accounts_mod.RETRY_AFTER)
 
 
 def member_via(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.Finished,
                accounts: accounts_mod.Accounts | None) -> str | None:
     """Why someone who is not an administrator may use the portal (one of oidc.MEMBER_VIAS), or None. Everyone the
     provider signs in without member groups; with them, a member of one, or a person given the "member" role on the
-    admin page (people and person_roles, accounts.py). Runs in a worker thread; a role that cannot be read lets
-    nobody in."""
+    admin page (people and person_roles, accounts.py). Runs in a worker thread; accounts.CannotCheck when
+    the role cannot be read."""
     if not cfg.member_groups:
         return "everyone"
     if done.groups & cfg.member_groups:
@@ -288,7 +299,7 @@ def member_via(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.Fini
         roles = accounts.store().roles_of(login.config.issuer, done.sub)
     except Exception as e:
         log.warning("portal: could not read the roles of a person who signed in: %s", type(e).__name__)
-        return None
+        raise accounts_mod.CannotCheck() from None
     return "role" if MEMBER_ROLE in roles else None
 
 
@@ -298,24 +309,38 @@ def after_sign_in(cfg: PortalConfig, login: oidc_mod.OidcLogin, done: oidc_mod.F
     Runs in a worker thread, after accounts.after_sign_in recorded the person and gave a role administrator a
     session. An administrator gets the administrator's session, someone else a member session when member_via() lets
     them in. Either way the browser goes back to the page that asked for the sign-in (return_target), or to the
-    front page: never to an address outside the portal."""
+    front page: never to an address outside the portal.
+
+    When the database did not take the sign-in, the next page could not find the person and would send them straight
+    back to the sign-in, again and again. So nobody is redirected then: a member gets no session (CannotCheck), an
+    administrator by group or e-mail address gets theirs with the page of cannot_check()."""
     if done.to != "portal":
         return None
     secure = login.config.secure
     if done.session is not None and done.cookie is not None:
         log.info("oidc: signed in: admin=%s via=oidc (%s) to=portal", done.sub, done.via)
-        response: Response = RedirectResponse(return_target(done.back), status_code=303, headers=SIGN_IN_HEADERS)
+        response: Response = (RedirectResponse(return_target(done.back), status_code=303, headers=SIGN_IN_HEADERS)
+                              if done.recorded else cannot_check(done.back))
         response.set_cookie(login.session_cookie, done.cookie, max_age=login.config.session_seconds, path="/",
                             secure=secure, httponly=True, samesite="strict")
+        if not done.recorded:
+            login.uncount(done.sub)
+            return response
         # And a member cookie: a browser leaves the Strict one off when a link from mail or chat opens the portal,
         # and the administrator then still reads it signed in, as a member.
         # As a member in their own right when they are one; otherwise by what makes them an administrator, so the
         # member cookie ends with the administrator role (member_holds).
-        via = member_via(cfg, login, done, accounts) or ("admin-role" if done.via == "role" else "admin")
+        try:
+            member_by = member_via(cfg, login, done, accounts)
+        except accounts_mod.CannotCheck:
+            member_by = None
+        via = member_by or ("admin-role" if done.via == "role" else "admin")
         _, member = login.member_session(done.sub, done.name, via)
         response.set_cookie(login.member_cookie, member, max_age=login.config.session_seconds, path="/",
                             secure=secure, httponly=True, samesite="lax")
         return response
+    if not done.recorded:
+        raise accounts_mod.CannotCheck()
     via = member_via(cfg, login, done, accounts)
     if via is None:
         log.info("oidc: sign-in refused: sub=%s is not a portal member", done.sub)
@@ -509,13 +534,24 @@ class Portal:
 
     def _guarded(self, needs: str, handler: Callable[[Request, Viewer], Awaitable[Response]]):  # type: ignore[no-untyped-def]
         async def endpoint(request: Request) -> Response:
-            viewer = await self.viewer(request)
+            unchecked = bool(request.scope.get(accounts_mod.UNCHECKED_KEY))  # an agent's token (BearerAuth)
+            try:
+                viewer = await self.viewer(request)
+            except accounts_mod.CannotCheck:  # nobody, until the database can say who this still is
+                viewer, unchecked = Viewer("anonymous"), True
             refusal = await self.refusal(request, needs, viewer)
-            return refusal if refusal is not None else await handler(request, viewer)
+            if refusal is None:
+                return await handler(request, viewer)
+            if not unchecked:
+                return refusal
+            if needs == EXPORT or not (_wants_page(request) or _content_type(request) == FORM_TYPE):
+                return accounts_mod.cannot_check()
+            return cannot_check(self.referer_target(request) if request.method == "POST" else self.own_target(request))
         return endpoint
 
     # ---------- who ----------
     async def viewer(self, request: Request) -> Viewer:
+        """Who opens this page; accounts.CannotCheck for a session that rests on what the database cannot say now."""
         if self.login is None:
             return Viewer("anonymous")
         admin = self.login.read_session(request.cookies.get(self.login.session_cookie))
@@ -534,26 +570,28 @@ class Portal:
 
     async def member_holds(self, session: oidc_mod.Session) -> bool:
         """Whether a member cookie still lets its holder in, checked on every request like an administrator's role
-        session (accounts.session_holds), from the same copy of the database (at most accounts.CACHE_SECONDS old, and
-        refused when it could not be read for accounts.STALE_SECONDS). A removed person is out; "role" needs the member
+        session (accounts.session_holds), from the same copy of the database (at most accounts.CACHE_SECONDS old;
+        accounts.CannotCheck when that copy cannot tell). A removed person is out; "role" needs the member
         role, "admin-role" the administrator role, "everyone" a portal without member groups and "group" one with
         them. Group membership itself is only known at sign-in: a person taken out of a member group (or an
         administrator group, for "admin") keeps reading until the cookie expires, COMMONBOOK_OIDC_SESSION_SECONDS,
         as an administrator by group keeps the admin page."""
         if self.accounts is None:  # no people records to check against (a server built without accounts)
             return True
-        state = await self.accounts.person_state(session.sub)
-        if state is None:
-            return False
-        known, member, admin = state
-        if not known:
-            return False
-        return {"everyone": not self.cfg.member_groups, "group": bool(self.cfg.member_groups), "role": member,
-                "admin": True, "admin-role": admin}.get(session.via, False)
+        groups = bool(self.cfg.member_groups)
+        if {"everyone": groups, "group": not groups}.get(session.via, False):
+            return False  # the server's settings changed since: nothing to ask the database
+        return await self.accounts.person_allowed(session.sub, lambda member, admin: {
+            "everyone": True, "group": True, "role": member, "admin": True, "admin-role": admin}.get(session.via, False))
+
+    @staticmethod
+    def own_target(request: Request) -> str:
+        """This page with its query, as return_target allows it."""
+        return return_target(request.url.path + ("?" + request.url.query if request.url.query else ""))
 
     def sign_in_href(self, request: Request) -> str:
         """The sign-in, and back to this page after it (plain /portal/login from the front page)."""
-        wanted = return_target(request.url.path + ("?" + request.url.query if request.url.query else ""))
+        wanted = self.own_target(request)
         return LOGIN_PATH if wanted == HOME_PATH else LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: wanted})
 
     def referer_target(self, request: Request) -> str:
@@ -583,13 +621,20 @@ class Portal:
                 return RedirectResponse(location, status_code=303, headers=SIGN_IN_HEADERS)
             return JSONResponse({"error": t("confirm_needs_session")}, 401, headers=JSON_HEADERS)
         if needs == ADMIN and viewer.signed_in:
-            home = f'<a class="btn" href="{esc(HOME_PATH)}">{esc(t("go_home"))}</a>'
-            return await self.render(request, 403, viewer, "", t("forbidden_title"),
-                                     pages.state("lock", t("forbidden_title"), [t("forbidden")], home))
+            # An administrator can end up here: the browser leaves their Strict cookie off a request that another site
+            # started (a link in web mail or chat, the return from the provider), but not off a link on this page.
+            elsewhere = request.headers.get("sec-fetch-site") == "cross-site"
+            links = [(self.sign_in_href(request), "forbidden_sign_in"), (HOME_PATH, "go_home")]
+            if elsewhere:
+                links.insert(0, (self.own_target(request), "forbidden_open_again"))
+            action = " ".join(f'<a class="btn{" soft" if i else ""}" href="{esc(href)}">{esc(t(key))}</a>'
+                              for i, (href, key) in enumerate(links))
+            return await self.render(request, 403, viewer, "", t("forbidden_title"), pages.state(
+                "lock", t("forbidden_title"),
+                [t("forbidden"), t("forbidden_from_elsewhere" if elsewhere else "forbidden_admin")], action))
         if self.login is not None and not token and _wants_page(request):
             # A person who opened a link: to the sign-in, and back to this page after it.
-            wanted = request.url.path + ("?" + request.url.query if request.url.query else "")
-            location = LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: return_target(wanted)})
+            location = LOGIN_PATH + "?" + urllib.parse.urlencode({NEXT: self.own_target(request)})
             return RedirectResponse(location, status_code=303, headers=SIGN_IN_HEADERS)
         message = t("sign_in_needed") if self.login is not None else t("sign_in_unavailable")
         action = (f'<a class="btn" href="{esc(self.sign_in_href(request))}">{esc(t("sign_in_button"))}</a>'
@@ -682,11 +727,11 @@ class Portal:
                 out[doc.id] = ("open", "")
         return out
 
-    @staticmethod
-    def status_chip(status: tuple[str, str] | None) -> str:
-        """A guideline's status for the viewer, as a chip: text and icon, never colour alone."""
+    def status_chip(self, status: tuple[str, str] | None) -> str:
+        """A guideline's status for the viewer, as a chip: text and icon, never colour alone. Nothing for an anonymous
+        viewer where there is no sign-in."""
         if status is None:
-            return chip(t("status_anonymous"), "line", "lock")
+            return chip(t("status_anonymous"), "line", "lock") if self.login is not None else ""
         kind, at = status
         if kind == "confirmed":
             return f'<span class="chip ok">{icon("check")}{fmt("status_confirmed_on", {"date": when(at, short=True)})}</span>'
@@ -710,13 +755,13 @@ class Portal:
             return await self.unavailable(request, viewer, HOME_PATH, "content_unavailable")
         if content.home and content.home.title != content.home.id:
             title = content.home.title
-        statuses: dict[str, tuple[str, str]] = {}
-        if viewer.signed_in and content.guidelines:
+        statuses: dict[str, tuple[str, str]] | None = None  # None: anonymous, or the store is down
+        if viewer.signed_in:
             try:
-                statuses = await self.statuses(viewer, content.guidelines) or {}
+                statuses = await self.statuses(viewer, content.guidelines) if content.guidelines else {}
             except StoreDown:
-                statuses = {}
-        waiting = [d for d in content.guidelines if statuses.get(d.id, ("open", ""))[0] != "confirmed"]
+                pass
+        waiting = [d for d in content.guidelines if statuses is not None and statuses[d.id][0] != "confirmed"]
         lede = self.md(content.home, "lede md") if content.home else pages.paragraphs(t("home_lead"), cls="lede")
         parts = [f'<div class="hero"><div class="intro"><h1>{esc(title)}</h1>{lede}'
                  f'<search class="find"><form method="get" action="{esc(CATALOG_PATH)}">'
@@ -724,7 +769,7 @@ class Portal:
                  f'<input type="search" id="home-q" name="q" maxlength="{QUERY_MAX}">'
                  f'<button class="btn" type="submit">{esc(t("catalog_button"))}</button></div></form></search></div>\n']
         if content.onboarding:
-            parts.append(self.week(content, statuses if viewer.signed_in else None))
+            parts.append(self.week(content, statuses))
         parts.append("</div>\n")
         doors = (("door_start", START_PATH, "compass", {"count": len(content.onboarding)}),
                  ("door_guidelines", GUIDELINES_PATH, "shield", {}), ("door_connect", CONNECT_PATH, "plug", {}),
@@ -736,7 +781,9 @@ class Portal:
                          f'<p class="go">{esc(t(key + "_go"))}</p></li>')
         parts.append("</ul>\n")
         if viewer.signed_in and content.guidelines:
-            if waiting:
+            if statuses is None:
+                parts.append(f'<section class="band"><p>{icon("alert")}{esc(t("home_confirm_unknown"))}</p></section>\n')
+            elif waiting:
                 first = link(GUIDELINE_PATH, {"id": waiting[0].id})
                 parts.append(f'<section class="band sun" aria-labelledby="band-h"><h2 id="band-h">'
                              f'{esc(plural("home_to_confirm_count", len(waiting)))}</h2><ul>'
@@ -948,9 +995,8 @@ class Portal:
                          f'{esc(t("confirmed_banner_title"))}</span><p>{body}</p><div class="next">{follow}</div></div>\n')
         parts.append(pages.breadcrumb([(t("guidelines_title"), esc(GUIDELINES_PATH)), (doc.title, None)]))
         parts.append(f"<h1>{esc(doc.title)}</h1>\n")
-        line = self.status_chip(status) if status is not None else (
-            chip(t("status_anonymous"), "line", "lock") if not store_down else "")
-        if kind in ("open", "changed") or (status is None and not store_down):
+        line = self.status_chip(status) if not store_down else ""
+        if line and kind != "confirmed":
             line += f' <a href="#confirm">{esc(t("guideline_go_confirm"))}</a>'
         parts.append(f'<p class="statusline">{line}</p>\n' if line else "")
         parts.append(self.version_line(doc))
@@ -1435,7 +1481,12 @@ class Portal:
             read = fmt("content_revision", {"when": when(content.read_at)}, revision=_revision_text(content.revision))
             body += f'<p class="meta">{read}</p>\n'
             if content.skipped:
-                body += pages.paragraphs(plural("content_skipped", len(content.skipped)), cls="meta")
+                shown = "".join(f"<li>{esc(line)}</li>" for line in content.skipped[:SKIPPED_SHOWN])
+                body += (f'<section aria-labelledby="skipped-h"><h2 id="skipped-h">{esc(t("content_skipped_title"))}</h2>'
+                         + pages.paragraphs(plural("content_skipped", len(content.skipped))) + f"<ul>{shown}</ul>")
+                if len(content.skipped) > SKIPPED_SHOWN:
+                    body += pages.paragraphs(t("content_skipped_more", count=SKIPPED_SHOWN), cls="meta")
+                body += "</section>\n"
         return await self.render(request, 200, viewer, ADMIN_PATH, title, body)
 
     async def people(self) -> list[dict] | None:

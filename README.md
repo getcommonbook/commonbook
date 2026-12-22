@@ -11,6 +11,8 @@ Every engineer now has a small army of agents, and each one only sees what its o
 ## What it does
 
 - **`find_existing`**: an MCP tool that searches an index of your git repositories (skills, MCP servers, scripts and CLIs with a README, docs) and shows owner, version and how recently it changed per hit. Hits below a relevance floor (cosine similarity 0.40, `COMMONBOOK_FIND_MIN_SIM`) are left out; when nothing passes, it says so with the best score.
+- **Sharing**: an agent proposes a skill or an MCP server from someone's own machine, an administrator approves it on the `/admin` page, and other agents can use it. See [Share skills](docs-site/src/content/docs/guides/share-skills.md).
+- **Portal**: `/portal`, the same knowledge for people in a browser, with help for new colleagues, news, and guidelines to confirm. Optional. See [the portal](docs-site/src/content/docs/guides/portal.md).
 - **Skills as code**: a skill is a folder in git. A pull request runs the [skill gate](integrations/skill-gate/README.md) first: structure, a security check, and an eval with and without the skill. `integrations/skill-gate/template/` is a ready skills repository for GitHub and Gitea.
 - **Documentation site**: `docs-site/` (Astro Starlight, with search), published to GitHub Pages: install, configuration, the skill gate and the FAQ.
 
@@ -24,7 +26,7 @@ Commonbook is built in spare time. Expect gaps, breaking changes and slow replie
 
 ## Quick start
 
-Early work in progress: indexing, search, the MCP server and the Claude Code hook run. Needs [uv](https://docs.astral.sh/uv/)
+This runs the index and the search from a checkout. It needs [uv](https://docs.astral.sh/uv/)
 and Python 3.14 (uv fetches it), plus Postgres with pgvector (`compose.yaml`). For a full install with Docker Compose,
 see the documentation site (`docs-site/`, page *Install*).
 

@@ -4,7 +4,8 @@
 One cycle = commonbook-index (incremental on the head commit) followed by commonbook-load. Each cycle
 logs one JSON line on stdout. With a gold set (--gold or $COMMONBOOK_EVAL_GOLD) the retrieval eval runs after
 a cycle that changed the index, when the gold set changed, or when the last run is a day old; it is stored in
-eval_runs and logged as one line too. A failed eval never fails the cycle. A failed cycle is logged and retried after the interval; the process only
+eval_runs and logged as one line too. A failed eval never fails the cycle. A failed cycle is logged and retried after the interval, and
+still deletes the searches and reuse signals that are past their retention; the process only
 ends on SIGTERM/SIGINT (or after one cycle with --once). Tokens are read from the environment by the
 indexer and never logged: error text is scrubbed first of every secret-looking environment value, the variables
 the config names as token_env, and the password in COMMONBOOK_DSN. A repository that fails to index or load is
@@ -66,6 +67,21 @@ def cycle(config: Path, cache: Path, out: Path) -> dict:
     return {"index": index, "db": db, "seconds": round(time.time() - t0, 1)}
 
 
+def prune(config: Path) -> dict:
+    """Delete what is past its retention after a cycle that failed: Store.sync() does it, and never got there. The
+    days COMMONBOOK_SEARCH_RETENTION_DAYS promises count also while a forge or a load keeps failing. Never raises."""
+    try:
+        store = Store()
+        try:
+            db = store.prune()
+        finally:
+            store.close()
+    except Exception as e:
+        db = {"searches_pruned": None, "signals_pruned": None,
+              "failed": [f"search log retention: {type(e).__name__}: {str(e)[:300]}"]}
+    return {**db, "failed": [_redact(str(f), config) for f in db["failed"]]}
+
+
 def _changed(stats: dict) -> bool:
     db = stats.get("db") or {}
     return bool(db.get("loaded") or db.get("dropped"))
@@ -107,7 +123,8 @@ def serve(a: argparse.Namespace, stop: threading.Event, sleep: Callable[[float],
                     _log({"event": "eval", "ok": False, "error": _redact(f"{type(e).__name__}: {e}", a.config)[:500]})
         except (Exception, SystemExit) as e:  # SystemExit: Store.ensure() refuses a database built with another model
             failed = True
-            _log({"event": "cycle", "ok": False, "error": _redact(f"{type(e).__name__}: {e}", a.config)[:500]})
+            _log({"event": "cycle", "ok": False, "error": _redact(f"{type(e).__name__}: {e}", a.config)[:500],
+                  "db": prune(a.config)})
         if a.once:
             break
         sleep(a.interval)

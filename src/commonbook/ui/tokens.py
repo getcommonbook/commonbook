@@ -90,8 +90,8 @@ def tokens_css() -> str:
     light = "".join(f"--{name}:{pair[0]};" for name, pair in TOKENS.items())
     dark = "".join(f"--{name}:{pair[1]};" for name, pair in TOKENS.items())
     fallback = (f"@supports not (color:light-dark(#000,#fff)){{:root{{{light}}}"
-                f"@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{{dark}}}}}"
-                f":root[data-theme=dark]{{{dark}}}}}\n")
+                f"@media screen and (prefers-color-scheme:dark){{:root:not([data-theme=light]){{{dark}}}}}"
+                f"@media screen{{:root[data-theme=dark]{{{dark}}}}}}}\n")
     return f":root{{{props}}}\n{fallback}@media (prefers-contrast:more){{:root{{{more}}}}}\n"
 
 

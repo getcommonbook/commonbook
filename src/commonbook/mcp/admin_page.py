@@ -548,6 +548,9 @@ dialog .actions{margin-block-start:var(--s5)}
   // is shown where the request was made.
   function handleAuth(status, body) {
     var viaToken = mode === "token";
+    // The page asks for several lists at once. The first refusal brought the sign-in back and said why; the others
+    // must not replace that.
+    if (!mode && (status === 401 || status === 403)) { return true; }
     if (status === 401) {
       setToken("");
       showSignIn(viaToken ? "This token was not accepted." : "Your session has ended. Sign in again.");
@@ -853,7 +856,7 @@ dialog .actions{margin-block-start:var(--s5)}
       status.appendChild(make("p", "hint", "This can take a few minutes. You can go on or leave this page: the answer is kept."));
       showElapsed(box, elapsed, Date.now() - 1000 * (Number(state.seconds) || 0));
     } else if (state.state === "failed") {
-      status.appendChild(make("p", "error", "The AI review failed: " + String(state.error || "unknown reason").replace(/\\.$/, "") + "."));
+      status.appendChild(make("p", "error", "The AI review failed: " + String(state.error || "unknown reason").replace(/\.$/, "") + "."));
     }
     box.appendChild(status);
     var label = running ? "AI is reading..." : state.state === "failed" ? "Try the AI review again" :
@@ -1124,7 +1127,7 @@ dialog .actions{margin-block-start:var(--s5)}
           scheduleSession(me.body.expires);
           return;
         }
-        showSignIn("");
+        showSignIn(me.status === 401 ? "" : errorText(me.status, me.body));  // 401: nobody is signed in yet
       });
     }).then(null, function (err) {
       config.tokens = true;

@@ -4,9 +4,10 @@ description: Short answers to the questions people ask first.
 ---
 ### Does my code leave my machines?
 
-No. Commonbook runs on your infrastructure, the embedding model runs locally on the CPU, and there is no telemetry.
-The only outgoing connections are to your forges, and once to download the model. Search texts are stored in your own
-Postgres, see [What is stored](../../guides/production/#what-is-stored).
+Not by default. Commonbook runs on your infrastructure, the embedding model runs locally on the CPU, and there is no
+telemetry. Search texts are stored in your own Postgres. Two options that you switch on yourself do send something out:
+the AI review sends the text of a shared skill to the provider you choose, and sign-in talks to your identity provider.
+[What leaves the server](../../guides/production/#what-leaves-the-server) has the whole list.
 
 ### Do teams have to register their tools?
 
@@ -30,8 +31,9 @@ round.
 
 ### What about secrets in repositories?
 
-Commonbook stores names, paths and short summaries (the first few hundred characters of a description), not whole
-files. It does not scan for secrets, so do not index repositories that hold them in their READMEs or frontmatter.
+For each skill, MCP server, tool and document it indexes, Commonbook stores the name, the path, a short summary and up
+to 8000 characters of its text. The indexer does not scan for secrets, so do not index repositories that hold them in
+those texts. A skill that somebody shares is checked for secrets before it is proposed.
 
 ### How is this different from code search or a service catalogue?
 

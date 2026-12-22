@@ -9,13 +9,17 @@ building the same scripts, skills and tools again. Commonbook gives every agent 
 ## The three parts
 
 1. **Sync** reads the repositories you list in `repos.yaml` on GitHub or Gitea, read-only. It finds four kinds of
-   work in them and loads short descriptions into Postgres with pgvector. Every 15 minutes it fetches again, and it
+   work in them and loads their descriptions and the start of their text into Postgres with pgvector. Every 15
+   minutes it fetches again, and it
    only re-reads repositories whose head commit changed.
 2. **The MCP server** answers the agent. `find_existing` takes a sentence about what the agent is about to do and
    returns the closest existing work that is close enough to count, with owner, version and age. `report_outcome`
    can record what the agent then decided; it is optional.
 3. **Claude Code integration**: a skill that tells the agent when to search, and a small hook that puts the closest
    hits into the agent's context on every task, so it sees them even when it forgets to ask.
+
+The MCP server can do two more things when you set them up: agents can [share skills](../../guides/share-skills/) that
+an administrator approves, and people can use the [portal](../../guides/portal/) in their browser.
 
 ## What it finds
 
@@ -63,6 +67,9 @@ the CPU, and is also indexed for keyword search (BM25). Both result lists are fu
 very close match on meaning is kept near the top even when its words differ. Copies of the same work in several
 repositories are grouped into one hit.
 
+`find_existing` leaves out hits with a cosine similarity below 0.40 (`COMMONBOOK_FIND_MIN_SIM`). When nothing is left, it
+says so and gives the best score it saw.
+
 ## Reuse, extend or build
 
 After a search the agent has three honest options:
@@ -85,7 +92,10 @@ optional `report_outcome`, with a reason for `built`.
   in your own Postgres (see [What is stored](../../guides/production/#what-is-stored)); there is no list of who built
   what twice. With the Claude Code hook on, the log includes the first 1000 characters of each task prompt: see
   [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine).
-- It sends nothing to anyone but your own agents. There is no telemetry: the image switches off the usage reporting of its libraries (`ORT_DISABLE_TELEMETRY`, `HF_HUB_DISABLE_TELEMETRY`). The only outbound traffic is to your forges and, once, the embedding model download from Hugging Face.
+- There is no telemetry: the image switches off the usage reporting of its libraries (`ORT_DISABLE_TELEMETRY`,
+  `HF_HUB_DISABLE_TELEMETRY`). The server connects to your forges and, once, to Hugging Face for the embedding model. The
+  AI review and sign-in, both off until you set them up, connect to the provider you choose: see
+  [What leaves the server](../../guides/production/#what-leaves-the-server).
 - Hits carry metadata and a short quoted summary, never the full text of a file, and they are marked as data. That
   reduces the risk that text in an indexed repository steers your agent, but it does not remove it: indexed text is
   untrusted, so index repositories you trust (see [Configure](../../guides/configure/#sources-reposyaml)).
