@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Admin page: **Review with AI** on a waiting proposal asks the AI reviewer for a judgement, also for a proposal made
+  before the review was set up, and **Review again with AI** replaces an earlier one. It reads the commit shown on the
+  page and refuses when the proposal changed since. API: `POST /admin/api/proposals/<id>/review`.
+
 ## 0.2.0 (2026-12-22)
 
 Upgrade note: from 0.1.0, run one SQL step for the new PostgreSQL image and run the hook installer again. The first
