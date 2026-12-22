@@ -82,6 +82,8 @@ what happened, including:
 
 - `failed`: repositories that could not be read (`index.failed`) or loaded (`db.failed`), each with the reason. One
   failing repository does not stop the others; it is retried next cycle. Forge tokens are redacted from these lines.
+  A source whose repositories could not be listed is here too, by its type, address and owner. Its repositories stay in
+  the index as they were, and the other sources go on. Only when no source can be listed does the whole cycle fail.
   A failing retention step is listed here too.
 - `artifacts` (in `db`): the artifacts written to the database **in this cycle**, not the total. A cycle where no
   repository changed shows `"loaded": 0` and `"artifacts": 0`, for example right after a restart, even when the
@@ -95,8 +97,13 @@ what happened, including:
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
 - `stale` (in `db`): the same repositories while the database serves those kept rows. They leave the list once they
   index successfully.
-- `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS lookups ran out of budget, so
-  some artifacts show the repository owner instead of their CODEOWNERS owner (see [Configure](../configure/#codeowners)).
+- `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS file was not read in full or
+  whose lookups ran out of budget, so some artifacts show the repository owner instead of their CODEOWNERS owner (see
+  [Configure](../configure/#codeowners)).
+
+The job repairs its own files. A cached clone that git cannot update, for example after a run that was stopped
+half-way, is made again. A `state.json` that cannot be read counts as empty, so the next cycle reads every repository
+again.
 
 ## When the database is down
 
@@ -122,7 +129,7 @@ for the lock that needs. When a long query is in the way, that cycle fails and t
 
 ## Upgrading
 
-Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (3, and now 4)
+Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (now 5)
 triggers a one-time full reindex.
 
 ## What is stored

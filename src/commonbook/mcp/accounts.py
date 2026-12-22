@@ -70,7 +70,7 @@ AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # the rule of serve
 ADMINS_ENV = "COMMONBOOK_ADMINS"  # server.ADMINS_ENV; a test keeps them equal
 # The Claude Code hook this release comes with, as hook_id() in integrations/claude-code/hooks/commonbook_hint.py gives it.
 # A constant, because the image and the wheel do not hold integrations/; tests/test_hint.py fails when it is out of date.
-SHIPPED_HOOK = "25acc5de5d24"
+SHIPPED_HOOK = "ba847afaa807"
 HOOK_ID = re.compile(r"[0-9a-f]{12}")
 UNAVAILABLE = "the database is unavailable right now; try again later"
 NO_STORE = {"Cache-Control": "no-store"}

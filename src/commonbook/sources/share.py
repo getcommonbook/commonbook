@@ -11,8 +11,9 @@ changes, adds and removes files in that skill's folder only.
 Before anything is sent, every text is checked for secrets and for private details (see find_private). The check
 names the file, the line and the kind of finding, never the value. The proposal does not record who sent it.
 
-Standard library only. Gitea is the only forge for now. The token is sent as a header, never put in a URL or a
-log line, and error text from the forge is not passed on.
+The name and description are read by the indexer's own code (indexer/detect.py), so a proposal that is accepted is
+indexed under what the administrator saw. Gitea is the only forge for now. The token is sent as a header, never put in
+a URL or a log line, and error text from the forge is not passed on.
 """
 from __future__ import annotations
 
@@ -26,12 +27,14 @@ import logging
 import os
 import re
 import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from ..indexer.detect import NAME_CHARS, FrontmatterError, clean_line, hidden, read_frontmatter
 from .forges import _OPENER, check_url
 
 log = logging.getLogger("commonbook.share")
@@ -117,32 +120,35 @@ def slug(name: str) -> str:
 
 
 def frontmatter(skill_md: str, file: str = "SKILL.md") -> dict[str, str]:
-    """name and description from the frontmatter of a SKILL.md or MCP.md, the two fields the indexer needs. A small reader for
-    `key: value` lines (quotes stripped, `>`/`|` blocks and continuation lines joined); it is a gate, not a YAML
-    parser: the indexer reads the merged file itself."""
-    lines = skill_md.splitlines()
-    if not lines or lines[0].strip() != "---":
+    """name and description from the frontmatter of a SKILL.md or MCP.md, read by the indexer's own reader and cleaned
+    as it cleans them (it shows the first SUMMARY_CHARS characters of the description as the summary). Refused, with
+    what to change: frontmatter the indexer could not read, or a name or description it would index as something else
+    than the text says. The Claude Code hook mirrors the checks that need no YAML (commonbook_hint.py)."""
+    lines = skill_md.removeprefix("\ufeff").split("\n")
+    if lines[0].rstrip() != "---":
         raise ShareError(f"{file} must start with a frontmatter block (--- on the first line)")
+    closing = next((i for i, line in enumerate(lines[1:], 1) if line.startswith("---")), 0)
+    if not closing or lines[closing].rstrip() != "---":
+        raise ShareError(f"the frontmatter block of {file} is not closed with ---")
     try:
-        end = next(i for i, line in enumerate(lines[1:], 1) if line.strip() == "---")
-    except StopIteration:
-        raise ShareError(f"the frontmatter block of {file} is not closed with ---") from None
+        meta, _ = read_frontmatter(skill_md)
+    except FrontmatterError as e:
+        where = f" (line {e.line})" if e.line else ""
+        raise ShareError(f"the frontmatter of {file} is not YAML the index can read{where}; for a text with a colon, "
+                         "a # or quotes, write \"description: >\" and put the text on the next line, indented") from None
     fields: dict[str, str] = {}
-    key = None
-    for line in lines[1:end]:
-        m = re.match(r"([A-Za-z_][A-Za-z0-9_-]*):(.*)$", line)
-        if m:
-            key, value = m.group(1), m.group(2).strip()
-            if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
-                value = value[1:value.find(value[0], 1)]  # a quoted value ends at its closing quote
-            else:
-                value = re.sub(r"\s+#.*$", "", value)  # a YAML comment after a plain value
-            fields[key] = "" if value in (">", "|", ">-", "|-", ">+", "|+") else value
-        elif key and line[:1] in (" ", "\t"):
-            fields[key] = f"{fields[key]} {line.strip()}".strip()
-    name, description = fields.get("name", ""), fields.get("description", "")
+    for key in ("name", "description"):
+        value = meta.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ShareError(f"the {key} in the frontmatter of {file} is not read as text; put it between double quotes")
+        if sum(re.match(rf"['\"]?{key}['\"]?\s*:", line) is not None for line in lines[1:closing]) > 1:
+            raise ShareError(f"the frontmatter of {file} has more than one {key}; keep one")
+        fields[key] = clean_line(value or "", SKILL_MD_MAX)
+    name, description = fields["name"], fields["description"]
     if not name:
         raise ShareError(f"the frontmatter of {file} needs a name")
+    if len(name) > NAME_CHARS:
+        raise ShareError(f"the name in the frontmatter of {file} is longer than {NAME_CHARS} characters")
     if len(description) < DESCRIPTION_MIN:
         raise ShareError(f"the frontmatter of {file} needs a description of at least {DESCRIPTION_MIN} characters")
     return {"name": name, "description": description}
@@ -164,18 +170,26 @@ _FINDINGS: tuple[tuple[str, re.Pattern[str], object], ...] = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), None),
     ("access token", re.compile(
         r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}"
-        r"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,})"), None),
+        r"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}"
+        # a Slack webhook is a secret as a whole; the example in Slack's own documentation ends in a row of X
+        r"|hooks\.slack\.com/(?:services|workflows|triggers)/\w{1,40}/\w{1,40}/(?:\w{1,40}/)?(?!X+\b)\w{16,})"), None),
     ("JSON web token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,4000}\.[A-Za-z0-9_-]{10,4000}\.[A-Za-z0-9_-]{5}"), None),
     ("authorization header", re.compile(r"(?i)\bauthorization:\s{0,5}(?:token|basic|bearer)\s{1,5}(?P<value>[^\s'\"<>{}$]{16,})"), _mixed),
     ("bearer token", re.compile(r"(?i)\bbearer\s{1,5}(?P<value>[A-Za-z0-9._~+/-]{20,})"), _mixed),
     ("password in a URL", re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^\s/:@]{1,100}:[^\s/@]{1,200}@"), None),
+    # The name may be quoted ("api_key": "..."), with the quotes escaped too. Not a value: a web address (one that holds
+    # a password is found above), a call or lookup in code, without quotes (hashlib.sha256(...)), and a placeholder like
+    # your-token-1.
     ("secret value", re.compile(
-        r"(?i)(?:password|passwd|secret|token|api[_-]?key)\w{0,40}\s{0,5}[:=]\s{0,5}['\"]?(?P<value>[^\s'\"<>{}$()\[\]`]{12,})"),
+        r"(?i)(?:password|passwd|secret|token(?!iz)|api[_-]?key)\w{0,40}(?:\\?['\"])?\s{0,5}[:=]\s{0,5}"
+        r"(?:\\?['\"]|(?![\w.]{1,80}[(\[]))(?!https?://|your[_-])(?P<value>[^\s'\"<>{}$()\[\]`]{12,})"),
      _mixed),
     ("e-mail address", re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?!example\.)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), None),
-    ("private IP address", re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}(?![\d.])"), _private_v4),
-    ("home folder path", re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\Users\\)(?!(?:you|user|username|me|name)\b)[A-Za-z0-9._-]+"), None),
+    ("private IP address", re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}(?!\d|\.\d)"), _private_v4),
+    ("home folder path", re.compile(
+        r"(?:/home/|/Users/|[A-Za-z]:\\Users\\)"
+        r"(?!(?:you|user|me|name|(?:user|your)[_-]?name)(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))[A-Za-z0-9._-]+"), None),
 )
 FINDINGS_MAX = 20
 
@@ -222,10 +236,10 @@ def _shown(path: object) -> str:
 # name and description of its own to the index, so no part of a path may have one of these names, in any case.
 MARKER_NAMES = ("skill.md", "mcp.md", "package.json", "pyproject.toml")
 NESTED_MARKER_NAMES = ("readme.md",)
-# Characters a reader does not see or that turn text around: zero-width and direction marks, bidi embeddings,
-# overrides and isolates, the Unicode line and paragraph separators, a byte order mark past the first character,
-# and C0/C1 control characters other than tab, line feed and carriage return.
-_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+# Characters a reader does not see or that turn text around: the ones the indexer removes (detect.hidden, which says
+# where a joiner or an emoji selector may stand), and the Unicode line and paragraph separators. A byte order mark is
+# fine as the first character of a text.
+_HIDDEN = hidden("\u2028\u2029")
 _SURROGATE = re.compile("[\ud800-\udfff]")  # a lone surrogate: no UTF-8 for it
 
 
@@ -243,8 +257,8 @@ def check_text(where: str, text: str) -> None:
         raise ShareError(f"{where} line {_line(text, m.start())} is not valid Unicode text (a lone surrogate)")
     m = _HIDDEN.search(text, 1 if text.startswith("\ufeff") else 0)
     if m:
-        raise ShareError(f"{where} line {_line(text, m.start())} holds an invisible, bidi or control character; "
-                         "remove it")
+        raise ShareError(f"{where} line {_line(text, m.start())} holds an invisible, bidi or control character "
+                         f"(U+{ord(m.group()):04X}) in a place where it has no use; remove it")
 
 
 def check_path(path: object, main: str = "SKILL.md") -> list[str]:
@@ -339,15 +353,18 @@ def findings(skill_md: str, files: list[tuple[str, str]] | None = None, main: st
 
 
 def _call(target: Target, method: str, path: str, body: dict | None = None,  # type: ignore[no-untyped-def]
-          kind: type | tuple[type, ...] = dict):
+          kind: type | tuple[type, ...] | None = dict):
     """One call to the forge's API for the shared repository; the JSON answer must be a `kind` (dict or list, or a
-    tuple of both). An empty answer (204) counts as an empty `kind` (the first of a tuple)."""
+    tuple of both). An empty answer (204) counts as an empty `kind` (the first of a tuple). None: the answer is not
+    read, for a call that repeats what it was sent (it can be over ANSWER_MAX)."""
     url = f"{target.base_url}/api/v1/repos/{target.repo}{path}"
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={
         "Accept": "application/json", "Content-Type": "application/json", "User-Agent": "commonbook-share",
         "Authorization": f"token {target.token}"})
     with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
+        if kind is None:
+            return None
         raw = r.read(ANSWER_MAX)
     answer = json.loads(raw) if raw.strip() else (kind[0] if isinstance(kind, tuple) else kind)()
     if not isinstance(answer, kind):
@@ -443,17 +460,19 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
     # Gitea's change-files call (POST /contents): every file in one commit on the new branch, made from `branch`.
     operations = [{"operation": "create", "path": f"{folder}/{name}/{path}",
                    "content": base64.b64encode(text.encode()).decode()} for path, text in [(file, skill_md), *extra]]
+    made = False  # whether the branch may be there
     try:
         base = _default_branch(target)
-        waiting = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
-        if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in waiting):
+        if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in _open_pulls(target)):
             raise ShareError(f"a {label} named {name} is already waiting for approval", 409)
         if update:
             operations, done = _update_operations(target, base, name, {file: skill_md, **dict(extra)}, update)
+        made = True
         try:
             _call(target, "POST", "/contents", {"branch": base, "new_branch": branch,
-                                                "message": title, "files": operations})
+                                                "message": title, "files": operations}, kind=None)
         except urllib.error.HTTPError as e:
+            made = e.code >= 500
             # Gitea answers 422 for a file that is already there, but also for a branch that exists or a path it
             # refuses; only a folder of this name on the default branch is "already there".
             if e.code == 422 and not update and _exists(target, f"{folder}/{name}", base):
@@ -462,14 +481,36 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
         pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": title, "body": BODY})
     except ShareError:
         raise
-    except urllib.error.HTTPError as e:
-        raise ShareError(f"the shared skills repository refused the proposal (HTTP {e.code}); "
-                         "tell the Commonbook administrator") from None
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException) as e:  # urllib's HTTPError is an OSError
+        if made:
+            _delete_branch(target, branch)
+        if isinstance(e, urllib.error.HTTPError):
+            raise ShareError(f"the shared skills repository refused the proposal (HTTP {e.code}); "
+                             "tell the Commonbook administrator") from None
         raise ShareError("the shared skills repository could not be reached; try again later") from None
     link, number = pull.get("html_url"), pull.get("number")
     return {"name": name, "url": link if isinstance(link, str) else "", "id": number if isinstance(number, int) else 0,
             "sha": _head_sha(pull), "update": done}
+
+
+def _open_pulls(target: Target) -> list:
+    """The oldest PROPOSALS_MAX open pull requests of the shared repository, oldest first."""
+    found: list = []
+    for page in range(1, PROPOSALS_MAX // PULLS_PAGE + 1):
+        pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PULLS_PAGE}&page={page}", kind=list)
+        found += pulls
+        if len(pulls) < PULLS_PAGE:
+            break
+    return found
+
+
+def _delete_branch(target: Target, branch: str) -> None:
+    """Remove the branch of a proposal that is over or never became one. A branch that stays is clutter, no proposal,
+    so a failure is only logged."""
+    try:
+        _call(target, "DELETE", "/branches/" + urllib.parse.quote(branch, safe="/"), kind=None)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        log.warning("the branch %s of the shared repository could not be removed (%s)", branch, type(e).__name__)
 
 
 def _exists(target: Target, path: str, ref: str) -> bool:
@@ -488,7 +529,7 @@ def _exists(target: Target, path: str, ref: str) -> bool:
 _BRANCH = re.compile(r"(share|share-mcp|share-update)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
 _KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()} | {UPDATE_PREFIX: "skill"}
 PROPOSALS_MAX = 50
-HANDLED_PAGE = 25  # pull requests of one call: each can hold a review, and an answer is read up to ANSWER_MAX
+PULLS_PAGE = 25  # pull requests of one call: each can hold a review, and an answer is read up to ANSWER_MAX
 # Tree listings (GET /git/trees/{sha}): entries asked for per page (Gitea caps it at DEFAULT_GIT_TREES_PER_PAGE,
 # 1000 unless the forge's administrator changed it), and at most this many entries in one folder of the shared
 # repository (its top, or skills/ or mcps/) before the listing is given up as not a proposal.
@@ -498,7 +539,11 @@ TREE_MAX = 20_000
 FOLDER_ENTRIES_MAX = DEPTH_MAX * (FILES_MAX + 1)
 _TREE_MODE = "040000"
 _FILE_MODES = ("100644", "100755")  # a plain or an executable file; a symlink is 120000, a submodule 160000
-_REVIEW_MARK = re.compile(r"<!-- commonbook-review:([A-Za-z0-9+/=]{1,8000}):([0-9a-f]{64}) -->")
+# The longest review (review.py: 600 characters and 8 points of 200) takes 4 bytes a character and a third more as base64.
+REVIEW_MARK_MAX = 16_000
+_REVIEW_MARK = re.compile(rf"<!-- commonbook-review:([A-Za-z0-9+/=]{{1,{REVIEW_MARK_MAX}}}):([0-9a-f]{{64}}) -->")
+MERGE_LOOKS = 5  # after a merge call without an answer: how often to look whether it went through
+MERGE_LOOK_SECONDS = 2.0  # and how long to wait before each look
 _SHA = re.compile(r"[0-9a-f]{40,64}")
 VERDICTS = ("ok", "doubt", "reject")
 
@@ -721,7 +766,7 @@ def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
     """The SKILL.md (or MCP.md) and the extra files of a proposal at commit `sha`, exactly the files that commit
     adds or changes, and what a new version does to the skill's files; None when it is not shaped like a proposal or a
     text is not within the limits propose() holds. The SKILL.md is there also when a new version leaves it alone."""
-    shaped = _proposal_files(target, pull, kind, name, sha, cache)
+    shaped = _proposal_files(target, pull, kind, name, sha, cache) if sha else None
     if shaped is None:
         return None
     extra, update = shaped
@@ -796,32 +841,45 @@ def proposals(target: Target) -> list[dict]:
     its extra files as [{"path", "text"}] sorted by path, for a new version of a shared skill what changes ("update", see
     _update_shown; its "files" are then only the added and changed ones), when, the pattern findings on every file (they may have
     changed since they were sent) and the AI review when one was attached. Every text is read at the head commit
-    `sha`, the one approve() is bound to."""
+    `sha`, the one approve() is bound to. A proposal whose text cannot be shown, for one because somebody changed it on
+    the forge, holds its name too: it is listed with id, kind, name, sha, when, and "unreadable": True only, and reject()
+    takes it."""
     base = _default_branch(target)
-    pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
-    found = []
+    found: list[dict] = []
     cache: dict = {}  # tree listings by object id: proposals made from the same commit share its trees
-    for pull in pulls:
+    for pull in _open_pulls(target):
         what = _proposal(pull, target, base) if isinstance(pull, dict) else None
-        sha = _head_sha(pull) if isinstance(pull, dict) else ""
-        if what is None or not sha or not isinstance(pull.get("number"), int):
+        if what is None or not isinstance(pull.get("number"), int):
             continue
         kind, name = what
+        sha, created = _head_sha(pull), pull.get("created_at")
+        entry = {"id": pull["number"], "kind": kind, "name": name, "sha": sha,
+                 "created": created if isinstance(created, str) else ""}
         try:
             texts = _proposal_texts(target, pull, kind, name, sha, cache)
             update = _update_shown(target, name, pull["merge_base"], texts[2]) if texts and texts[2] else None
         except (urllib.error.HTTPError, ValueError):
-            continue  # the branch or a file is gone, or the forge describes it in a way a proposal is not
+            texts = None  # the branch or a file is gone, or the forge describes it in a way a proposal is not
         if texts is None:
+            found.append(entry | {"unreadable": True})
             continue
         text, extra, _ = texts
-        created = pull.get("created_at")
-        found.append({"id": pull["number"], "kind": kind, "name": name, "sha": sha, "skill_md": text,
-                      "files": [{"path": path, "text": body} for path, body in extra], "update": update,
-                      "created": created if isinstance(created, str) else "",
-                      "checks": findings(text, extra, SHARED[kind][1]),
-                      "review": _review_of(target, pull.get("body"), sha)})
+        unusable = _unusable(text, kind)
+        found.append(entry | {"skill_md": text, "files": [{"path": path, "text": body} for path, body in extra],
+                              "update": update, "checks": ([unusable] if unusable else [])
+                              + findings(text, extra, SHARED[kind][1]),
+                              "review": _review_of(target, pull.get("body"), sha)})
     return found
+
+
+def _unusable(text: str, kind: str) -> str | None:
+    """Why the index could not list this SKILL.md or MCP.md by its name and description (changed on the forge, or
+    proposed before share_skill read it as the index does); None when it can."""
+    try:
+        frontmatter(text, SHARED[kind][1])
+    except ShareError as e:
+        return str(e)
+    return None
 
 
 @_forge("list the handled proposals")
@@ -830,8 +888,8 @@ def handled(target: Target) -> list[dict]:
     ("approved" or "rejected"), whether it was a new version, when, and the AI review when one was attached. Their texts are not read."""
     base = _default_branch(target)
     found: dict[int, dict] = {}
-    for page in range(1, PROPOSALS_MAX // HANDLED_PAGE + 1):
-        pulls = _call(target, "GET", f"/pulls?state=closed&sort=recentupdate&limit={HANDLED_PAGE}&page={page}", kind=list)
+    for page in range(1, PROPOSALS_MAX // PULLS_PAGE + 1):
+        pulls = _call(target, "GET", f"/pulls?state=closed&sort=recentupdate&limit={PULLS_PAGE}&page={page}", kind=list)
         for pull in pulls:
             what = _proposal(pull, target, base, "closed") if isinstance(pull, dict) else None
             if what is None or not isinstance(pull.get("number"), int):
@@ -841,24 +899,18 @@ def handled(target: Target) -> list[dict]:
             found[pull["number"]] = {
                 "id": pull["number"], "kind": what[0], "name": what[1], "outcome": "approved" if merged else "rejected",
                 "update": _is_update(pull), "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
-        if len(pulls) < HANDLED_PAGE:
+        if len(pulls) < PULLS_PAGE:
             break
     return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)
 
 
-def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str, str, dict, str]:
-    """(kind, name, pull request, head commit) of one open proposal; ShareError 404 for anything else. With `read`, its
-    texts at the head commit must also be within the limits, as proposals() shows them."""
+def _open_proposal(target: Target, number: int) -> tuple[str, str, dict]:
+    """(kind, name, pull request) of one open proposal, readable or not; ShareError 404 for anything else."""
     pull = _call(target, "GET", f"/pulls/{number}")
     what = _proposal(pull, target, _default_branch(target))
-    sha = _head_sha(pull)
-    if what is None or not sha:
+    if what is None:
         raise ShareError("this proposal is no longer there", 404)
-    shaped = (_proposal_texts(target, pull, *what, sha) if read
-              else _proposal_files(target, pull, *what, sha))
-    if shaped is None:
-        raise ShareError("this proposal is no longer there", 404)
-    return what[0], what[1], pull, sha
+    return what[0], what[1], pull
 
 
 @_forge("approve the proposal")
@@ -867,10 +919,17 @@ def approve(target: Target, number: int, sha: str) -> str:
     that changed since is refused, and the forge is told to merge that commit only. Every file the pull request
     changes must be a file of the proposal's folder (see _proposal_files), so what is merged is what the admin page
     showed. A new version is refused when the skill itself changed since it was proposed: the forge would mix the two
-    into a text nobody read. Returns the folder name."""
-    kind, name, pull, current = _open_proposal(target, number, read=True)
+    into a text nobody read. So is one the index could not list by its name. Returns the folder name."""
+    kind, name, pull = _open_proposal(target, number)
+    current = _head_sha(pull)
+    texts = _proposal_texts(target, pull, kind, name, current)
+    if texts is None:
+        raise ShareError("this proposal is no longer there", 404)
     if not sha or sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
+    unusable = _unusable(texts[0], kind)
+    if unusable:
+        raise ShareError(f"{unusable}. Reject this proposal and have it proposed again", 409)
     default = _default_branch(target)
     if _is_update(pull):
         cache: dict = {}
@@ -889,19 +948,36 @@ def approve(target: Target, number: int, sha: str) -> str:
             raise ShareError("this proposal cannot be approved as it is (it conflicts with the shared skills, or the "
                              "repository does not let Commonbook merge); if something else was approved just now, "
                              "try again in a moment", 409) from None
-        raise
+        if e.code < 500 or not _merged_after_all(target, number, sha):
+            raise
+    except (OSError, ValueError, http.client.HTTPException):  # no answer in time, or half of one
+        if not _merged_after_all(target, number, sha):
+            raise ShareError("the storage repository did not say in time whether it approved this proposal; refresh in "
+                             "a moment to see, and try again if it is still here", 503) from None
     return name
+
+
+def _merged_after_all(target: Target, number: int, sha: str) -> bool:
+    """Whether the forge merged commit `sha` of this pull request, although its answer to the merge call was lost: a
+    slow forge finishes after the call timed out."""
+    for _ in range(MERGE_LOOKS):
+        time.sleep(MERGE_LOOK_SECONDS)
+        try:
+            pull = _call(target, "GET", f"/pulls/{number}")
+        except (OSError, ValueError, http.client.HTTPException):
+            continue
+        if pull.get("merged") is True:
+            return _head_sha(pull) == sha
+    return False
 
 
 @_forge("reject the proposal")
 def reject(target: Target, number: int) -> str:
-    """Close one open proposal and remove its branch. Returns the skill's folder name."""
-    _, name, pull, _ = _open_proposal(target, number)
+    """Close one open proposal and remove its branch, also when its text cannot be shown. Returns the skill's folder
+    name."""
+    _, name, pull = _open_proposal(target, number)
     _call(target, "PATCH", f"/pulls/{number}", {"state": "closed"})
-    try:
-        _call(target, "DELETE", "/branches/" + urllib.parse.quote(pull["head"]["ref"], safe="/"))
-    except (urllib.error.HTTPError, OSError, ValueError, http.client.HTTPException):
-        pass  # the proposal is closed; a branch that stays behind is clutter, not a proposal
+    _delete_branch(target, pull["head"]["ref"])
     return name
 
 
@@ -926,8 +1002,8 @@ def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, lis
 def attach_review(target: Target, number: int, review: dict, sha: str) -> None:
     """Keep the AI review with the proposal (in the text of the pull request), for the admin page. It is signed
     and names the commit it judged, so nobody else can put a review there and it does not outlive a change."""
-    packed = base64.b64encode(json.dumps({"sha": sha, "review": review}).encode()).decode()
-    if len(packed) > 8000:
+    packed = base64.b64encode(json.dumps({"sha": sha, "review": review}, ensure_ascii=False).encode()).decode()
+    if len(packed) > REVIEW_MARK_MAX:
         raise ValueError("review too long")
     signed = hmac.new(_review_key(target), packed.encode(), hashlib.sha256).hexdigest()
     _call(target, "PATCH", f"/pulls/{number}", {"body": f"{BODY}\n<!-- commonbook-review:{packed}:{signed} -->\n"})

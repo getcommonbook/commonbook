@@ -104,7 +104,8 @@ def _credentials(repo: Repo) -> Iterator[dict]:
 
 
 def _run(args: list[str], cwd: Path | None, env: dict, timeout: float) -> subprocess.CompletedProcess:
-    r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
+                       timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {r.stderr.strip()[:300]}")
     return r
@@ -127,31 +128,49 @@ def _remove_clone(dest: Path, cache: Path) -> None:
     shutil.rmtree(dest)
 
 
+def _clone(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
+    """A new clone at dest. It is made beside the cached one, which stays when this fails."""
+    with tempfile.TemporaryDirectory(prefix=".clone-", dir=cache) as td:
+        fresh = Path(td) / "repo"
+        _git(["clone", "--config", "core.symlinks=false", "--depth", "1", "--branch",
+              repo.default_branch, "--single-branch", repo.clone_url, str(fresh)], None, env)
+        if dest.is_symlink() or dest.exists():
+            _remove_clone(dest, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fresh.rename(dest)
+
+
 def checkout(repo: Repo, cache: Path) -> tuple[Path, str]:
-    """Bring the cached copy to the default branch head; return (path, sha)."""
+    """Bring the cached copy to the default branch head; return (path, sha). A cached copy git cannot update (a lock
+    a stopped run left behind, a damaged file) is replaced by a new clone. The clone URL is given on every fetch, so a
+    changed one takes effect."""
     dest = cache / repo.key
+    cache.mkdir(parents=True, exist_ok=True)
     with _credentials(repo) as env:
-        if (dest / ".git").exists() and not _symlinks_off(dest, env):
-            _remove_clone(dest, cache)  # made before core.symlinks=false: its symlinks are on disk, start over
-        if not (dest / ".git").exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            _git(["clone", "--config", "core.symlinks=false", "--depth", "1", "--branch",
-                  repo.default_branch, "--single-branch", repo.clone_url, str(dest)], None, env)
+        # A copy made before core.symlinks=false has its symlinks on disk: start over.
+        if not (dest / ".git").exists() or not _symlinks_off(dest, env):
+            _clone(repo, dest, cache, env)
         else:
-            _git(["fetch", "--depth", "1", "origin", repo.default_branch], dest, env)
-            _git(["reset", "--hard", "FETCH_HEAD"], dest, env)
-            _git(["clean", "-fdx", "-q"], dest, env)
+            try:
+                _git(["fetch", "--depth", "1", repo.clone_url, repo.default_branch], dest, env)
+                _git(["reset", "--hard", "FETCH_HEAD"], dest, env)
+                _git(["clean", "-fdx", "-q"], dest, env)
+            except RuntimeError as e:
+                try:
+                    _clone(repo, dest, cache, env)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    raise e from None  # the forge is unreachable, for one: the first error says it best
         sha = _git(["rev-parse", "HEAD"], dest, env)
     return dest, sha
 
 
 def symlinks(path: Path) -> frozenset[str]:
     """Repo-relative paths that git stores as symlinks (mode 120000); with core.symlinks=false they are plain files."""
-    r = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=path, capture_output=True, text=True, timeout=120)
+    r = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=path, capture_output=True, timeout=120)
     if r.returncode != 0:
-        raise RuntimeError(f"git ls-files failed: {r.stderr.strip()[:300]}")
+        raise RuntimeError(f"git ls-files failed: {os.fsdecode(r.stderr).strip()[:300]}")
     out = set()
-    for entry in r.stdout.split("\0"):
+    for entry in os.fsdecode(r.stdout).split("\0"):  # as os.walk names them, also a name that is not UTF-8
         meta, _, name = entry.partition("\t")
         if meta.startswith("120000 "):
             out.add(name)

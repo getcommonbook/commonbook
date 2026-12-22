@@ -1593,9 +1593,20 @@ _SHARE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 # below the top may be a README.md (share.py MARKER_NAMES and NESTED_MARKER_NAMES).
 SHARE_MARKER_NAMES = ("skill.md", "mcp.md", "package.json", "pyproject.toml")
 SHARE_NESTED_MARKER_NAMES = ("readme.md",)
-# Invisible, bidi and control characters share_skill refuses in any text (share.py _HIDDEN); a byte order mark only
-# as the very first character is allowed.
-_SHARE_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+# Invisible, bidi and control characters share_skill refuses in any text (share.py _HIDDEN; detect.py hidden()
+# says where a joiner or an emoji selector may stand); a byte order mark only as the very first character is allowed.
+_SHARE_EMOJI = ("\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff\u24c2\u25a0-\u27bf\u2900-\u297f"
+                "\u2b00-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001faff")
+_SHARE_JOINING = ("\u0600-\u061b\u061d-\u08ff\u0900-\u0dff\u1000-\u109f\u1780-\u17b3\u17b6-\u17ff\u1810-\u18af")
+_SHARE_HIDDEN = re.compile(
+    "[\u2028\u2029"
+    "\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff\u200c\u200d\ufe0e\ufe0f](?:(?<![\u200c\u200d\ufe0e\ufe0f])"
+    "|(?<=[\ufe0e\ufe0f])(?<![" + _SHARE_EMOJI + "0-9#*].)|(?<=[0-9#*][\ufe0e\ufe0f])(?!\u20e3)"
+    "|(?<=\u200c)(?<![" + _SHARE_JOINING + "].)"
+    "|(?<=\u200d)(?<![" + _SHARE_JOINING + _SHARE_EMOJI + "].)(?<![" + _SHARE_EMOJI + "]\ufe0f.)"
+    "|(?<=[" + _SHARE_EMOJI + "\ufe0f]\u200d)(?![" + _SHARE_EMOJI + "]))")
 # Left out of a shared skill, never read: every hidden file or folder (.git, .env, .DS_Store; the server refuses
 # hidden path segments anyway, and a dotfile is where a secret tends to sit), and these generated folders.
 SHARE_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
@@ -1675,13 +1686,13 @@ def _scan_rest(fd: int, rel: str, head: bytes, budget: List[int]) -> None:
 
 
 def _frontmatter_fields(text: str, file: str) -> Dict[str, str]:
-    """The fields of the frontmatter, read exactly as share.py's frontmatter() reads them (the server's gate, not a YAML
-    parser), or NotShareable when there is no such block."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    """The fields of the frontmatter, with the refusals of share.py's frontmatter() that need no YAML parser (only the
+    server has one, so it can still refuse a block that is not valid YAML), or NotShareable when there is no block."""
+    lines = (text[1:] if text.startswith("\ufeff") else text).split("\n")
+    if lines[0].rstrip() != "---":
         raise NotShareable("{} must start with a frontmatter block (--- on the first line)".format(file))
-    end = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == "---"), None)
-    if end is None:
+    end = next((i for i, line in enumerate(lines[1:], 1) if line.startswith("---")), 0)
+    if not end or lines[end].rstrip() != "---":
         raise NotShareable("the frontmatter block of {} is not closed with ---".format(file))
     fields: Dict[str, str] = {}
     key = None

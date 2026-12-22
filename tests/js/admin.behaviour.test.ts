@@ -263,6 +263,22 @@ describe("proposals", () => {
     expect(d.querySelectorAll("article.proposal").length).toBe(0);
   });
 
+  test("a proposal the server could not read is listed with its name and can only be rejected", async () => {
+    const broken = { id: 9, name: "disk-report", kind: "skill", sha: SHA, created: "", unreadable: true };
+    const { d, calls } = page(adminRoutes({ "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [broken] } }),
+      "POST /admin/api/proposals/9/reject": () => ({ status: 200, body: { ok: true } }) }), "t");
+    await settle();
+    const card = d.querySelector("article.proposal")!;
+    expect(card.querySelector("h3")!.textContent).toBe("disk-report");
+    expect(card.textContent).toContain("cannot be shown or approved");
+    expect([...card.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Reject"]);
+    card.querySelector("button")!.click();
+    ([...d.querySelectorAll("dialog button")].find((b) => b.textContent === "Yes, reject") as HTMLElement).click();
+    await settle();
+    expect(calls.some((c: any) => JSON.stringify(c).includes("/admin/api/proposals/9/reject"))).toBe(true);
+    expect(d.querySelector("article.proposal")).toBeNull();
+  });
+
   test("a proposal with a malformed file list is left out, never shown in part", async () => {
     const bad = [
       { ...PROPOSAL, id: 8, files: "reference.md" },

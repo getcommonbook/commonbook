@@ -37,9 +37,13 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "bu
 DOT_DIRS = {".claude", ".github", ".gitea", ".codex", ".agents", ".cursor"}
 TOOL_DIRS = {"bin", "scripts", "script", "tools", "cli", "hack"}
 TOOL_EXT = {".sh", ".bash", ".py", ".ts", ".js", ".mjs", ".rb", ".pl", ""}
-MCP_NPM = re.compile(r"^(@modelcontextprotocol/sdk|fastmcp|mcp-framework)$")
-# One way to match each part (extras are [^\]]*, not .*): linear time on a dependency string of any length.
-MCP_PY = re.compile(r"^(mcp|fastmcp)(\[[^\]]*\])?\s*([<>=!~].*)?$", re.I)
+# A folder with one of these names is a skill or MCP server all the same when it sits in a folder skills/ or mcps/ and
+# holds the file that says so: they are ordinary names for a skill, and share_skill accepts them.
+NAMED_LIKE_SKIPPED = {"skills": "SKILL.md", "mcps": "MCP.md"}
+MCP_NPM = re.compile(r"^(@modelcontextprotocol/(sdk|server)|fastmcp|mcp-framework)$")
+# One way to match each part (extras are [^\]]*, not .*): linear time on a dependency string of any length. After the
+# name comes a version, a version in brackets, a marker (;) or an address (@), or nothing.
+MCP_PY = re.compile(r"^(mcp|fastmcp)(\[[^\]]*\])?\s*([<>=!~(;@].*)?$", re.I)
 MAX_BYTES = 512_000
 SUMMARY_CHARS = 400
 NAME_CHARS = 120
@@ -52,12 +56,37 @@ FRONTMATTER_CHARS = 65_536  # a longer frontmatter block is not parsed (YAML par
 SCAN_CHARS = 4096  # the summary fallbacks look at most this far past a marker
 SCAN_MARKERS = 8  # and at no more than this many markers per file
 
-# Removed from every text field: C0 controls except tab and newline, DEL and C1 controls, zero-width and
-# bidirectional formatting characters (Trojan Source), lone surrogates and the Unicode tag block (invisible text).
-_INVISIBLE = re.compile(
-    "[\x00-\x08\x0b-\x1f\x7f-\x9f­؜᠎​-‏‪-‮⁠-⁤⁦-⁯"
-    "﻿￹-￻\ud800-\udfff\U000e0000-\U000e007f]"
-)
+# Characters that do not show or that turn text around, as a pattern. Removed from every text field here and refused in
+# a proposal (sources/share.py): control characters other than tab, line feed and carriage return, and every code point
+# with the Unicode property Default_Ignorable_Code_Point (zero-width and direction marks, bidi controls, fillers,
+# variation selectors, the tag block), plus the interlinear annotation marks. Three of those have a use in ordinary
+# text and stay when they stand where that use is, so at most one of them per visible character:
+#   U+FE0E and U+FE0F  right after an emoji or symbol, and in a keycap (a digit, # or *, then U+20E3)
+#   U+200D             between two emoji (a family, a profession) and after a letter of a joining script
+#   U+200C             after a letter of a joining script (Persian and Hindi spell words with it)
+# Direction marks have an ordinary use too, in Arabic and Hebrew, but they also reorder what a reader sees.
+_EMOJI = ("\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff\u24c2\u25a0-\u27bf\u2900-\u297f\u2b00-\u2bff"
+          "\u3030\u303d\u3297\u3299\U0001f000-\U0001faff")
+# Arabic, Syriac, N'Ko, the scripts of India and Sri Lanka, Myanmar, Khmer and Mongolian, without the characters among
+# them that are hidden themselves.
+_JOINING = "\u0600-\u061b\u061d-\u08ff\u0900-\u0dff\u1000-\u109f\u1780-\u17b3\u17b6-\u17ff\u1810-\u18af"
+_HIDDEN = (
+    "\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff")
+
+
+def hidden(more: str) -> re.Pattern[str]:
+    """A pattern for one hidden character, or one of `more`. The character comes first and what stands before it is
+    looked up afterwards: that way the search skips ordinary text fast."""
+    return re.compile(
+        f"[{more}{_HIDDEN}\u200c\u200d\ufe0e\ufe0f](?:(?<![\u200c\u200d\ufe0e\ufe0f])"
+        f"|(?<=[\ufe0e\ufe0f])(?<![{_EMOJI}0-9#*].)|(?<=[0-9#*][\ufe0e\ufe0f])(?!\u20e3)"
+        f"|(?<=\u200c)(?<![{_JOINING}].)"
+        f"|(?<=\u200d)(?<![{_JOINING}{_EMOJI}].)(?<![{_EMOJI}]\ufe0f.)|(?<=[{_EMOJI}\ufe0f]\u200d)(?![{_EMOJI}]))")
+
+
+_INVISIBLE = hidden("\r\ud800-\udfff")  # and carriage returns and lone surrogates
 
 
 def clean_text(s: str) -> str:
@@ -171,17 +200,38 @@ class _NoAliasLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
+class FrontmatterError(ValueError):
+    """Frontmatter the indexer cannot use; `line` is the line of the text where reading it stopped, when known."""
+
+    def __init__(self, line: int | None = None):
+        super().__init__("the frontmatter cannot be read")
+        self.line = line
+
+
+def read_frontmatter(text: str) -> tuple[dict, str]:
+    """The frontmatter as a mapping and the text after it. FrontmatterError when there is no closed block of at most
+    FRONTMATTER_CHARS, or it is not a YAML mapping (bad, aliased or absurdly nested)."""
+    text = text.removeprefix("\ufeff")
+    end = text.find("\n---", 3, FRONTMATTER_CHARS) if text.startswith("---") else -1
+    if end < 0:
+        raise FrontmatterError
+    try:
+        meta = yaml.load(text[3:end], Loader=_NoAliasLoader) or {}  # noqa: S506  # SafeLoader subclass
+    except yaml.MarkedYAMLError as e:
+        raise FrontmatterError(e.problem_mark.line + 1 if e.problem_mark else None) from None
+    except (yaml.YAMLError, RecursionError, ValueError):
+        raise FrontmatterError from None
+    if not isinstance(meta, dict):
+        raise FrontmatterError
+    return meta, text[end + 4 :]
+
+
 def _frontmatter(text: str) -> tuple[dict, str]:
-    if text.startswith("---"):
-        end = text.find("\n---", 3, FRONTMATTER_CHARS)
-        if end > 0:
-            try:
-                meta = yaml.load(text[3:end], Loader=_NoAliasLoader) or {}  # noqa: S506  # SafeLoader subclass
-                if isinstance(meta, dict):
-                    return meta, text[end + 4 :]
-            except (yaml.YAMLError, RecursionError, ValueError):  # bad, aliased or absurdly nested frontmatter
-                pass
-    return {}, text
+    """read_frontmatter, with no frontmatter for one that cannot be read."""
+    try:
+        return read_frontmatter(text)
+    except FrontmatterError:
+        return {}, text
 
 
 def _first_paragraph(md: str) -> str:
@@ -218,13 +268,16 @@ def _rel(root: Path, p: Path) -> str:
 def _walk(root: Path, deadline: Deadline):
     for dirpath, dirnames, filenames in os.walk(root):
         deadline.check()  # a tree of many empty directories costs time too
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and (not d.startswith(".") or d in DOT_DIRS))
+        here = Path(dirpath)
+        main = NAMED_LIKE_SKIPPED.get(here.name)
+        dirnames[:] = sorted(d for d in dirnames if (not d.startswith(".") or d in DOT_DIRS) and (
+            d not in SKIP_DIRS or (main is not None and d != "node_modules" and (here / d / main).is_file())))
         for f in sorted(filenames):
-            yield Path(dirpath) / f
+            yield here / f
 
 
 def _read(root: Path, p: Path) -> str:
-    return read_inside(root, p) or ""
+    return (read_inside(root, p) or "").removeprefix("\ufeff")  # a byte order mark, as some Windows editors write
 
 
 def _list(v: object) -> list:

@@ -91,8 +91,7 @@ now. The whole route is described in [Share skills](../../guides/share-skills/).
 What the server does, in this order:
 
 1. It checks `SKILL.md` for the characters no text may hold (see [Path and character rules](#path-and-character-rules))
-   and reads `name` and `description` from its frontmatter. Both are required, and the description needs at least
-   20 characters.
+   and reads `name` and `description` from its [frontmatter](#frontmatter).
 2. It refuses when a skill of that name is already in the index, gives its link and says how to propose a new version.
    With `update` it skips this step.
 3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
@@ -100,8 +99,8 @@ What the server does, in this order:
 4. It checks the other files against the [path and character rules](#path-and-character-rules): how many there are,
    their size, their paths and every text.
 5. It checks every text and every path by pattern for secrets (private keys, access tokens, JSON web tokens,
-   authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`, `token` or
-   `api_key`) and private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the
+   authorization headers and bearer tokens, Slack webhook addresses, a password in a URL, a value after `password`,
+   `secret`, `token` or `api_key`) and private details (e-mail addresses, private IP addresses, home folder paths). A finding stops the
    call. The answer names the file, the line and the kind (`scripts/run.sh line 2: private IP address`), or for a
    path `path of notes/***.md: access token` with the matched part replaced by `***`. It lists at most 20 findings
    and never the value.
@@ -139,11 +138,27 @@ checks above apply to it as to a new skill. The differences:
 - The answer names the changed, added and removed files. Until an administrator approves, agents get the current version.
 - One proposal per skill name can wait, new or not.
 
+#### Frontmatter
+
+`share_skill` and `share_mcp` read the frontmatter with the indexer's own code, so a proposal that is accepted is
+indexed under the name and description the administrator saw. A refusal says what to change. The rules:
+
+- The first line is `---`, and the next line that starts with `---` holds nothing else. A byte order mark before the
+  first line is fine.
+- The block between them is valid YAML without aliases (`*name`). The usual mistake is a colon and a space inside a
+  plain value. Write `description: >` then, and put the text on the next line, indented.
+- `name` and `description` are there once each and are text. A name such as `2024` needs quotes.
+- The name is at most 120 characters, and gives a folder name of 1 to 64 lower case letters, digits and single dashes.
+- The description is at least 20 characters. The index shows the first 400.
+
+The Claude Code hook has no YAML parser. It checks the dashes, the name and the length of the description; only the
+server checks the rest.
+
 #### Path and character rules
 
 This is the full list of rules for the files of a shared skill. `share_skill` refuses a proposal that breaks one of
-them. The Claude Code hook (`commonbook_skills.py --bundle`) checks them on the user's machine, the admin page lists
-only proposals that keep them, and `get_skill` returns only files that keep them.
+them. The Claude Code hook (`commonbook_skills.py --bundle`) checks them on the user's machine, the admin page shows
+and approves only proposals that keep them, and `get_skill` returns only files that keep them.
 
 Sizes:
 
@@ -167,12 +182,23 @@ Paths of the other files:
 Characters, in every text (`SKILL.md` and `MCP.md` included):
 
 - No NUL and no lone surrogate.
-- No invisible, bidi or control characters: zero-width characters and direction marks (U+200B to U+200F), bidi
-  embeddings and overrides (U+202A to U+202E), bidi isolates (U+2066 to U+2069), the line and paragraph separators
-  (U+2028, U+2029), a byte order mark (U+FEFF) anywhere but as the very first character, the C0 controls other than
-  tab, line feed and carriage return, DEL (U+007F) and the C1 controls (U+0080 to U+009F).
+- No control characters: the C0 controls other than tab, line feed and carriage return, DEL (U+007F) and the C1
+  controls (U+0080 to U+009F).
+- No line or paragraph separator (U+2028, U+2029), and a byte order mark (U+FEFF) only as the very first character.
+- No invisible or bidi characters: everything Unicode calls
+  [default ignorable](https://www.unicode.org/reports/tr44/), such as zero-width spaces,
+  direction marks, bidi controls, soft hyphens, word joiners and tag characters, and the interlinear annotation marks
+  (U+FFF9 to U+FFFB). Three of them may stand where ordinary text uses them:
+  - the zero-width non-joiner (U+200C) and joiner (U+200D) right after a letter of a script that joins letters, such
+    as Persian or Hindi;
+  - the joiner between two emoji, as in a family emoji;
+  - the emoji and text selectors (U+FE0F, U+FE0E) right after an emoji or symbol, and in a keycap such as 1️⃣.
 
-A refusal names the path and the line, never the content.
+Direction marks (U+200E, U+200F, U+061C) are refused in Arabic and Hebrew texts too, because they can change the order
+a reader sees. The flags of England, Scotland and Wales are written with tag characters, so they are refused as well.
+The indexer removes the same characters from every text it reads, whoever wrote it.
+
+A refusal names the path, the line and the code of the character (`U+202E`), never the content.
 
 ### `get_skill`
 
@@ -240,7 +266,7 @@ description, never the code. It is listed with `share_skill`, under the same
 |---|---|---|
 | `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
 
-The text (`MCP.md`) starts with a frontmatter block with `name` and `description` (at least 20 characters), followed
+The text (`MCP.md`) starts with a [frontmatter](#frontmatter) block with `name` and `description`, followed
 by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
 where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
 secret, replace private details and show the user the exact text first.
@@ -301,12 +327,17 @@ stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `u
 `[{"path": "...", "text": "..."}]` sorted by path, empty for an MCP server; every text is read at the commit
 `sha`), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
 `<path> line N: kind` for a finding in a text, for example `SKILL.md line 3: e-mail address`, and
-`path of <path>: kind` for a finding in a path, with the matched part replaced by `***`) and `review` (`null`, or
-`verdict`, `summary` and `points`). Approve and reject answer `{"ok": true}`. Any other answer is
+`path of <path>: kind` for a finding in a path, with the matched part replaced by `***`, and first why the index
+could not read the frontmatter, if so) and `review` (`null`, or
+`verdict`, `summary` and `points`). A proposal whose files are not as described below has only `id`, `kind`, `name`,
+`sha`, `created` and `"unreadable": true`. Approve and reject answer `{"ok": true}`. Any other answer is
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.
 
-**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...` or `share-mcp/...`)
-of the shared repository itself (not from a fork), goes into its default branch, and only adds new files inside its
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`
+or `share-mcp/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull
+request is not listed, and approving or rejecting it through Commonbook answers 404.
+
+**What can be approved.** A proposal that only adds new files inside its
 own folder: `skills/<name>/SKILL.md` and at most 50 more under `skills/<name>/` for a skill, only `mcps/<name>/MCP.md`
 for an MCP server. Nothing else may be modified, renamed or deleted; every file must be a plain or executable file
 (git mode `100644` or `100755`; no symlink `120000`, no submodule `160000`) and its path must follow the
@@ -318,12 +349,14 @@ parent, the pull request's `merge_base` (`GET /repos/{owner}/{repo}/git/commits/
 the git trees of the two commits (`GET /repos/{owner}/{repo}/git/trees/{sha}`, every page until `truncated` is
 false): the top of the repository may differ only in `skills` (or `mcps`), that folder only in a new entry
 `<name>`, and that new folder is listed recursively. Trees are compared by object id, so unchanged folders are never
-read. Anything else is not listed, and approving or rejecting it through Commonbook answers 404.
+read. A proposal that is anything else, usually because somebody changed its branch on the forge, is listed as
+`unreadable`: approving it answers 404, and rejecting it works, which frees its name.
 
 **Approval is bound to what was shown.** Approve needs the `sha` of the list entry. If the proposal has changed since
 (a new commit on its branch), the answer is 409 and the administrator has to refresh and read it again. The server
 also tells the forge to merge only that commit. A name that is in the shared list in the meantime gives a 409 as well;
-reject that proposal. A body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
+reject that proposal. So does a `SKILL.md` or `MCP.md` whose [frontmatter](#frontmatter) the index could not read. A
+body that is missing, is not JSON, has another content type or has no valid `sha` gets a 400.
 
 | Status | Meaning |
 |---|---|
@@ -332,10 +365,10 @@ reject that proposal. A body that is missing, is not JSON, has another content t
 | 401 | no token and no valid session, or a token the server does not know |
 | 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
 | 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
-| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
-| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 404 | the proposal is no longer there (already approved or rejected, its branch is gone), it is not a proposal in the sense above, or approve: it cannot be approved in the sense above |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, the index could not read its frontmatter, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
-| 503 | the shared skills repository could not be reached |
+| 503 | the shared skills repository could not be reached, or approve: it did not say in time whether it merged the proposal. The server looks 5 times, 2 seconds apart, before it answers this; load the list again to see how it ended |
 
 The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
 server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
