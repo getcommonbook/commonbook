@@ -1759,18 +1759,20 @@ def test_hint_is_not_floored_by_find_existing():
 @pytest.mark.parametrize("intent", [
     "yes, carry out the plan", "Go ahead with all steps please", "work in parallel where possible",
     "use as many agents as needed", "ja, voer het plan maar uit", "werk zoveel mogelijk parallel met meerdere agents",
-    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2"])
+    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2",
+    "make no assumptions", "stel vragen waar nodig"])
 def test_a_go_ahead_gets_no_hint(intent):
     assert results.hold_reason(intent) == results.HELD_GO
 
 
 @pytest.mark.parametrize("intent", [
     "[from billing-agent] The export is done, 214 invoices, no errors.",
-    "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer. Kun je dat zien?",
+    "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer.",
+    "[relay from ops, session 4] The exporter on db-2 runs again. You don't need to do anything.",
+    "[van ops] De exporter op db-2 draait weer. Je hoeft niets te doen.",
     "[Cross-session idle notice] The session you follow is idle now.",
-    "[from ops] Update: the export runs again.", "[from ops] Done: review-hook installed.",
-    "[from ops] Rotated the token. All the exports run again, in the new bucket.",
-    "[van ops] Ik heb de exporter herstart. Alle facturen staan in het archief, ook de oude.",
+    "[from ops] Thanks for the report.", "[van ops] Dank voor de melding, het is opgelost.",
+    "[from ops] In answer to your question: it is fixed.", "[from ops] FYI: the export runs again.",
     '<pasted_content id="1"> [van ops:2] De migratie is klaar.',
     "<task-notification> <status>completed</status> The background job ended."])
 def test_a_report_from_another_agent_gets_no_hint(intent):
@@ -1786,13 +1788,35 @@ def test_a_report_from_another_agent_gets_no_hint(intent):
     "ok now the invoices of last year", "1. yes 2. rotate the logs",
     "yes, check why the export fails", "ja, zoek uit waarom de export faalt", "yes, merge the invoice branch",
     "akkoord. Herstart daarna de exporter", "yes to 1, for 2 rename the bucket",
+    "make an agent for this", "make a plan with all steps", "yes, use this plan and make an agent for each step",
+    "stel een plan op voor de volgende stappen", "werk het plan uit in stappen", "plan the work for the next ten steps",
     # another agent asks for something
     "[from billing-agent] Can you check why the export stopped?", "[from billing-agent] Check the export of last night",
     "[van facturen-agent] Taak: lees het exportlog", "[from ops] No action needed except: rotate the token",
     "[from ops] Rotate the token of the exporter", "[from ops] The export is done. Archive the invoices of last year.",
     "[from ops] Approved, now rotate the token", "[from ops] You must move the invoices first",
     "[van ops] Herstart de exporter op db-2", "[van ops] Akkoord. Verplaats daarna alle facturen naar het archief.",
+    "[from ops] Investigate why the export fails", "[from ops] Move exporter 2 to db-2",
+    "[from ops] We need a script that rotates the logs", "[from ops] Next: migrate db-2",
+    "[van ops] Onderzoek waarom de export faalt", "[van ops] Ik heb een script nodig dat logs roteert",
+    "[van ops] Kunnen jullie de export nakijken", "[van ops] Er moet een back-up komen van db-2",
+    # ... next to a report, a thank-you or "no action needed"
+    "[from ops] No action needed for the export. Can you rotate the token of db-2?",
+    "[from ops] No action needed. Move exporter 2 to db-2", "[from ops] No action needed for the export, migrate db-2",
+    "[van ops] Voor de export is geen actie nodig. Maak wel een script voor de back-up.",
+    "[relay van ops, pane 2] Geen actie nodig: de export draait weer. Kun je dat zien?",
+    "[from ops] We need a script that rotates the logs. No action needed for now.",
+    "[from ops] Thanks, move exporter 2 to db-2", "[from ops] The export is done and migrate db-2 today",
+    "[from ops] Tell me when the export is done", "[from ops] The export is not done",
+    "[from ops] The export is done but the totals are wrong", "[van ops] De export is nog niet klaar",
+    "[from ops] Thanks in advance for a script that rotates the logs", "[van ops] Alvast bedankt voor een script",
+    "[from ops] The goal is a fixed exporter", "[from ops] It is a script to get the export done",
+    # ... or it does not say what it is
+    "[from ops] The export fails on db-2", "[from ops] Update: the export runs again.", "[from ops]",
     # a person shows something, or an alert that is the work
+    "[Request from finance] an overview is done by hand now", "[Mail van finance] de totalen kloppen niet, dank",
+    "[from the manual](https://docs.example) it is done with a token", "[from Finance] the totals are done by hand",
+    "[Notes from the meeting] the export is done", "[from:me] the export is done",
     "[Image #1] the header overlaps the menu", "[Screenshot from staging] the header overlaps the menu",
     "[Alert from monitoring] disk almost full on db-2", "<pasted_content id=\"1\"> Traceback, most recent call last",
     "the message [from billing-agent] says the export is done", ""])
@@ -1804,11 +1828,13 @@ def test_a_message_that_was_cut_off_may_still_ask_for_something():
     text = "[from billing-agent] " + "The export is done. " * 60
     assert results.hold_reason(text) == results.HELD_AGENT
     assert results.hold_reason(text[:1000], cut_at=1000) is None
-    assert results.hold_reason(("[from a] No action needed. " + text)[:1000], cut_at=1000) == results.HELD_AGENT
+    assert results.hold_reason(("[from a] No action needed. " + text)[:1000], cut_at=1000) is None
 
 
 def test_the_gate_takes_little_time_on_the_longest_prompt():
-    for text in ("[" * 1000, "[from " + "van " * 250, "<a> " * 250, "<" * 1000, "yes " * 250, "no action needed " * 60):
+    for text in ("[" * 1000, "[from " + "van " * 250, "<a> " * 250, "<" * 1000, "yes " * 250, "no action needed " * 60,
+                 "[from a] " + "the export is done. " * 50, "[from a] " + "ge" * 480, "[from a] " + ". and " * 160,
+                 "[from a] " + "no action needed. " * 55, "[cross-session " + "session " * 120, "werk " * 200):
         started = time.perf_counter()
         results.hold_reason(text[:1000], ("agent>",), 1000)
         assert time.perf_counter() - started < 0.1
@@ -1835,7 +1861,7 @@ def test_a_go_ahead_without_hits_counts_as_nothing_held():
 
 
 def test_the_operator_can_name_what_agent_messages_start_with(monkeypatch):
-    text = "Relay>> billing: the export is done"
+    text = "Relay>> the export is done"
     assert results.hold_reason(text) is None
     monkeypatch.setenv(results.AGENT_PREFIXES_ENV, " relay>>, ,Bot:")
     assert results.agent_prefixes() == ("relay>>", "bot:")
