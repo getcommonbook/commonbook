@@ -1,6 +1,6 @@
 [project]
 name = "commonbook"
-version = "0.0.1"
+version = "0.2.0"
 description = "Search before you build: let Claude agents find existing skills, tools and docs in your organisation."
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.14,<3.15"  # one Python for the whole project and its images; 3.15 once onnxruntime and py-rust-stemmers ship cp315 wheels
@@ -23,7 +23,7 @@ commonbook-report = "commonbook.cli:report"
 [project.optional-dependencies]
 # Store and search: embeddings on CPU and Postgres. Needs glibc (onnxruntime has no musl wheels).
 server = [
-  "fastembed==0.9.1",
+  "fastembed==0.10.0",
   "psycopg[binary]>=3.3,<3.4",
   "psycopg-pool>=3.3,<3.4",
 ]

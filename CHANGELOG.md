@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-22)
+
+Upgrade note: from 0.1.0, run one SQL step for the new PostgreSQL image and run the hook installer again. The first
+sync reads every repository again. See `docs-site/src/content/docs/project/upgrading.md`.
+
+- Dependencies: fastembed 0.9.1 to 0.10.0 (the default models gave the same vectors in a comparison of 111 texts, in
+  about half the time, so nothing needs embedding again), mcp 2.3.0 to 2.4.0. For development: jsdom 26.1.0 to 31.3.0,
+  which needs Bun 1.5.0 (CI and the docs build moved from 1.4.5).
+- The package and the MCP server now report the release's version number; 0.1.0 reported 0.0.1.
 - Admin page: an "AI review" section to choose the provider that gives new proposals a first judgement: Anthropic,
   OpenAI, Z.ai, or any OpenAI- or Anthropic-compatible base URL. "List models" asks the provider for its models, "Save
   and test" judges a sample skill, "Turn off" deletes the key. It works from the next proposal on, without a restart,

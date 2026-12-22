@@ -28,11 +28,12 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.1
+## Known limitations in v0.2
 
 - **Static bearer tokens, no rate limiting.** Use long random tokens (`openssl rand -hex 32`); the server refuses
   shorter ones. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond one host, a firewall
-  rule or rate limit. Revoking a token means removing it from the configuration and restarting the server.
+  rule or rate limit. Revoking a token from the environment means removing it from the configuration and
+  restarting the server; a token made on the admin page is revoked there, without a restart.
 - **`/metrics` is open by default.** `GET /metrics` needs no token unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`. It
   shows counts and scores, never a search text, but it names your agents (token names) with how much each searches
   and how many hook hits were shown and used. The default bind is `127.0.0.1`. When the server is reachable beyond
@@ -42,7 +43,8 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   only what every holder of a token may know exists. Per-agent tokens give you attribution and revocation, not
   access control.
 - **One database role.** The sync job and the MCP server share one Postgres role. The MCP server only needs to read
-  artifacts and insert outcome events; a separate least-privilege role is planned.
+  the index and to write its own tables (searches, outcomes, tokens, people, settings); a separate least-privilege role
+  is planned.
 - **Indexed text is untrusted and can attempt prompt injection.** Names, summaries and paths come from your
   repositories. The MCP server marks its results as data, not instructions, and returns short quoted summaries instead
   of whole files, which reduces the risk. It does not remove it: an agent can still be influenced by text it reads,

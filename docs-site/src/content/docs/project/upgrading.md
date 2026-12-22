@@ -2,6 +2,18 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.1.0 to 0.2.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.1.0.dump`.
+2. Check out the tag `v0.2.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Run the SQL step under [To pgvector 1.0](#to-pgvector-10) once.
+4. Run `integrations/claude-code/install.sh` again on every machine with the hook.
+
+The first sync reads every repository again (see [To index format 4](#to-index-format-4)); search keeps answering
+meanwhile. New tables are made at the first start. The portal, sharing skills, sign-in and the AI review stay off until
+you set them up.
+
 ## To pgvector 1.0
 
 The `postgres` image moves from pgvector 0.8.7 to 1.0.0. Your data stays, but the new image is built on Debian 13,
