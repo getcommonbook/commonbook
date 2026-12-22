@@ -2,7 +2,13 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
-## After 0.2.0
+## From 0.2.0 to 0.3.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.2.0.dump`.
+2. Check out the tag `v0.3.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Install the hook again on every machine that has it, as described below.
+4. With the skill gate, copy `skillgate.py` again.
 
 ### Install the hook again
 
@@ -16,10 +22,10 @@ Until then the old hook keeps working with the new server, and misses many uses 
 0.2.0 server. The `--bundle` check of the old hook does not know the new
 [character rules](../../reference/mcp/#path-and-character-rules).
 
-### One new table
+### One new table and one new column
 
-The server makes one new table, `agent_hooks`, when it first opens the database. Version 0.2.0 ignores it, so you can go
-back. What the administrator sees is in [Which hook each agent runs](../../guides/share-skills/#which-hook-each-agent-runs).
+The server makes the table `agent_hooks` and the column `admin_audit.proposal` when it first opens the database. Version
+0.2.0 ignores both, so you can go back. What the administrator sees is in [Which hook each agent runs](../../guides/share-skills/#which-hook-each-agent-runs).
 
 ### Copy the skill gate again
 

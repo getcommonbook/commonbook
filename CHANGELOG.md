@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-22)
 
-Upgrade note: run `integrations/claude-code/install.sh` again on every machine with the hook, and copy `skillgate.py`
+Upgrade note, from 0.2.0: run `integrations/claude-code/install.sh` again on every machine with the hook, and copy `skillgate.py`
 again if you use the skill gate. The first sync reads every repository again, once. See
 `docs-site/src/content/docs/project/upgrading.md`.
 
