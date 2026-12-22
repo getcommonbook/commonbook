@@ -43,6 +43,7 @@ FILES_MAX = 50  # extra files besides SKILL.md
 FILE_MAX = 64 * 1024  # one extra file
 TOTAL_MAX = 512 * 1024  # SKILL.md and every extra file together
 PATH_MAX = 200  # one path inside the skill folder
+SEGMENT_MAX = 100  # one part of that path (_SEGMENT: a letter or digit and at most 99 more)
 DEPTH_MAX = 5  # folders and the file name together: "a/b/c/d/e.md" is the deepest path
 SLUG_MAX = 64
 DESCRIPTION_MIN = 20
@@ -257,7 +258,7 @@ def check_path(path: object, main: str = "SKILL.md") -> list[str]:
             raise ShareError(f"the path {where} has a hidden part (a name that starts with a dot)")
         if not _SEGMENT.fullmatch(segment):
             raise ShareError(f"the path {where} may only use letters, digits, '.', '_' and '-' in each part, "
-                             "starting with a letter or digit, at most 100 characters a part")
+                             f"starting with a letter or digit, at most {SEGMENT_MAX} characters a part")
     if path.lower() == main.lower():
         raise ShareError(f"the path {where} is {main} itself: pass that text as the main text, not in files")
     for segment in segments:
@@ -757,8 +758,9 @@ def shared(target: Target, kind: str, name: str) -> str:
 
 def _folder_files(target: Target, folder: str) -> tuple[list[str], int]:
     """The paths of the plain files below `folder` on the default branch (relative to it, sorted), at most
-    FILES_MAX + 1 of them and DEPTH_MAX deep, and how many more were left out. Symlinks and submodules are not text
-    files and are skipped."""
+    FILES_MAX + 1 of them and DEPTH_MAX deep, and how many entries were left out without a path: a file past
+    FILES_MAX + 1, a symlink or submodule (not text files), a folder at DEPTH_MAX parts (every file in it would be
+    too deep) and a folder past the listing limit. A folder that is not looked into counts once, whatever it holds."""
     paths: list[str] = []
     more = 0
     todo, listed = [""], 0
@@ -771,14 +773,14 @@ def _folder_files(target: Target, folder: str) -> tuple[list[str], int]:
             if not isinstance(path, str) or not path.startswith(f"{folder}/"):
                 continue
             relative = path[len(folder) + 1:]
-            if entry.get("type") == "dir" and relative.count("/") < DEPTH_MAX - 1:  # type: ignore[union-attr]
+            kind = entry.get("type")  # type: ignore[union-attr]
+            if kind == "dir" and relative.count("/") < DEPTH_MAX - 1:
                 todo.append(relative)
-            elif entry.get("type") == "file":  # type: ignore[union-attr]
-                if len(paths) < FILES_MAX + 1:
-                    paths.append(relative)
-                else:
-                    more += 1
-    return sorted(paths), more
+            elif kind == "file" and len(paths) < FILES_MAX + 1:
+                paths.append(relative)
+            else:
+                more += 1  # a folder too deep, a symlink, a submodule, or a file past the count
+    return sorted(paths), more + len(todo)
 
 
 def _servable(paths: list[str], main: str) -> tuple[list[str], int]:
@@ -806,9 +808,11 @@ def _servable(paths: list[str], main: str) -> tuple[list[str], int]:
 @_forge("read it")
 def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[str, str]], int]:
     """An approved shared skill (or MCP server) with its extra files: the SKILL.md (or MCP.md), the other text files
-    of its folder as (path, text) sorted by path, and how many files were left out. All texts together stay within
-    TOTAL_MAX characters and at most FILES_MAX extra files. Left out: a file at a path a proposal could not have
-    (_servable), and one that is not UTF-8 text or holds a character check_text refuses."""
+    of its folder as (path, text) sorted by path, and how many files or folders were left out. All texts together
+    stay within TOTAL_MAX characters and at most FILES_MAX extra files, each at most FILE_MAX. Left out and counted: what
+    _folder_files leaves out (symlinks, submodules, folders too deep or past the listing limit), a file at a path a
+    proposal could not have (_servable), one over FILE_MAX or the rest of the total, and one that is not UTF-8 text
+    or holds a character check_text refuses."""
     folder, file, _ = SHARED[kind]
     name = slug(name)
     try:
@@ -824,7 +828,7 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
                 check_text(path, text or "")
             except ShareError:
                 text = None
-            if text is None or len(text) > budget or len(extra) >= FILES_MAX:
+            if text is None or len(text) > FILE_MAX or len(text) > budget or len(extra) >= FILES_MAX:
                 more += 1
                 continue
             extra.append((path, text))
