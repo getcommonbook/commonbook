@@ -491,6 +491,27 @@ def test_frontmatter_longer_than_the_cap_is_not_parsed(repo):
     assert names == {"skills/long": "long", "skills/short": "shown"}
 
 
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon", "f: !!float x", "b: !!binary é",
+                                  "? [a]\n: b", "d: 2026-13-45", "a: *b", "x: !!python/name:os.system", "x: " + "[" * 5000])
+def test_frontmatter_yaml_cannot_build_counts_as_unreadable_and_not_as_a_crash(repo, line):
+    text = f"---\nname: hidden\n{line}\n---\nBody.\n"
+    with pytest.raises(detectmod.FrontmatterError):
+        detectmod.read_frontmatter(text)
+    _w(repo, "skills/odd/SKILL.md", text)
+    _w(repo, "skills/fine/SKILL.md", "---\nname: shown\n---\nBody.\n")
+    assert {a.path: a.name for a in detect(repo) if a.kind == "skill"} == {"skills/odd": "odd", "skills/fine": "shown"}
+
+
+def test_one_file_with_odd_yaml_does_not_fail_its_repository(tmp_path, monkeypatch):
+    origin = _origin(tmp_path)
+    _w(origin, "skills/odd/SKILL.md", "---\nname: odd\nflag: !!bool maybe\n---\nBody.\n")
+    _w(origin, "skills/half/SKILL.md", '---\nname: "a\\ud800b"\n---\nBody.\n')
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "odd")
+    stats = _run_on(tmp_path, monkeypatch, origin)
+    assert stats["indexed"] == 1 and stats["failed"] == []
+
+
 # ---------- per-repository time budget ----------
 def _origin(tmp_path) -> Path:
     origin = tmp_path / "origin"

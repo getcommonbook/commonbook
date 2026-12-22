@@ -466,6 +466,83 @@ def test_find_private_leaves_ordinary_text(line):
     assert share.find_private(line) == []
 
 
+# What origin/main looked for before names in quotes and code were told apart: a real secret it caught stays caught.
+_FIRST_SECRET_VALUE = re.compile(
+    r"(?i)(?:password|passwd|secret|token|api[_-]?key)\w{0,40}\s{0,5}[:=]\s{0,5}['\"]?(?P<value>[^\s'\"<>{}$()\[\]`]{12,})")
+_R = "Kx93hfLq8" + "wZtR7b"  # what a random secret looks like
+SECRET_LINES = [
+    "DB_PASSWORD=Kx93hfLq8" + "wZtR(7b", "DB_PASSWORD=Kx93hfLq8" + "wZtR(7b)", "DB_PASSWORD=Kx93hfLq8" + "wZtR[7b]x",
+    f"DB_PASSWORD={_R}", f"export API_KEY='{_R}'", f'password: "{_R}"', f"  client_secret: {_R}", f"api-key = {_R};",
+    f'{{"api_key": "{_R}"}}', f'"password": {_R}', f"{{'token': '{_R}'}}", f'const apiKey = "{_R}";', f"token={_R},",
+    f'{{"token_endpoint": "{_R}"}}', f"tokenizer_key: {_R}", f"password_hasher: {_R}", f"SECRET_NAME={_R}",
+    f"WEBHOOK_SECRET_URL=https://hooks.example/in/{_R}", f"token: https://git.example/?access={_R}",
+    f"token_url: https://id.example/?user=ann&password=Summer" + "2024xy", f"token: your-{_R}", f"password=/{_R}/x",
+    f"password=~/{_R}", f"api_key=settings.{_R}", f"api_key=sk.live.{_R}", f"secret={_R}.{_R}.{_R}",
+    "password: Summer" + "2024Pass", "password=correct-horse-" + "battery-42", '"password": "correct-horse-' + 'battery-42"',
+    "PASSWORD_PROD=correct-horse-" + "battery-42", "password: correct.horse." + "battery42", "password=hunter2" + "hunter2",
+    "password=Summer" + "2024Pass(x", "password=letmein" + "_please_42", "secret: 3f2a9c1e-77b0-4d1e-9a55-" + "0c1d2e3f4a5b",
+    'api_key = base64.b64decode("' + _R + _R + '")', f'token = settings.openai_v1_key or "{_R}"',
+    f"password=hashlib.sha256('{_R}')", f"AWS_SECRET_ACCESS_KEY={_R}/{_R}+{_R}", f"token = {_R}  # rotate in 2027",
+]
+
+
+@pytest.mark.parametrize("line", SECRET_LINES)
+def test_a_real_looking_secret_is_found_in_every_notation(line):
+    assert share.find_private(line) == ["line 1: secret value"]
+
+
+ORDINARY_LINES = [
+    # JSON
+    '{"token_endpoint": "/oauth2/v1/token"}', '"password_hasher": "pbkdf2_sha256"', '{"token_url": "https://id.example/oauth2/v1/token"}',
+    '"token_endpoint_auth_method": "client_secret_basic_v2",', '"tokenizer": "cl100k_base_v2"', '"tokenizer_class": "LlamaTokenizerFast2",',
+    '"requested_token_type": "urn:ietf:params:oauth:token-type:saml2"', '"token_expires_at": "2026-12-22T10:00:00Z"',
+    '"passwordFile": "/run/secrets/db_password_v2"', '"secretName": "web-tls-v2-cert"', '"api_key_env": "OPENAI_API_KEY_V2"',
+    '{\\"token_endpoint\\": \\"/oauth2/v1/token\\"}',
+    # Python
+    '{"api_key": settings.openai_v1_key}', "client = Client(api_key=settings.openai_v1_key, timeout=5)", '{"token": oauth2_access_token}',
+    "PASSWORD_HASHER = 'django.contrib.auth.hashers.PBKDF2PasswordHasher'", "token = self.oauth2_session.token_v2",
+    'token = os.environ["GITEA_TOKEN_V2"]', "secret = hashlib.sha256(data).hexdigest()", "password = decode_base64_text(",
+    'api_key = config.lookup_v2("openai_key_2")', "token = oauth2_client.fetch_token(code)", "def login(password: str, token: str = None):",
+    # TypeScript
+    "const token = process.env.GITEA_TOKEN_V2;", "const apiKey = import.meta.env.VITE_API_KEY_V2;", "  apiKey: config.openaiV1Key,",
+    "const token = decodeBase64Url(raw);", "  secret: this.config.webhookV2Secret,",
+    # YAML
+    "secretName: web-tls-v2-cert", "tokenUrl: https://id.example/oauth2/token", "tokenizer: bert-base-uncased-v2",
+    "password_file: ./secrets/db1/password.txt", "token: ${{ secrets.DEPLOY_TOKEN_V2 }}", 'password: "{{ vault_db1_password }}"',
+    # env files and shell
+    "DB_PASSWORD_FILE=/run/secrets/db1-password", "PASSWORD_HASHER=pbkdf2_sha256", "TOKEN_EXPIRES=2026-12-22T10:00:00+01:00",
+    'TOKEN="$(cat /run/secrets/token1)"', "API_KEY=${OPENAI_API_KEY_V2}", "TOKEN_PATH=~/.config/app1/token.txt", "API_KEY=<your-key-123456>",
+    # docs
+    "API key: https://console.example/settings/v1/keys", "token: your-token-123456", "| token_endpoint | /oauth2/v1/token |",
+    "Passwords: at least 12 characters, one digit", "secret: /run/secrets/db1_password",
+]
+
+
+@pytest.mark.parametrize("line", ORDINARY_LINES)
+def test_an_ordinary_line_about_a_secret_is_left_alone(line):
+    assert share.find_private(line) == []
+
+
+@pytest.mark.parametrize("names, most", [
+    (("PASSWORD", "db_password", "api-key", "apikey", "client_secret", "TOKEN", "secret_v2"), 0),
+    (("token_url", "secretName", "passwd_file"), 5),  # not where a secret belongs: a few random ones read like a name
+])
+def test_a_random_secret_the_first_pattern_found_is_still_found(names, most):
+    import random
+    import string
+    rng = random.Random(20261222)
+    missed = []
+    for _ in range(4000):
+        signs = string.ascii_letters + string.digits + rng.choice(("", "-_", "./+=", "!#%&*(),.:;?@[]^_|~"))
+        value = "".join(rng.choice(signs) for _ in range(rng.randint(16, 48)))
+        line = rng.choice(names) + rng.choice(("=", ": ", " = ", "='", ': "')) + value
+        first = any(any(c.isdigit() for c in m["value"]) and any(c.isalpha() for c in m["value"])
+                    for m in _FIRST_SECRET_VALUE.finditer(line))
+        if first and not share.find_private(line):
+            missed.append(line)
+    assert len(missed) <= most
+
+
 def test_find_private_sees_no_secret_in_the_skills_and_docs_of_this_repository():
     """Real texts about tokens, keys and passwords. What it does find there is an example address or path."""
     from pathlib import Path
@@ -482,7 +559,8 @@ def test_find_private_sees_no_secret_in_the_skills_and_docs_of_this_repository()
 
 @pytest.mark.parametrize("line", ["a" * 65536, "a." * 32768, "token" * 13000, "a:" * 32768, "eyJ" * 21000, "1." * 32768,
                                   "AIza" * 16384, "npm_" * 16384, "hooks.slack" + ".com/services/a/" * 4000, '"token":"' * 7000,
-                                  "secret=" * 9000, "-eyJ" * 16384, ".eyJaaaaaaaaaaa" * 4000, "sk-" * 21000, "a@" * 32768, "x://a:" * 10000])
+                                  "secret=" * 9000, "token=a.b2_cccccccc('" * 3200, "token_url=/a/" + "aB" * 32000 + "1", "secret=" + "a-" * 32000 + "1!",
+                                  "-eyJ" * 16384, ".eyJaaaaaaaaaaa" * 4000, "sk-" * 21000, "a@" * 32768, "x://a:" * 10000])
 def test_find_private_is_fast_on_a_long_hostile_line(line):
     started = time.monotonic()
     share.find_private(line)
@@ -492,6 +570,23 @@ def test_find_private_is_fast_on_a_long_hostile_line(line):
 def test_frontmatter_ignores_a_comment_and_stops_at_the_closing_quote():
     text = '---\nname: "foo" # the name\ndescription: Use when the user asks for foo things # note\n---\n'
     assert share.frontmatter(text) == {"name": "foo", "description": "Use when the user asks for foo things"}
+
+
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon"])
+def test_frontmatter_with_a_value_yaml_cannot_build_is_refused_with_a_reason(line):
+    with pytest.raises(share.ShareError, match="is not YAML the index can read"):
+        share.frontmatter(SKILL.replace("---\n\n", f"{line}\n---\n\n"))
+
+
+def test_frontmatter_has_a_limit_that_keeps_reading_it_cheap():
+    room = share.FRONTMATTER_MAX - len(SKILL.split("\n---\n")[0]) - len("\nx: []")
+    full = SKILL.replace("sensors.\n", "sensors.\nx: [" + ("a," * room)[:room] + "]\n")
+    started = time.monotonic()
+    assert share.frontmatter(full)["name"] == "Water Garden"
+    assert time.monotonic() - started < 1
+    with pytest.raises(share.ShareError) as e:
+        share.frontmatter(full.replace("x: [", "xy: ["), "MCP.md")
+    assert str(e.value) == f"the frontmatter of MCP.md is longer than {share.FRONTMATTER_MAX} characters; move text to the body"
 
 
 # ---------- the proposal ----------
@@ -739,6 +834,57 @@ def test_a_long_review_in_another_script_is_kept(gitea):
     review = {"verdict": "doubt", "summary": "\u6c34" * 600, "points": ["\u571f" * 200] * 8}
     share.attach_review(gitea.target, made["id"], review, made["sha"])
     assert share.proposals(gitea.target)[0]["review"] == review
+
+
+@pytest.mark.parametrize("line", ["flag: !!bool maybe", "v: !!int ''", "d: !!timestamp soon"])
+def test_a_proposal_with_yaml_that_cannot_be_built_is_listed_with_the_reason(gitea, line):
+    share.propose(gitea.target, SKILL)
+    share.propose(gitea.target, _named(2))
+    _put(gitea, gitea.pulls[7]["head"]["ref"], "skills/water-garden/SKILL.md",
+         SKILL.replace("---\n\n", f"{line}\n---\n\n").encode())
+    odd, fine = share.proposals(gitea.target)
+    assert "is not YAML the index can read" in odd["checks"][0] and fine["checks"] == []
+
+
+@pytest.mark.parametrize("part", ["_proposal_texts", "_unusable", "findings", "_review_of"])
+def test_whatever_is_wrong_with_one_proposal_the_others_are_listed(gitea, monkeypatch, part):
+    for i in (1, 2, 3):
+        share.propose(gitea.target, _named(i))
+    real, calls = getattr(share, part), []
+
+    def fails_once(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyError("odd")
+        return real(*args)
+    monkeypatch.setattr(share, part, fails_once)
+    listed = share.proposals(gitea.target)
+    assert [(p["id"], p.get("unreadable", False)) for p in listed] == [(7, False), (8, True), (9, False)]
+    assert set(listed[1]) == {"id", "kind", "name", "sha", "created", "unreadable"}
+
+
+def test_a_forge_that_cannot_be_reached_is_no_unreadable_proposal(gitea, monkeypatch):
+    share.propose(gitea.target, SKILL)
+
+    def down(*args):
+        raise TimeoutError
+    monkeypatch.setattr(share, "_proposal_texts", down)
+    with pytest.raises(share.ShareError) as e:
+        share.proposals(gitea.target)
+    assert e.value.status == 503
+
+
+def test_a_huge_foreign_pull_request_does_not_hide_the_proposals(gitea):
+    share.propose(gitea.target, SKILL)
+    gitea.pulls[8] = {"number": 8, "state": "open", "merged": False, "body": "x" * share.ANSWER_MAX,
+                      "head": {"ref": "feature/x"}, "base": {"ref": "main"}}
+    share.propose(gitea.target, _named(2))
+    assert [p["id"] for p in share.proposals(gitea.target)] == [7, 9]
+    with pytest.raises(share.ShareError, match="already waiting"):
+        share.propose(gitea.target, SKILL)
+    share.reject(gitea.target, 7)
+    gitea.pulls[8]["state"] = "closed"
+    assert [p["id"] for p in share.handled(gitea.target)] == [7]
 
 
 def test_a_name_beyond_the_first_page_of_proposals_is_still_taken(gitea):

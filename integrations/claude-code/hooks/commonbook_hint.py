@@ -1588,6 +1588,7 @@ def _shared_as(skill_md: Any) -> str:
 # What share_skill takes: SKILL.md plus extra text files. These mirror the server's limits in
 # src/commonbook/sources/share.py; keep them equal (tests/test_skills_scan.py compares them).
 SHARE_SKILL_MD_MAX = 64 * 1024  # characters of SKILL.md
+SHARE_FRONTMATTER_MAX = 8 * 1024  # characters before the closing ---
 SHARE_FILES_MAX = 50  # extra files besides SKILL.md
 SHARE_FILE_MAX = 64 * 1024  # characters of one extra file
 SHARE_TOTAL_MAX = 512 * 1024  # characters of SKILL.md and all extra files together
@@ -1702,6 +1703,9 @@ def _frontmatter_fields(text: str, file: str) -> Dict[str, str]:
     end = next((i for i, line in enumerate(lines[1:], 1) if line.startswith("---")), 0)
     if not end or lines[end].rstrip() != "---":
         raise NotShareable("the frontmatter block of {} is not closed with ---".format(file))
+    if len("\n".join(lines[:end])) > SHARE_FRONTMATTER_MAX:
+        raise NotShareable("the frontmatter of {} is longer than {} characters; move text to the body".format(
+            file, SHARE_FRONTMATTER_MAX))
     fields: Dict[str, str] = {}
     key = None
     for line in lines[1:end]:

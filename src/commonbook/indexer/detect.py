@@ -210,7 +210,7 @@ class FrontmatterError(ValueError):
 
 def read_frontmatter(text: str) -> tuple[dict, str]:
     """The frontmatter as a mapping and the text after it. FrontmatterError when there is no closed block of at most
-    FRONTMATTER_CHARS, or it is not a YAML mapping (bad, aliased or absurdly nested)."""
+    FRONTMATTER_CHARS, or it is not a YAML mapping (bad, aliased or absurdly nested, or with a value PyYAML cannot build)."""
     text = text.removeprefix("\ufeff")
     end = text.find("\n---", 3, FRONTMATTER_CHARS) if text.startswith("---") else -1
     if end < 0:
@@ -219,7 +219,7 @@ def read_frontmatter(text: str) -> tuple[dict, str]:
         meta = yaml.load(text[3:end], Loader=_NoAliasLoader) or {}  # noqa: S506  # SafeLoader subclass
     except yaml.MarkedYAMLError as e:
         raise FrontmatterError(e.problem_mark.line + 1 if e.problem_mark else None) from None
-    except (yaml.YAMLError, RecursionError, ValueError):
+    except Exception:  # PyYAML raises whatever int(), a lookup or a failed match raises for a value it cannot build
         raise FrontmatterError from None
     if not isinstance(meta, dict):
         raise FrontmatterError

@@ -45,6 +45,7 @@ TOKEN_ENV = "COMMONBOOK_SHARE_TOKEN"  # a token that may write to that one repos
 ALLOW_HTTP_ENV = "COMMONBOOK_SHARE_ALLOW_HTTP"  # "true": allow plain http (the token is then readable on the wire)
 
 SKILL_MD_MAX = 64 * 1024  # characters
+FRONTMATTER_MAX = 8 * 1024  # characters before the closing ---: the admin page parses it on every load, and YAML is slow
 # A skill may bring more text files from its folder (scripts, references, templates). Limits in characters:
 FILES_MAX = 50  # extra files besides SKILL.md
 FILE_MAX = 64 * 1024  # one extra file
@@ -130,6 +131,8 @@ def frontmatter(skill_md: str, file: str = "SKILL.md") -> dict[str, str]:
     closing = next((i for i, line in enumerate(lines[1:], 1) if line.startswith("---")), 0)
     if not closing or lines[closing].rstrip() != "---":
         raise ShareError(f"the frontmatter block of {file} is not closed with ---")
+    if len("\n".join(lines[:closing])) > FRONTMATTER_MAX:
+        raise ShareError(f"the frontmatter of {file} is longer than {FRONTMATTER_MAX} characters; move text to the body")
     try:
         meta, _ = read_frontmatter(skill_md)
     except FrontmatterError as e:
@@ -159,9 +162,54 @@ def _private_v4(m: re.Match[str]) -> bool:
     return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or (a == 100 and 64 <= b <= 127)
 
 
-def _mixed(m: re.Match[str]) -> bool:
-    value = m.group("value")
+def _mixed_text(value: str) -> bool:
     return any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
+
+
+def _mixed(m: re.Match[str]) -> bool:
+    return _mixed_text(m.group("value"))
+
+
+# The end of a name that says something about a secret and does not hold it: token_endpoint, password_hasher, secretName.
+_ABOUT = re.compile(r"(?i)(?:endpoint|ur[il]|path|file|dir|hasher|alg|algorithm|method|type|name|ref|class|model|env|header"
+                    r"|account|arn|izer)$")
+# One part of a readable name: words in one case or in camelCase, with at most one number (sha256, b64encode, PBKDF2Hasher).
+# A random value changes case and has digits all over. Every run of letters can be read in one way only, so this is linear.
+_LETTERS = r"(?:(?:[A-Z]+(?![A-Za-z])|[A-Z]?[a-z]{2,}(?![a-z]))+|[A-Za-z])?"
+_WORD = re.compile(rf"{_LETTERS}\d{{0,4}}{_LETTERS}|\d{{1,12}}")
+_DATE = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-][\d:]+)?")
+_PLACE = re.compile(r"https?://|(?:~|\.{0,2})/[^/]+/|your[_-]")  # a web address, a path or a placeholder
+_SETTING = re.compile(r"(?:settings|config|cfg|conf|self|this|process|import|os|env|environ|args|opts|options|params|props"
+                      r"|ctx|context|var|local|module|secrets|credentials|creds)\.")
+_LITERAL = re.compile(r"['\"]([^\s'\"]{12,200})['\"]")
+
+
+def _words(value: str) -> bool:
+    return all(_WORD.fullmatch(part) for part in re.split(r"[-_./:]", value))
+
+
+def _code(m: re.Match[str], value: str) -> bool:
+    """Whether a readable value without quotes is code: a call or lookup, a setting, or any variable behind a name in
+    quotes ({"api_key": openai_v1_key}). Not when a text that can be a secret follows it on the line."""
+    after = m.string[m.end():m.end() + 200]
+    if m.group("quote") or any(_mixed_text(t) and (t.isalnum() or not _words(t)) for t in _LITERAL.findall(after)):
+        return False
+    joined = "." in value or "_" in value
+    if after[:1] in ("(", "["):
+        closed = (")" if after[0] == "(" else "]") in after or not after[1:].strip()
+        return closed and (joined or value[0].islower())
+    return _SETTING.match(value) is not None or (m.group("named") is not None and joined)
+
+
+def _secret(m: re.Match[str]) -> bool:
+    """Whether the value behind a name like password or api_key can be a secret. Anything with a digit and a letter
+    can, except a date and what is made of readable words and is an address, a path, a placeholder, code, or the value
+    of a name that is only about a secret."""
+    value = m.group("value").rstrip("\\,;")
+    if not _mixed(m) or _DATE.fullmatch(value):
+        return False
+    place = _PLACE.match(value)
+    return not (_words(value.removeprefix("~")) and (place or _ABOUT.search(m.group("about")) or _code(m, value)))
 
 
 # (kind, pattern, extra test). Kinds are what the caller is told; the matched text is never returned.
@@ -177,13 +225,11 @@ _FINDINGS: tuple[tuple[str, re.Pattern[str], object], ...] = (
     ("authorization header", re.compile(r"(?i)\bauthorization:\s{0,5}(?:token|basic|bearer)\s{1,5}(?P<value>[^\s'\"<>{}$]{16,})"), _mixed),
     ("bearer token", re.compile(r"(?i)\bbearer\s{1,5}(?P<value>[A-Za-z0-9._~+/-]{20,})"), _mixed),
     ("password in a URL", re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^\s/:@]{1,100}:[^\s/@]{1,200}@"), None),
-    # The name may be quoted ("api_key": "..."), with the quotes escaped too. Not a value: a web address (one that holds
-    # a password is found above), a call or lookup in code, without quotes (hashlib.sha256(...)), and a placeholder like
-    # your-token-1.
+    # The name may be quoted ("api_key": "..."), with the quotes escaped too. _secret says which values are none.
     ("secret value", re.compile(
-        r"(?i)(?:password|passwd|secret|token(?!iz)|api[_-]?key)\w{0,40}(?:\\?['\"])?\s{0,5}[:=]\s{0,5}"
-        r"(?:\\?['\"]|(?![\w.]{1,80}[(\[]))(?!https?://|your[_-])(?P<value>[^\s'\"<>{}$()\[\]`]{12,})"),
-     _mixed),
+        r"(?i)(?:password|passwd|secret|token|api[_-]?key)(?P<about>\w{0,40})(?P<named>\\?['\"])?\s{0,5}[:=]\s{0,5}"
+        r"(?P<quote>\\?['\"])?(?P<value>[^\s'\"<>{}$()\[\]`]{12,})"),
+     _secret),
     ("e-mail address", re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?!example\.)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), None),
     ("private IP address", re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}(?!\d|\.\d)"), _private_v4),
@@ -352,6 +398,10 @@ def findings(skill_md: str, files: list[tuple[str, str]] | None = None, main: st
     return found
 
 
+class _AnswerTooLong(ValueError):
+    """An answer of the forge over ANSWER_MAX."""
+
+
 def _call(target: Target, method: str, path: str, body: dict | None = None,  # type: ignore[no-untyped-def]
           kind: type | tuple[type, ...] | None = dict):
     """One call to the forge's API for the shared repository; the JSON answer must be a `kind` (dict or list, or a
@@ -365,7 +415,9 @@ def _call(target: Target, method: str, path: str, body: dict | None = None,  # t
     with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
         if kind is None:
             return None
-        raw = r.read(ANSWER_MAX)
+        raw = r.read(ANSWER_MAX + 1)
+    if len(raw) > ANSWER_MAX:
+        raise _AnswerTooLong("answer too long")
     answer = json.loads(raw) if raw.strip() else (kind[0] if isinstance(kind, tuple) else kind)()
     if not isinstance(answer, kind):
         raise ValueError("unexpected answer")
@@ -493,15 +545,36 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
             "sha": _head_sha(pull), "update": done}
 
 
-def _open_pulls(target: Target) -> list:
-    """The oldest PROPOSALS_MAX open pull requests of the shared repository, oldest first."""
+def _pulls(target: Target, state: str, sort: str) -> list:
+    """The first PROPOSALS_MAX pull requests of the shared repository in this state and order. When a page of them is
+    over ANSWER_MAX they are read one by one, and one that is too long by itself (no proposal: propose() makes them
+    far smaller) is None."""
+    def read(limit: int, page: int) -> list:
+        return _call(target, "GET", f"/pulls?state={state}&sort={sort}&limit={limit}&page={page}", kind=list)
+
     found: list = []
-    for page in range(1, PROPOSALS_MAX // PULLS_PAGE + 1):
-        pulls = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PULLS_PAGE}&page={page}", kind=list)
+    for start in range(0, PROPOSALS_MAX, PULLS_PAGE):
+        try:
+            pulls = read(PULLS_PAGE, start // PULLS_PAGE + 1)
+        except _AnswerTooLong:
+            pulls = []
+            for number in range(start + 1, start + PULLS_PAGE + 1):
+                try:
+                    one = read(1, number)
+                except _AnswerTooLong:
+                    one = [None]
+                if not one:
+                    break
+                pulls += one
         found += pulls
         if len(pulls) < PULLS_PAGE:
             break
     return found
+
+
+def _open_pulls(target: Target) -> list:
+    """The oldest PROPOSALS_MAX open pull requests of the shared repository, oldest first."""
+    return _pulls(target, "open", "oldest")
 
 
 def _delete_branch(target: Target, branch: str) -> None:
@@ -856,20 +929,29 @@ def proposals(target: Target) -> list[dict]:
         entry = {"id": pull["number"], "kind": kind, "name": name, "sha": sha,
                  "created": created if isinstance(created, str) else ""}
         try:
-            texts = _proposal_texts(target, pull, kind, name, sha, cache)
-            update = _update_shown(target, name, pull["merge_base"], texts[2]) if texts and texts[2] else None
+            shown = _proposal_shown(target, pull, kind, name, sha, cache)
         except (urllib.error.HTTPError, ValueError):
-            texts = None  # the branch or a file is gone, or the forge describes it in a way a proposal is not
-        if texts is None:
-            found.append(entry | {"unreadable": True})
-            continue
-        text, extra, _ = texts
-        unusable = _unusable(text, kind)
-        found.append(entry | {"skill_md": text, "files": [{"path": path, "text": body} for path, body in extra],
-                              "update": update, "checks": ([unusable] if unusable else [])
-                              + findings(text, extra, SHARED[kind][1]),
-                              "review": _review_of(target, pull.get("body"), sha)})
+            shown = None  # the branch or a file is gone, or the forge describes it in a way a proposal is not
+        except (OSError, http.client.HTTPException):
+            raise  # the forge is away: that says nothing about this proposal
+        except Exception as e:  # one proposal never hides the others
+            log.warning("proposal %d cannot be shown: %s", pull["number"], type(e).__name__)
+            shown = None
+        found.append(entry | (shown or {"unreadable": True}))
     return found
+
+
+def _proposal_shown(target: Target, pull: dict, kind: str, name: str, sha: str, cache: dict) -> dict | None:
+    """What proposals() lists of one proposal beside its id, kind, name, sha and date; None when it cannot be shown."""
+    texts = _proposal_texts(target, pull, kind, name, sha, cache)
+    if texts is None:
+        return None
+    text, extra, changes = texts
+    unusable = _unusable(text, kind)
+    return {"skill_md": text, "files": [{"path": path, "text": body} for path, body in extra],
+            "update": _update_shown(target, name, pull["merge_base"], changes) if changes else None,
+            "checks": ([unusable] if unusable else []) + findings(text, extra, SHARED[kind][1]),
+            "review": _review_of(target, pull.get("body"), sha)}
 
 
 def _unusable(text: str, kind: str) -> str | None:
@@ -888,19 +970,15 @@ def handled(target: Target) -> list[dict]:
     ("approved" or "rejected"), whether it was a new version, when, and the AI review when one was attached. Their texts are not read."""
     base = _default_branch(target)
     found: dict[int, dict] = {}
-    for page in range(1, PROPOSALS_MAX // PULLS_PAGE + 1):
-        pulls = _call(target, "GET", f"/pulls?state=closed&sort=recentupdate&limit={PULLS_PAGE}&page={page}", kind=list)
-        for pull in pulls:
-            what = _proposal(pull, target, base, "closed") if isinstance(pull, dict) else None
-            if what is None or not isinstance(pull.get("number"), int):
-                continue
-            merged = pull.get("merged") is True
-            at = (pull.get("merged_at") if merged else None) or pull.get("closed_at")
-            found[pull["number"]] = {
-                "id": pull["number"], "kind": what[0], "name": what[1], "outcome": "approved" if merged else "rejected",
-                "update": _is_update(pull), "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
-        if len(pulls) < PULLS_PAGE:
-            break
+    for pull in _pulls(target, "closed", "recentupdate"):
+        what = _proposal(pull, target, base, "closed") if isinstance(pull, dict) else None
+        if what is None or not isinstance(pull.get("number"), int):
+            continue
+        merged = pull.get("merged") is True
+        at = (pull.get("merged_at") if merged else None) or pull.get("closed_at")
+        found[pull["number"]] = {
+            "id": pull["number"], "kind": what[0], "name": what[1], "outcome": "approved" if merged else "rejected",
+            "update": _is_update(pull), "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
     return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)
 
 

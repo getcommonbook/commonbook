@@ -924,7 +924,7 @@ def test_share_limits_match_the_server():
     mirrored = {"SKILL_MD_MAX": hook.SHARE_SKILL_MD_MAX, "FILES_MAX": hook.SHARE_FILES_MAX,
                 "FILE_MAX": hook.SHARE_FILE_MAX, "TOTAL_MAX": hook.SHARE_TOTAL_MAX, "PATH_MAX": hook.SHARE_PATH_MAX,
                 "DEPTH_MAX": hook.SHARE_DEPTH_MAX, "DESCRIPTION_MIN": hook.SHARE_DESCRIPTION_MIN,
-                "SLUG_MAX": hook.SHARE_SLUG_MAX}
+                "SLUG_MAX": hook.SHARE_SLUG_MAX, "FRONTMATTER_MAX": hook.SHARE_FRONTMATTER_MAX}
     found = {}
     for name in mirrored:
         m = re.search(r"^{} = ([0-9* ]+?)\s*(?:#.*)?$".format(name), source, re.M)
@@ -957,6 +957,8 @@ FRONTMATTER_CASES = [
     "\ufeff---\nname: odd\ndescription: a byte order mark comes first\n---\n",
     "---\nname: odd\ndescription: dashes with more behind them\n--- x\n---\n",
     "---\nname: odd\ndescription: only an indented closing line\n  ---\n",
+    "---\nname: odd\ndescription: a block as long as the limit\nx: ".ljust(8192, "a") + "\n---\n",
+    "---\nname: odd\ndescription: a block over the limit by one\nx: ".ljust(8193, "a") + "\n---\n",
     # The name must give the folder name of the shared skill (share.slug): 1 to 64 letters, digits and dashes.
     "---\nname: \u00e9\u00e8\u00ea\u00df\ndescription: only letters outside ASCII here\n---\n",
     "---\nname: " + "a" * 70 + "\ndescription: a name of seventy letters here\n---\n",
