@@ -1253,13 +1253,16 @@ def test_a_file_too_big_by_its_listed_size_is_counted_and_never_fetched(gitea):
     assert not any(path.split("?")[0].endswith("/big.md") for _, path, _, _ in gitea.calls)
 
 
-def test_a_file_whose_answer_is_too_big_is_counted_when_the_listing_has_no_size(gitea):
+def test_a_file_whose_answer_is_too_big_is_counted_when_the_listing_has_no_size(gitea, caplog):
     gitea.no_sizes = True
     _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
     _put(gitea, "main", "skills/water-garden/big.md", b"x" * BIG)
     _put(gitea, "main", "skills/water-garden/ok.md", b"ok\n")
     main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
     assert main == SKILL and extra == [("ok.md", "ok\n")] and left_out == 1
+    warned = [r for r in caplog.records if r.name == "commonbook.share" and r.levelname == "WARNING"]
+    assert len(warned) == 1 and "skills/water-garden/big.md" in warned[0].getMessage()
+    assert "cut off or not JSON" in warned[0].getMessage() and "eHh4" not in caplog.text  # no content, not even its base64
 
 
 def test_shared_files_count_symlinks_submodules_and_folders_too_deep(gitea):

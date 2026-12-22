@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,6 +32,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .forges import _OPENER, check_url
+
+log = logging.getLogger("commonbook.share")
 
 URL_ENV = "COMMONBOOK_SHARE_URL"  # base URL of the Gitea server, for example https://git.example
 REPO_ENV = "COMMONBOOK_SHARE_REPO"  # owner/name of the shared skills repository
@@ -836,6 +839,8 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
             try:
                 text = _text_at(target, f"{folder}/{name}/{path}", None)
             except ValueError:  # an answer cut off at ANSWER_MAX (a file too big, unlisted size) or not the JSON asked
+                log.warning("get_skill left out %r: the forge's answer was cut off or not JSON (a file over %d bytes, "
+                            "or an odd answer)", f"{folder}/{name}/{path}", ANSWER_MAX)
                 text = None
             try:
                 check_text(path, text or "")

@@ -1088,6 +1088,71 @@ def test_skill_bundle_takes_a_folder_exactly_when_share_check_files_does(tmp_pat
         assert {e["reason"] for e in bundle["left_out"]} <= {"binary", "not UTF-8 text"}
 
 
+def _counted_reads(monkeypatch):
+    """Count every byte os.read hands to the hook while the test runs."""
+    seen = {"bytes": 0}
+    real = os.read
+
+    def counted(fd, n):
+        data = real(fd, n)
+        seen["bytes"] += len(data)
+        return data
+    monkeypatch.setattr(scan_mod._hook().os, "read", counted)
+    return seen
+
+
+def _skill_with(tmp_path, files):
+    folder = tmp_path / "odd"
+    folder.mkdir()
+    (folder / "SKILL.md").write_bytes(SKILL_TEXT.encode("utf-8"))
+    for name, raw in files.items():
+        (folder / name).write_bytes(raw)
+    return folder
+
+
+def test_checking_big_files_for_binary_bytes_has_one_budget_per_skill(tmp_path, monkeypatch):
+    hook = scan_mod._hook()
+    monkeypatch.setattr(hook, "SHARE_SCAN_MAX", 1024 * 1024)
+    monkeypatch.setattr(hook, "SHARE_SCAN_TOTAL", 2 * 1024 * 1024)
+    folder = _skill_with(tmp_path, {"f{}.txt".format(i): b"x" * 900_000 + b"\xff" for i in range(5)})
+    seen = _counted_reads(monkeypatch)
+    got = hook.skill_bundle(str(folder))
+    assert got["files"] == {}
+    assert got["left_out"] == [{"path": "f0.txt", "reason": "not UTF-8 text"},
+                               {"path": "f1.txt", "reason": "not UTF-8 text"},
+                               {"path": "f2.txt", "reason": "too long to check"},  # the budget ran out in it
+                               {"path": "f3.txt", "reason": "too long to check"},
+                               {"path": "f4.txt", "reason": "too long to check"}]
+    assert seen["bytes"] <= len(SKILL_TEXT) + 5 * hook.SHARE_SNIFF_BYTES + hook.SHARE_SCAN_TOTAL
+
+
+def test_a_file_still_undecided_at_the_cap_is_left_out_not_too_long(tmp_path, monkeypatch):
+    hook = scan_mod._hook()
+    monkeypatch.setattr(hook, "SHARE_SCAN_MAX", 1024 * 1024)
+    folder = _skill_with(tmp_path, {"late.bin": b"x" * 1_500_000 + b"\x00" * 10, "ok.md": b"ok\n"})
+    got = hook.skill_bundle(str(folder))
+    assert got["files"] == {"ok.md": "ok\n"}
+    assert got["left_out"] == [{"path": "late.bin", "reason": "too long to check"}]
+
+
+def test_text_proven_too_long_within_the_budget_still_refuses_the_skill(tmp_path):
+    hook = scan_mod._hook()
+    folder = _skill_with(tmp_path, {"long.md": b"x" * 300_000})
+    with pytest.raises(hook.NotShareable) as exc:
+        hook.skill_bundle(str(folder))
+    assert "long.md is longer than 65536 characters" in str(exc.value)
+
+
+def test_big_text_files_with_a_bad_last_byte_stay_within_the_real_budget(tmp_path, monkeypatch):
+    hook = scan_mod._hook()
+    folder = _skill_with(tmp_path, {"f{}.txt".format(i): b"x" * 15_000_000 + b"\xff" for i in range(3)})
+    seen = _counted_reads(monkeypatch)
+    got = hook.skill_bundle(str(folder))
+    assert [e["reason"] for e in got["left_out"]] == ["not UTF-8 text", "not UTF-8 text", "too long to check"]
+    assert hook.SHARE_SCAN_TOTAL == 32 * 1024 * 1024
+    assert seen["bytes"] <= len(SKILL_TEXT) + 3 * hook.SHARE_SNIFF_BYTES + hook.SHARE_SCAN_TOTAL
+
+
 def bundle(server, name, env_extra=None):
     env = dict(server["env"])
     env.update(env_extra or {})
