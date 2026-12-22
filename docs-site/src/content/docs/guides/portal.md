@@ -251,9 +251,10 @@ Browsing without a search text is not bound: it does not use the model.
 
 An item's page shows its name, kind, summary, owners, version, repository, path and a link to it on the forge. For a
 skill or an MCP server in the [shared repository](../share-skills/), it also shows the shared text, as Markdown and as
-the exact text. The text is read from the forge once per name and indexed commit and kept for 5 minutes (a failed read
-for 30 seconds), at most 128 texts; one read runs at a time, and a page that waits more than 5 seconds for its turn
-shows the text as unavailable. The full text of other repositories is not shown: it stays on the forge, behind the forge's own
+the exact text: the `SKILL.md` or `MCP.md` only. The other files of a shared skill are not shown on the page; an agent
+fetches them with `get_skill`. The text is read from the forge once per name and indexed commit and kept for 5
+minutes (a failed read for 30 seconds), at most 128 texts; one read runs at a time, and a page that waits more than
+5 seconds for its turn shows the text as unavailable. The full text of other repositories is not shown: it stays on the forge, behind the forge's own
 access rights.
 
 **News** lists, for the last 30 days, the skills, MCP servers and tools that are new in the index or whose name,

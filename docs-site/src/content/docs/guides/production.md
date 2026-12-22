@@ -95,8 +95,8 @@ what happened, including:
 
 ## Upgrading
 
-Read [Upgrading](../../project/upgrading/) before you pull a new version: index format 3 triggers a one-time full
-reindex.
+Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (3, and now 4)
+triggers a one-time full reindex.
 
 ## What is stored
 

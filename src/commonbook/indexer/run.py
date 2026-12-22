@@ -36,7 +36,9 @@ from .detect import Deadline, clean_line, clean_owners, detect
 
 # Bump when detection or the output format changes: a run with a new version re-reads every repository.
 # 3: no symlinks followed, text fields cleaned (an index written by 2 may hold content from outside a repository).
-INDEX_VERSION = 3
+# 4: the files of a skill folder below the top of a repository are part of the skill, no tool or doc entries of their
+#    own; a SKILL.md at the top keeps the repository's tools and docs (only its top README.md is the skill's).
+INDEX_VERSION = 4
 # The first version that never follows a symlink: rows from an older one may hold content from outside a repository.
 NO_SYMLINKS_VERSION = 3
 TIMEOUT_ENV = "COMMONBOOK_INDEX_REPO_TIMEOUT"

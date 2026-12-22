@@ -8,6 +8,10 @@ Four kinds, each detected from files that already exist (nobody registers anythi
   tool   a script or CLI: an executable file with a shebang in a script-like place
   doc    README.md files and Markdown under docs/
 
+A skill folder owns everything in and below it: no tool or doc is made from its files (scripts/, docs/, a README.md),
+so a shared skill is one entry. A SKILL.md or an MCP server below it is still an entry of its own. Not so for a
+SKILL.md at the top of a repository: the repository keeps its tools and docs (only its top README.md is the skill's).
+
 Everything here reads untrusted repository content, so: files are read only through read_inside (no symlinks,
 regular files only, bounded size), frontmatter is parsed without YAML aliases and only up to FRONTMATTER_CHARS, only
 scalar metadata values are kept, and every text field is cleaned of control and invisible characters before it
@@ -424,6 +428,7 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
     root = root.resolve()
     found: list[Artifact] = []
     owned_dirs: set[Path] = set()  # skill and MCP directories: their README is part of them, not a separate doc
+    skill_dirs: set[Path] = set()  # below the top, with a SKILL.md: no file in or below one is an entry of its own
     files = [p for p in _walk(root, deadline) if not p.is_symlink() and _rel(root, p) not in skip]
     mcp_dirs: set[Path] = set()
     listings: set[Path] = set()  # MCP.md files that are an MCP server: not also a document
@@ -434,6 +439,8 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
         if p.name == "SKILL.md":
             found.append(_skill(root, p))
             owned_dirs.add(p.parent)
+            if p.parent != root:  # a SKILL.md at the top: the repository keeps its tools and docs
+                skill_dirs.add(p.parent)
         elif p.name == "package.json" and (a := _mcp_npm(root, p)):
             found.append(a)
             owned_dirs.add(p.parent)
@@ -452,6 +459,8 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
         deadline.check()
         if (p.parent in owned_dirs and p.name.lower() == "readme.md") or p in listings:
             continue
+        if any(d in skill_dirs for d in p.parents):
+            continue  # every file of a skill folder (scripts, docs, references) is part of that skill
         a = _tool(root, p) or _doc(root, p)
         if a:
             found.append(a)

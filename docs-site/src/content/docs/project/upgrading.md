@@ -23,6 +23,24 @@ wait while it runs; on a small index that is seconds. Commonbook's own queries u
 changed defaults in [pgvector 1.0](https://github.com/pgvector/pgvector#10) do not affect them. A new install needs
 none of this.
 
+## To index format 4
+
+The index format changes to version 4. Nothing to do by hand: the first sync after you pull and rebuild reads every
+repository again, as the [change to index format 3](#from-a-version-before-index-format-3) did. Afterwards a skill
+folder is one entry: the scripts, documents and `README.md` files inside it no longer show up as `tool` or `doc`
+entries of their own. A `SKILL.md` at the top of a repository does not do this to the rest of the repository: only
+its top `README.md` belongs to the skill. Any file named `SKILL.md` counts, also a template without frontmatter, so
+check for one in a folder such as `docs/` if documents go missing from search. See
+[What it finds](../../start/how-it-works/#what-it-finds).
+
+## Sharing skills with more than one file
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook. The old hook does not ask about a
+skill with more files than its `SKILL.md`, and its skills scan marks such a skill as
+`[more than one file: cannot be shared yet]`. The new hook asks about those skills too, and installs
+`commonbook_skills.py --bundle`, which collects a skill's files for `share_skill`. More in
+[Sharing the skills you make](../../guides/claude-code/#sharing-the-skills-you-make).
+
 ## Asking about skills to share
 
 Run `integrations/claude-code/install.sh` again on every machine with the hook: it installs the new hook and scan

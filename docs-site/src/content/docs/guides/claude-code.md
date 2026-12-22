@@ -35,6 +35,10 @@ the body of a skill, not other files, not full paths. Run it with `--dry-run` fi
 sent. The server stores no text of that request: it keeps a count per agent and logs the agent name and the number
 of skills.
 
+To see whether `share_skill` could take a skill, the skills scan and the `Stop` hook also read the other files of
+each skill folder on your machine. They send none of it. Files leave your machine only when the agent shares a
+skill, after you have seen every file and said yes.
+
 **What the server keeps:** each `/hint` call is stored as a search: the time, the agent name with `:hook` added, the
 prompt text as sent, the top hits and the time taken. Signals are stored without any text. Both are deleted after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days, 30 by default. Anyone who can read your Postgres or a backup of it can read
@@ -110,7 +114,7 @@ For each skill you can say:
 
 | Your answer | What happens |
 |---|---|
-| Share it | the agent reads the skill's `SKILL.md` and every other file in its folder, replaces what is private in each, shows you the exact text of every file, waits for your OK and proposes it; an administrator approves it (see [Share skills](../share-skills/)) |
+| Share it | the agent collects the skill's files with `--bundle` (below), replaces what is private in each, shows you the exact text of every file, waits for your OK and only then proposes it; an administrator approves it (see [Share skills](../share-skills/)) |
 | Not now, or no answer | nothing; it is in the next scan again |
 | Never ask again | it goes on your skip list: never sent, listed or asked about |
 
@@ -131,16 +135,63 @@ them all, exactly as `share_skill` takes them, with:
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --bundle pdf-invoices   # prints JSON, sends nothing
 ```
 
-The output is `{"skill_md": "...", "files": {"scripts/run.sh": "...", ...}}`. Left out, never read: hidden files and
-folders (`.env`, `.git`, ...), `__pycache__` and `node_modules`. A skill that `share_skill` cannot take is refused
-with the reason (exit code 11):
+It prints one JSON object and exits with code 0:
 
-- a file that is not UTF-8 text, such as an image (binary files cannot be shared);
-- a symlink, or anything else that is not a plain file or folder, inside the skill folder;
-- a file or folder name with other characters than letters, digits, `.`, `-` and `_`, or one that starts with `-`
-  or `_`; a path deeper than 5 levels or longer than 200 characters;
-- more than 50 files besides `SKILL.md`, a file of more than 65536 characters, or more than 524288 characters
-  together.
+```json
+{
+  "skill_md": "...",
+  "files": {"scripts/run.sh": "..."},
+  "left_out": [{"path": ".env", "reason": "hidden"}, {"path": "icon.png", "reason": "binary"}]
+}
+```
+
+`skill_md` and `files` are exactly what `share_skill` takes. `left_out` lists what is not shared, each with its
+reason:
+
+| Reason | What it is |
+|---|---|
+| `hidden` | a file or folder whose name starts with a dot (`.env`, `.git`); never read |
+| `generated` | a `__pycache__` or `node_modules` folder; never read |
+| `binary` | a file with a NUL byte, such as an image |
+| `not UTF-8 text` | any other file that is not UTF-8 text |
+| `too long to check` | a file over its size limit that the hook could not read to its end to tell whether it is text |
+
+The hook looks at the first 8 KiB of each file to tell text from binary. A file within its size limit is then read
+whole, so a NUL byte or invalid UTF-8 anywhere in it leaves it out. A file over its size limit whose first 8 KiB look
+like text is read on to check, in blocks of 64 KiB that it does not keep: at most 16 MiB of each file, and at most
+32 MiB more for all such files of one skill together. Then:
+
+- a NUL byte leaves the file out as `binary`, and invalid UTF-8 as `not UTF-8 text`;
+- text read to its end that is still over the limit is a reason the skill cannot be shared (see the list below);
+- a file it cannot read to its end within those limits is left out as `too long to check`. It is never sent and does
+  not stop the skill from being shared.
+
+A left-out folder is listed once, not file by file. A binary file is left out whatever its name, and it does not
+count towards the 50 files. In `left_out`, a character other than a letter, digit, `.`, `_`, `-` or `/` in a path
+is shown as `?`, and a path is cut at 80 characters. The agent is told to name these files to you and never to send
+them. A `SKILL.md` that is not text is not left out: then the skill cannot be shared.
+
+If `share_skill` cannot take the skill as it is, `--bundle` prints the reason on stderr instead and exits
+with code 11. The most common reasons are:
+
+- a symlink, or anything else that is not a plain file or folder, inside the skill folder (a binary file is not a
+  reason: it is left out);
+- a file or folder name with characters other than letters, digits, `.`, `-` and `_`, or one that does not start
+  with a letter or digit;
+- a path deeper than 5 levels or longer than 200 characters;
+- more than 50 files besides `SKILL.md`, a file of more than 65536 characters, or more than 524288 characters in
+  total;
+- a file or folder named like an index entry of its own, such as a second `SKILL.md` or a `README.md` in a subfolder;
+- an invisible, bidi or control character in a text;
+- frontmatter the server would refuse: a `SKILL.md` that does not start with `---`, a block that is not closed with
+  `---`, no `name`, a `description` shorter than 20 characters, or a name that gives no folder name of 1 to 64
+  letters, digits and dashes (`the skill name must give a folder name of 1 to 64 letters, digits and dashes`);
+- more than 1000 entries in the skill folder (files and folders, the left-out ones included).
+
+The full rules are in the [MCP reference](../../reference/mcp/#path-and-character-rules). Exit code 2 means there is
+no local skill of that name. `--bundle` checks only what can be checked on your machine. Only the server looks for
+secrets and private details, refuses a name that is already indexed, waiting or stored, and holds the limit of 5
+proposals per hour.
 
 The question about a new skill is not asked in these cases (the periodic scan does list them):
 
@@ -148,8 +199,9 @@ The question about a new skill is not asked in these cases (the periodic scan do
 - `share_skill` cannot take the skill as it is (see the list above). The agent then says so in one line, with the
   reason, and asks nothing.
 
-The scan marks those as `[cannot be shared: reason]`. A skill you proposed stays in the scan until an administrator
-approves it.
+The skills scan marks a skill that `share_skill` cannot take as `[cannot be shared: reason]`. With `--json`, each
+skill has the field `share_problem`: the reason, or `null` when it can be shared. A skill you proposed stays in the
+scan until an administrator approves it.
 
 Neither question comes in non-interactive runs (`claude -p`, the Agent SDK, CI), or when `share_skill` is not set up on the
 server. Only `~/.claude/skills` is watched, not the skills inside a project and not symlinked folders: a scan does list those, but they do not set it off. On a machine with
