@@ -94,6 +94,8 @@ def eval_(argv: list[str] | None = None) -> int:
             print(f"  miss   {m['id']}: {m['intent']}  (top: {m['top']})")
         for h in report["hidden_by_hook"]:
             print(f"  hidden {h['id']}: rank {h['rank']}, sim {h['sim']:.2f}: {h['intent']}")
+        for h in report["held_by_gate"]:
+            print(f"  held   {h['id']}: {h['reason']}: {h['intent']}")
         for f in report["false_alarm_list"]:
             print(f"  alarm  {f['id']}: sim {f['sim']:.2f}: {f['intent']}")
     if a.min_recall5 is not None and report["recall_at_5"] < a.min_recall5:
@@ -103,7 +105,8 @@ def eval_(argv: list[str] | None = None) -> int:
 
 
 def format_report(report: dict) -> str:
-    """The reuse report as plain text: shown, used and used/shown per agent and in total, then the most used hits."""
+    """The reuse report as plain text: shown, used and used/shown per agent and in total, then the most used hits and
+    on how many prompts the hint gate held something back."""
     def ratio(value: float | None) -> str:
         return "-" if value is None else f"{value:.2f}"
 
@@ -119,6 +122,9 @@ def format_report(report: dict) -> str:
             lines.append(f"  {row['used']:>4} used / {row['shown']:>4} shown  [{row['kind']}] {row['repo']}/{row['path']}")
     else:
         lines.append("Most used: none in this period")
+    if report["held"]:
+        lines.append("Held back by the server, prompts per reason:")
+        lines += [f"  {row['prompts']:>4} {row['reason']}" for row in report["held"]]
     return "\n".join(lines)
 
 

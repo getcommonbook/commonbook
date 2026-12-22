@@ -61,7 +61,7 @@ With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 60
 
 The hook (`hooks/commonbook_hint.py`, Python 3.9+, stdlib only) never blocks and always exits 0.
 
-- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest existing tools, skills, scripts and docs into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it.
+- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest existing tools, skills, scripts and docs into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it. A prompt that asks for no new work gets nothing, and items from test and attachment folders are left out: see [When you get no hint](docs-site/src/content/docs/guides/claude-code.md#when-you-get-no-hint).
 - **A build prompt** ("write a script that…", "maak een skill voor…") also gets a reminder to call `find_existing`. The hook does not ask the agent to call `report_outcome`; that tool stays, optional.
 - **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, by default `/tmp`, `$TMPDIR` and the like) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
 - **No server, no answer or no `hint.json`**: a short plain hint, once per session.
@@ -76,7 +76,7 @@ Agents do not report their decisions reliably (on the reference install: no `rep
 
 What goes to the server is the hit's repo, kind and path, a 16-character sha256 prefix of the session id, the tool family (`read`, `bash`, `skill`, `webfetch`, `mcp`, or `other` for edits and searches in files) and the seconds since the hit was shown. Never the prompt, the tool input or its output. Each request takes at most 1.5 s and every error is ignored. `COMMONBOOK_HINT_SIGNALS=0` switches the signals off and keeps the hints; `COMMONBOOK_HINT_STATE_DIR` moves the state folder.
 
-`/metrics` counts both as `commonbook_hint_hits_total{agent, event}` (so a dashboard can show `used / shown`), and `commonbook-report` prints the last 7 days per agent with the most used artifacts (`--days`, `--top`, `--json`).
+`/metrics` counts both as `commonbook_hint_hits_total{agent, event}` (so a dashboard can show `used / shown`), and `commonbook-report` prints the last 7 days per agent with the most used artifacts and how many hints the server held back (`--days`, `--top`, `--json`).
 
 ### Checking the search: `commonbook-eval` and `GET /metrics`
 

@@ -3,6 +3,8 @@
 
 find_above()  the one search path of find_existing, the hook and the eval: at most k distinct artifacts that pass a
               similarity floor (above_floor).
+find_hint()   find_above() for the hook and the eval, behind the hint gate: nothing for a prompt that asks for no new work
+              (hold_reason), and no items from test, trial, sample, fixture and attachment folders.
 find()        the same search without a floor, for the portal and the command line.
 group()       merges copies of the same artifact found in several repositories.
 present()     adds age and owner and the advice about reuse, extend or build.
@@ -19,6 +21,7 @@ import os
 import posixpath
 import re
 import unicodedata
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 log = logging.getLogger("commonbook.search")
@@ -63,6 +66,125 @@ def find_above(store, intent: str, k: int, min_sim: float,
     hits = store.search(intent, k, kinds, min_sim=min_sim, names=names_in(intent))
     kept, best_below = above_floor(group(hits, len(hits)), intent, min_sim)
     return kept[:k], best_below
+
+
+# ---------- the hint gate ----------
+# Why a hint was held back, as stored with the search (searches.held) and counted on /metrics.
+HELD_AGENT = "agent_message"  # a message from another agent or a program, that asks for nothing
+HELD_GO = "go_ahead"  # a yes to what the agent proposed, or only a word on how to work
+HELD_FOLDER = "test_folder"  # items from a folder with tests, trials, samples, fixtures or attachments
+GATE_ENV = "COMMONBOOK_HINT_GATE"
+AGENT_PREFIXES_ENV = "COMMONBOOK_HINT_AGENT_PREFIXES"
+GO_WORDS_MAX = 12  # a longer yes says more than yes
+
+# Whole folder names, lower case: "tests" counts, "test-runner" does not. English and Dutch.
+HINT_SKIP_FOLDERS = tuple(
+    "test tests testing __tests__ testdata test-data test_data trial trials sample samples fixture fixtures"
+    " __fixtures__ attachment attachments proef proeven testen testgegevens voorbeeldbestanden bijlage bijlagen".split())
+
+# Tags around a pasted or forwarded text; a notification or message tag says that a program wrote it.
+_LEADING_TAGS = re.compile(r"(?:<[^<>]{1,200}>\s*)+")
+_MACHINE_TAG = re.compile(r"<(?:task|agent|teammate|cross-session|session)[-_](?:notification|message)\b", re.I)
+# "[from billing-agent]", "[relay van ops, pane 2]", "[Cross-session idle notice]": a header that names a sender. Not
+# one that names a picture, a quoted text or an alert: then a person shows something, or the message is the work.
+_SENDER_HEADER = re.compile(
+    r"\[(?![^\[\]]*\b(?:image|screenshot|photo|file|log|logs|output|quote|text|alert|alarm|warning|incident|error|issue"
+    r"|afbeelding|schermafbeelding|foto|bestand|uitvoer|citaat|tekst|melding|waarschuwing|storing|fout)\b)"
+    r"[^\[\]]{0,160}?\b(?:from|van|notice)\b[^\[\]]{0,160}\]", re.I)
+_NO_ACTION = re.compile(r"\b(?:no action (?:is )?(?:needed|required|necessary)|geen actie (?:nodig|vereist))\b", re.I)
+_EXCEPT = re.compile(r"\W*(?:except|unless|until|but|behalve|tenzij|tot|maar)\b", re.I)
+_ASKS = re.compile(
+    r"\?(?!\w)|\b(?:please|(?:can|could|would|will) you|(?:kun|kan|wil|zou) je|(?:kunt|wilt|zou) u|graag)\b"
+    # A sentence that opens as a task: "Check the export", "Taak: ...", "1) Voer de controle uit". Not "Update: done".
+    r"|(?:^|[.:;!)\]>-]\s+)(?:(?:task|request|question|taak|opdracht|verzoek|vraag)\b|(?:check|run|do|make|create|build|write|fix"
+    r"|update|find|look|read|test|review|add|remove|install|start|stop|controleer|voer|doe|maak|bouw|schrijf|herstel"
+    r"|zoek|kijk|lees|beoordeel|voeg|verwijder|installeer|zet|geef|haal)\b(?![-_/:]))", re.I)
+_YES = re.compile(r"(?:yes|yep|yeah|approved|agreed|go ahead|carry on|continue|proceed"
+                  r"|ja|akkoord|ga (?:je gang|door|verder)|doe maar)\b(?!\W*(?:and|but|also|then|en|maar|ook|dan)\b)", re.I)
+_MAKES = re.compile(r"\b(?:build|create|write|make|develop|design|bouw|maak|schrijf|ontwikkel|ontwerp)\b", re.I)
+# A prompt of only these words approves, or says how to work, and names no subject to search for.
+_GO_VOCABULARY = frozenset(
+    "yes yep yeah no nope ok okay sure fine good great perfect thanks thank you please go ahead on carry continue proceed"
+    " approved agreed do it that this them all both each every option choice step steps one two three first second next"
+    " last a an the and or in of with to for as is are be by at not any everything work plan execute approve accept"
+    " parallel agent agents subagent subagents use multiple several many much more possible needed necessary where when"
+    " if can may should your own judgement judgment ask questions assume assumptions make careful carefully thorough"
+    " thoroughly"
+    " ja nee oke prima goed mooi top dank bedankt je jij u graag ga gang door verder doe maar dat dit die deze ze het de"
+    " een en of alle alles allemaal beide elk elke optie keuze stap stappen eerste tweede derde volgende laatste met"
+    " op in van voor als er is zijn niet geen wel ook dan zo nu veel meer mogelijk zoveel nodig indien waar wanneer kan"
+    " mag moet werk werken voer uit uitvoeren akkoord parallelle agenten subagenten gebruik meerdere vragen stel"
+    " aannames aanname plannen grondig zorgvuldig zelf".split())
+
+
+def _one_line(value: str | None) -> str:
+    return " ".join((value or "").split())
+
+
+def gate_on() -> bool:
+    """COMMONBOOK_HINT_GATE: 0 turns the hint gate off, anything else leaves it on."""
+    return (os.environ.get(GATE_ENV) or "").strip() != "0"
+
+
+def agent_prefixes() -> tuple[str, ...]:
+    """COMMONBOOK_HINT_AGENT_PREFIXES: comma-separated texts that a message from another agent starts with, for tools
+    whose messages _SENDER_HEADER does not recognise. Case does not count."""
+    return tuple(p for p in (_one_line(x).casefold() for x in (os.environ.get(AGENT_PREFIXES_ENV) or "").split(",")) if p)
+
+
+def hold_reason(intent: str, prefixes: Sequence[str] = (), cut_at: int | None = None) -> str | None:
+    """Why this prompt gets no hint, or None: then it asks for work, or may do so. Reads words only, in English and Dutch.
+
+    A message from another agent or a program is held unless it asks for something; one that says that no action is
+    needed is held whatever else it says, but not when an exception follows. `cut_at` is the length the caller cuts
+    prompts to: a message of that length may ask for something further on. From a person, two things are held: words that
+    only approve or say how to work, and a short yes that asks to make nothing. The work was proposed before, and the
+    prompt that led to it had its own hint."""
+    text = _one_line(intent)
+    tags = _LEADING_TAGS.match(text)
+    bare = text[tags.end():] if tags else text
+    header = _SENDER_HEADER.match(bare)
+    prefix = next((p for p in prefixes if bare.casefold().startswith(p)), None)
+    if header or prefix or (tags and _MACHINE_TAG.search(tags.group())):
+        body = bare[header.end() if header else len(prefix or ""):].strip()
+        if none := _NO_ACTION.search(body):
+            return None if _EXCEPT.match(body, none.end()) else HELD_AGENT
+        cut = cut_at is not None and len(text) >= cut_at - 1  # the cut can leave a space at the end, which is gone here
+        return None if cut or _ASKS.search(body) else HELD_AGENT
+    if "?" not in text:
+        words = re.findall(r"[^\W\d_]+", text.casefold())
+        if words and _GO_VOCABULARY.issuperset(words):
+            return HELD_GO
+        if len(words) <= GO_WORDS_MAX and _YES.match(text) and not _MAKES.search(text):
+            return HELD_GO
+    return None
+
+
+def find_hint(store, intent: str, k: int, min_sim: float, *, floor: bool = True, gate: bool = True,
+              prefixes: Sequence[str] = (), cut_at: int | None = None) -> tuple[list[dict], str | None, list[dict]]:
+    """(groups, held, left_out) for the hook: what it gets, why items were held back (None: none were), and those
+    items. The search runs for a held prompt too, so the log shows what the gate took away. `floor` False is for an
+    older hook, which drops the hits below its own floor itself."""
+    skip: dict = {"aside": HINT_SKIP_FOLDERS} if gate else {}
+    if floor:
+        hits = store.search(intent, k, None, min_sim=min_sim, names=names_in(intent), **skip)
+    else:
+        hits = store.search(intent, k, min_sim=min_sim, **skip)
+    named = [h for h in hits if h.get("aside") and names_exactly(h, intent)]  # the prompt asks for this very item
+    kept = group(named + [h for h in hits if not h.get("aside")], len(hits))
+    aside = above_floor(group([h for h in hits if h.get("aside") and h not in named], len(hits)), intent, min_sim)[0]
+    held = hold_reason(intent, prefixes, cut_at) if gate else None
+    if floor or held:
+        kept, _ = above_floor(kept, intent, min_sim)
+    kept = kept[:k]
+    if held:
+        return [], held if kept else None, kept
+    # Of the items in such folders, those that would have had one of the k places.
+    shown = {_artifact_key(g) for g in kept}  # a copy elsewhere is shown, so nothing was held back
+    aside = [g for g in aside if _artifact_key(g) not in shown]
+    best = sorted([*kept, *aside], key=lambda g: -(similarity(g) or 0.0))[:k]
+    left_out = [g for g in aside if g in best]
+    return kept, HELD_FOLDER if left_out else None, left_out
 
 
 def find(store, intent: str, k: int, kinds: list[str] | None = None) -> list[dict]:

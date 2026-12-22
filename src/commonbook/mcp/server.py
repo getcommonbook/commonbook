@@ -23,7 +23,9 @@ so the hook can put what already exists into the agent's context without the age
 With "min_sim" (a number, the hook's own floor) only hits that pass it come back, chosen before the cut to k and with
 find_existing's exception for a name in the intent. The answer then repeats "min_sim", which tells the hook not to
 filter again. Without it (an older hook, which filters by itself) the hits at or above the default floor come first.
-It is logged like find_existing, with agent "<name>:hook". An optional "hook" (12 hex) is the version of the hook that asks: the
+A prompt that asks for no new work gets an empty list, and items from test, trial, sample, fixture and attachment
+folders are left out (results.find_hint); COMMONBOOK_HINT_GATE=0 turns that off.
+It is logged like find_existing, with agent "<name>:hook", and with what was held back and why. An optional "hook" (12 hex) is the version of the hook that asks: the
 latest one is kept per agent for the token list on the admin page (accounts.SHIPPED_HOOK). A hook that sends none is one
 from before that field.
 
@@ -119,7 +121,7 @@ from .. import review as review_mod
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
 from ..indexer.detect import clean_line
 from ..search import embed, results
-from ..search.results import FENCE_BEGIN, FENCE_END, FIND_MIN_SIM_DEFAULT, find_min_sim
+from ..search.results import FENCE_BEGIN, FENCE_END, FIND_MIN_SIM_DEFAULT, agent_prefixes, find_min_sim, gate_on
 from ..search.results import similarity as _similarity
 from ..sources import share
 from . import accounts as accounts_mod
@@ -313,13 +315,13 @@ class CommonbookStore(Protocol):
     """The part of db.store.Store the tools use; tests pass a fake."""
 
     def search(self, q: str, k: int = 5, kinds: list[str] | None = None, min_sim: float = 0.0,
-               names: Sequence[str] = ()) -> list[dict]: ...
+               names: Sequence[str] = (), aside: Sequence[str] = ()) -> list[dict]: ...
 
     def record_event(self, intent: str, outcome: str, repo: str | None = None, kind: str | None = None,
                      path: str | None = None, reason: str | None = None, agent: str | None = None) -> int: ...
 
     def record_search(self, intent: str, k: int, kinds: list[str] | None, hits: list[dict], ms: int,
-                      agent: str | None = None) -> int: ...
+                      agent: str | None = None, held: str | None = None, left_out: Sequence[dict] = ()) -> int: ...
 
     def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
                             agent: str | None = None) -> int: ...
@@ -501,6 +503,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     `min_sim` is find_existing's similarity floor (None: COMMONBOOK_FIND_MIN_SIM, read once here).
     """
     floor = find_min_sim() if min_sim is None else min_sim
+    gate, prefixes = gate_on(), agent_prefixes()
     share_target = share.load_target() if share_target is _FROM_ENV else share_target
     server = MCPServer(name="commonbook", title="Commonbook", version=__version__,
                        instructions=INSTRUCTIONS + (SHARE_INSTRUCTIONS if share_target is not None else ""))
@@ -600,7 +603,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         intent = " ".join(intent.split())[:HINT_INTENT_MAX]
         agent = request.scope.get(AGENT_SCOPE_KEY) or local_agent
         try:
-            groups = await run_in_threadpool(_hint_search, get_store, intent, k, agent, min_sim)
+            groups = await run_in_threadpool(_hint_search, get_store, intent, k, agent, min_sim, gate, prefixes)
         except ToolError:
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
         answer = {"notice": QUOTED_NOTICE, "hits": [hint_hit(g) for g in groups]}
@@ -1397,17 +1400,17 @@ def _monotonic() -> float:  # a seam for tests
 
 
 def _hint_search(get_store: Callable[[], CommonbookStore], intent: str, k: int, agent: str | None,
-                 min_sim: float | None) -> list[dict]:
+                 min_sim: float | None, gate: bool, prefixes: Sequence[str]) -> list[dict]:
     started = time.monotonic()
     store = get_store()
-    if min_sim is None:  # an older hook drops weak hits after the cut to k: the ones it keeps must come first
-        groups = _asked("search for a hint",
-                        lambda: results.group(store.search(intent, k, min_sim=FIND_MIN_SIM_DEFAULT), k))
-    else:
-        groups, _ = _asked("search for a hint", lambda: results.find_above(store, intent, k, min_sim))
+    # Without min_sim it is an older hook, which drops weak hits after the cut to k: the ones it keeps must come first.
+    groups, held, left_out = _asked("search for a hint", lambda: results.find_hint(
+        store, intent, k, FIND_MIN_SIM_DEFAULT if min_sim is None else min_sim, floor=min_sim is not None,
+        gate=gate, prefixes=prefixes, cut_at=HINT_INTENT_MAX))
     ms = round((time.monotonic() - started) * 1000)
     try:
-        store.record_search(intent, k, None, groups, ms, agent=f"{agent}:hook" if agent else "hook")
+        store.record_search(intent, k, None, groups, ms, agent=f"{agent}:hook" if agent else "hook", held=held,
+                            left_out=left_out)
     except Exception as e:
         log.warning("could not record a hint search: %s", type(e).__name__)
     return groups
@@ -1445,6 +1448,9 @@ def _metrics_text(get_store: Callable[[], CommonbookStore], compares: Sequence[t
     metric("commonbook_hint_hits_total", "counter",
            "Hits the hook showed (event=shown) and hits the agent then used (event=used), once per hit per session.",
            [({"agent": a or "unknown", "event": e}, n) for a, e, n in sorted(usage["hint_signals"])])
+    metric("commonbook_hints_held_total", "counter",
+           "Prompts of which the server held back hits that the hook would have been given, per reason.",
+           [({"agent": "unknown" if a in ("", "hook") else a.removesuffix(":hook"), "reason": r}, n) for a, r, n in sorted(usage["held"])])
     metric("commonbook_skill_compare_requests_total", "counter",
            "POST /skills/compare requests per agent since the server started.",
            [({"agent": a or "unknown"}, n) for a, n, _ in compares])

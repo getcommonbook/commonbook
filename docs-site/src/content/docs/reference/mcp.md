@@ -522,7 +522,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |
-| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable or a query fails |
+| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`), prompts of which a hint was held back per agent and reason (`commonbook_hints_held_total`); 503 when the database is unreachable or a query fails |
 
 `POST /hint` and `POST /signal` are meant for the hook, not for browsers, and are strict:
 
@@ -534,6 +534,10 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 `POST /hint` also takes `min_sim`, the least cosine similarity a hit needs. The server then returns up to `k` hits that
 pass, with the same exception for a literal name as `find_existing`, and repeats `min_sim` in the answer. Without it
 nothing is dropped, and hits of 0.40 or more come first. Anything but a number is a 400.
+
+`hits` is an empty list when nothing passes, and also for a prompt that asks for no new work. Items in test and
+attachment folders are left out. The rules are in
+[When you get no hint](../../guides/claude-code/#when-you-get-no-hint).
 
 The `POST /signal` body has exactly these fields; anything else is a 400:
 

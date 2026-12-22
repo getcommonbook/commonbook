@@ -110,7 +110,8 @@ Search texts are stored in your Postgres so you can see what agents ask. Searche
 reached or a load fails; `0` keeps them forever.
 Deleted searches are first added to a per-agent running total (the `search_totals` table), so the search
 counts in `/metrics` keep growing and never drop after a prune. The hook's reuse signals follow the same retention
-(running totals in `hint_signal_totals`). The sync log shows how many were deleted, as
+(running totals in `hint_signal_totals`), and so do the hints that were held back (`search_held_totals`). The sync log
+shows how many were deleted, as
 `searches_pruned` (see [The sync log](../production/#the-sync-log)). Outcomes are not pruned.
 
 ## One token per agent

@@ -211,6 +211,9 @@ class _Schema:
         self._c = c
         self._there = {(kind, name) for kind, name in c.execute(_CATALOGUE).fetchall()}
 
+    def has_table(self, name: str) -> bool:
+        return ("relation", name) in self._there
+
     def execute(self, ddl: str) -> None:
         found = next(((kind, ".".join(m.groups())) for kind, pattern in _DDL if (m := pattern.match(ddl))), None)
         if found is None:
@@ -244,6 +247,17 @@ def _create_signal_tables(c: _Schema) -> None:
         event  text NOT NULL,
         pruned bigint NOT NULL DEFAULT 0,
         PRIMARY KEY (agent, event))""")
+
+
+def _create_held(c: _Schema) -> None:
+    """After the searches table. Why the hint gate held something back (results.hold_reason, results.find_hint), NULL
+    when it did not; and the ones deleted by the retention, per agent ('' for none), for /metrics."""
+    c.execute("ALTER TABLE searches ADD COLUMN IF NOT EXISTS held text")
+    c.execute("""CREATE TABLE IF NOT EXISTS search_held_totals (
+        agent  text NOT NULL,
+        reason text NOT NULL,
+        pruned bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent, reason))""")
 
 
 # Roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add. "member" lets
@@ -504,6 +518,7 @@ class Store:
             s.execute("""CREATE TABLE IF NOT EXISTS search_totals (
                 agent text PRIMARY KEY,
                 pruned bigint NOT NULL DEFAULT 0)""")
+            _create_held(s)
             # The indexer version a repository was loaded from: a new version reloads it even at the same commit.
             s.execute("ALTER TABLE repos ADD COLUMN IF NOT EXISTS index_version int")
             # Older rows hold the date of the head commit, which says nothing about the item: no date until they reload.
@@ -529,10 +544,14 @@ class Store:
             _create_portal_tables(s)
 
     def ensure_signal_tables(self):
-        """Only the reuse-signal tables. The MCP server calls this when it opens the store, so /signal and /metrics
-        work right after an upgrade, before the sync job's next cycle runs ensure()."""
+        """Only the reuse-signal tables, and what the hint gate adds to the search log when that is there. The MCP server
+        calls this when it opens the store, so /hint, /signal and /metrics work right after an upgrade, before the sync
+        job's next cycle runs ensure()."""
         with self.pool.connection() as c:
-            _create_signal_tables(_Schema(c))
+            s = _Schema(c)
+            _create_signal_tables(s)
+            if s.has_table("searches"):
+                _create_held(s)
 
     def ensure_account_tables(self):
         """Only the tables of tokens, people, roles and the audit, for the same reason as ensure_signal_tables."""
@@ -931,7 +950,7 @@ class Store:
     def prune_searches(self, days: int | None = None) -> int:
         """Delete searches older than `days` (default: retention_days(); 0 deletes nothing). Returns how many.
 
-        The deleted rows are first added to search_totals per agent, so usage() keeps counting them."""
+        The deleted rows are first added to search_totals and search_held_totals, so usage() keeps counting them."""
         days = retention_days() if days is None else days
         if isinstance(days, bool) or not isinstance(days, int) or days < 0:
             raise ValueError(f"days must be 0 or a positive whole number, not {days!r}")
@@ -939,13 +958,18 @@ class Store:
             return 0
         with self.pool.connection() as c, c.transaction():
             rows = c.execute(
-                """WITH gone AS (DELETE FROM searches WHERE at < now() - make_interval(days => %s::int) RETURNING agent)
-                   SELECT coalesce(agent, ''), count(*) FROM gone GROUP BY 1""", (days,)).fetchall()
-            for agent, n in rows:
+                """WITH gone AS (DELETE FROM searches WHERE at < now() - make_interval(days => %s::int)
+                                 RETURNING agent, held)
+                   SELECT coalesce(agent, ''), held, count(*) FROM gone GROUP BY 1, 2""", (days,)).fetchall()
+            for agent, held, n in rows:
                 c.execute("""INSERT INTO search_totals (agent, pruned) VALUES (%s, %s)
                              ON CONFLICT (agent) DO UPDATE SET pruned = search_totals.pruned + EXCLUDED.pruned""",
                           (agent, int(n)))
-        return sum(int(n) for _, n in rows)
+                if held is not None:
+                    c.execute("""INSERT INTO search_held_totals (agent, reason, pruned) VALUES (%s, %s, %s)
+                                 ON CONFLICT (agent, reason) DO UPDATE SET pruned = search_held_totals.pruned + EXCLUDED.pruned""",
+                              (agent, held, int(n)))
+        return sum(int(n) for _, _, n in rows)
 
     def prune_hint_signals(self, days: int | None = None) -> int:
         """Delete reuse signals older than `days` (default: retention_days(), the same as the search log; 0 deletes
@@ -985,15 +1009,19 @@ class Store:
         return int(row[0])
 
     def record_search(self, intent: str, k: int, kinds: list[str] | None, hits: list[dict], ms: int,
-                      agent: str | None = None) -> int:
-        """Record one find_existing call: what was asked, by whom, the top hits shown and how long it took."""
+                      agent: str | None = None, held: str | None = None, left_out: Sequence[dict] = ()) -> int:
+        """Record one find_existing call or hint: what was asked, by whom, the top hits shown and how long it took.
+        `held` is why the hint gate held something back; what it held follows the hits, marked "held"."""
         top = [{f: h.get(f) for f in SEARCH_HIT_FIELDS} for h in hits[:SEARCH_HITS_KEPT]]
+        top += [{**{f: h.get(f) for f in SEARCH_HIT_FIELDS}, "held": True} for h in left_out[:SEARCH_HITS_KEPT]]
         intent = clean_intent(intent)  # NUL would make Postgres refuse the row, and the search would go unlogged
         agent = _CONTROL.sub("", agent or "").strip() or None
         with self.pool.connection() as c:
+            # The column is named only when it is needed: other searches are logged also before it is there.
             row = c.execute(
-                "INSERT INTO searches (agent, intent, k, kinds, hits, ms) VALUES (%s,%s,%s,%s,%s::jsonb,%s) RETURNING id",
-                (agent, intent, int(k), kinds, json.dumps(top), int(ms))).fetchone()
+                f"INSERT INTO searches (agent, intent, k, kinds, hits, ms{', held' if held else ''})"
+                f" VALUES (%s,%s,%s,%s,%s::jsonb,%s{',%s' if held else ''}) RETURNING id",
+                (agent, intent, int(k), kinds, json.dumps(top), int(ms), *([held] if held else []))).fetchone()
         return int(row[0])
 
     def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
@@ -1022,7 +1050,8 @@ class Store:
 
     def hint_report(self, days: int = 7, top: int = 10) -> dict:
         """Reuse over the last `days` days: hits shown and used per agent and in total, and the `top` most used
-        artifacts with how often each was shown. `ratio` is used/shown, None when nothing was shown."""
+        artifacts with how often each was shown. `ratio` is used/shown, None when nothing was shown. `held`: on how
+        many prompts the hint gate held something back, per reason, as far back as the search log goes."""
         for name, value in (("days", days), ("top", top)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive whole number, not {value!r}")
@@ -1037,13 +1066,17 @@ class Store:
                    FROM hint_signals WHERE at >= now() - make_interval(days => %s::int)
                    GROUP BY repo, kind, path HAVING count(*) FILTER (WHERE event = 'used') > 0
                    ORDER BY used DESC, shown DESC, repo, kind, path LIMIT %s""", (days, top)).fetchall()
+            held = c.execute(
+                """SELECT held, count(*) FROM searches WHERE held IS NOT NULL
+                   AND at >= now() - make_interval(days => %s::int) GROUP BY 1 ORDER BY 2 DESC, 1""", (days,)).fetchall()
         agents = [{"agent": a or "unknown", "shown": int(s), "used": int(u), "ratio": _ratio(int(u), int(s))}
                   for a, s, u in per_agent]
         shown, used = sum(a["shown"] for a in agents), sum(a["used"] for a in agents)
         return {"days": days, "agents": agents,
                 "total": {"shown": shown, "used": used, "ratio": _ratio(used, shown)},
                 "top_used": [{"repo": r, "kind": k, "path": p, "used": int(u), "shown": int(s)}
-                             for r, k, p, u, s in most_used]}
+                             for r, k, p, u, s in most_used],
+                "held": [{"reason": r, "prompts": int(n)} for r, n in held]}
 
     def record_eval(self, report: dict) -> int:
         """Store one eval run with the number of artifacts it ran against."""
@@ -1065,8 +1098,9 @@ class Store:
 
     def usage(self) -> dict:
         """Totals for /metrics: artifacts per kind, searches per agent (hook calls end in ':hook'), outcomes per
-        agent, and reuse signals per agent and event. Searches and signals removed by the retention still count
-        (search_totals, hint_signal_totals), so the counts only grow."""
+        agent, reuse signals per agent and event, and prompts of which the hint gate held something back per agent and
+        reason. Searches and signals removed by the retention still count (search_totals, hint_signal_totals,
+        search_held_totals), so the counts only grow."""
         with self.pool.connection() as c:
             kinds = c.execute("SELECT kind, count(*) FROM artifacts GROUP BY kind").fetchall()
             searches = c.execute(
@@ -1078,10 +1112,16 @@ class Store:
                 """SELECT agent, event, sum(n) FROM (
                        SELECT coalesce(agent, '') AS agent, event, count(*) AS n FROM hint_signals GROUP BY 1, 2
                        UNION ALL SELECT agent, event, pruned FROM hint_signal_totals) u GROUP BY agent, event""").fetchall()
+            held = c.execute(
+                """SELECT agent, reason, sum(n) FROM (
+                       SELECT coalesce(agent, '') AS agent, held AS reason, count(*) AS n FROM searches
+                       WHERE held IS NOT NULL GROUP BY 1, 2
+                       UNION ALL SELECT agent, reason, pruned FROM search_held_totals) u GROUP BY agent, reason""").fetchall()
         return {"artifacts": {k: int(n) for k, n in kinds},
                 "searches": {a: int(n) for a, n in searches},
                 "outcomes": [(a, o, int(n)) for a, o, n in events],
-                "hint_signals": [(a, e, int(n)) for a, e, n in signals]}
+                "hint_signals": [(a, e, int(n)) for a, e, n in signals],
+                "held": [(a, r, int(n)) for a, r, n in held]}
 
     def outcome_stats(self, days: int = 28) -> dict[str, int]:
         """Events per outcome over the last `days` days; every outcome is present, zero when absent."""
@@ -1208,19 +1248,24 @@ class Store:
         return out
 
     def search(self, q: str, k: int = 5, kinds: list[str] | None = None, min_sim: float = 0.0,
-               names: Sequence[str] = ()) -> list[dict]:
+               names: Sequence[str] = (), aside: Sequence[str] = ()) -> list[dict]:
         """The rows of the k best distinct artifacts, best artifact first, every copy of each one included. Copies are
         grouped before the ranking (the rule of results.group), so they take no places from other artifacts.
 
         With `min_sim` above 0 the artifacts at or above that similarity, and those called one of `names` (lower case),
         come first; the rest follows with the closest first. The caller drops the rest: then nothing below the floor
-        takes the place of something above it, and when nothing passes, the first row has the best score there is."""
+        takes the place of something above it, and when nothing passes, the first row has the best score there is.
+
+        With `aside` (folder names, lower case) the artifacts below such a folder are ranked and cut to k on their own,
+        after the others, and every row says in `aside` which of the two it is. They take no places from the others."""
         dq, sq = embed.embed_query(q)
         kind_where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""
+        # The folders above the item: the path without its last part.
+        in_aside = "string_to_array(lower(regexp_replace(path, '/?[^/]*/?$', '')), '/') && %(aside)s::text[]" if aside else "false"
         sql = f"""
         WITH a AS MATERIALIZED (
             SELECT id, path, kind, lower(btrim(name)) AS name, embedding <=> %(v)s::vector AS dist,
-                   lower(btrim(regexp_replace(summary, '\\s+', ' ', 'g'))) AS summary
+                   lower(btrim(regexp_replace(summary, '\\s+', ' ', 'g'))) AS summary, {in_aside} AS aside
             FROM artifacts {kind_where}),
         qt AS (SELECT DISTINCT unnest(%(toks)s::bigint[]) AS tok),
         idf AS (
@@ -1232,13 +1277,13 @@ class Store:
             FROM idf JOIN artifact_terms tt ON tt.token = idf.tok GROUP BY tt.artifact),
         g AS (
             SELECT kind, name, summary, CASE WHEN summary = '' THEN lower(regexp_replace(rtrim(path, '/'), '^.*/', ''))
-                                             ELSE '' END AS file,
+                                             ELSE '' END AS file, aside,
                    array_agg(id) AS ids, min(dist) AS dist, max(s.score) AS words
-            FROM a LEFT JOIN s USING (id) GROUP BY 1, 2, 3, 4),
+            FROM a LEFT JOIN s USING (id) GROUP BY 1, 2, 3, 4, 5),
         r AS (
             SELECT *, round((1 - dist)::numeric, 4) >= %(floor)s OR name = ANY(%(names)s::text[]) AS passes,
-                   row_number() OVER (ORDER BY dist, name, kind, summary, file) AS dr,
-                   row_number() OVER (ORDER BY words DESC NULLS LAST, name, kind, summary, file) AS br
+                   row_number() OVER (PARTITION BY aside ORDER BY dist, name, kind, summary, file) AS dr,
+                   row_number() OVER (PARTITION BY aside ORDER BY words DESC NULLS LAST, name, kind, summary, file) AS br
             FROM g),
         f AS (
             SELECT *, CASE WHEN dr <= %(n)s THEN 1.0 / (dr + %(rrf)s) ELSE 0 END
@@ -1246,17 +1291,17 @@ class Store:
                       + CASE WHEN dr = 1 AND 1 - dist >= %(rescue)s THEN 1.0 / (1 + %(rrf)s) ELSE 0 END AS fused
             FROM r),
         t AS (
-            SELECT ids, fused, row_number() OVER (
-                ORDER BY passes DESC, CASE WHEN passes THEN 0 ELSE dist END, fused DESC, dr) AS place
-            FROM f ORDER BY place LIMIT %(k)s)
+            SELECT ids, fused, aside, row_number() OVER (
+                PARTITION BY aside ORDER BY passes DESC, CASE WHEN passes THEN 0 ELSE dist END, fused DESC, dr) AS place
+            FROM f)
         SELECT t.fused, x.repo, x.kind, x.path, x.name, x.summary, x.owners, x.owner_source, x.version,
-               x.last_commit, x.commit_sha, x.web_url, 1 - (x.embedding <=> %(v)s::vector) AS sim
-        FROM t JOIN artifacts x ON x.id = ANY(t.ids) ORDER BY t.place, x.repo, x.path"""
+               x.last_commit, x.commit_sha, x.web_url, 1 - (x.embedding <=> %(v)s::vector) AS sim, t.aside
+        FROM t JOIN artifacts x ON x.id = ANY(t.ids) WHERE t.place <= %(k)s ORDER BY t.aside, t.place, x.repo, x.path"""
         args = {"v": embed.vec_literal(dq), "n": max(k * 12, 20), "toks": [int(x) for x in sq.indices.tolist()],
-                "rrf": RRF_K, "k": k, "kinds": kinds, "rescue": RESCUE_SIM, "names": list(names),
+                "rrf": RRF_K, "k": k, "kinds": kinds, "rescue": RESCUE_SIM, "names": list(names), "aside": list(aside),
                 "floor": min_sim if min_sim > 0 else -2.0}  # -2: below every cosine, so everything passes
         cols = ["score", "repo", "kind", "path", "name", "summary", "owners", "owner_source", "version",
-                "last_commit", "commit_sha", "web_url", "sim"]
+                "last_commit", "commit_sha", "web_url", "sim", "aside"]
         with self.pool.connection() as c:
             rows = c.execute(sql, args).fetchall()
         out = []
@@ -1264,6 +1309,8 @@ class Store:
             d = dict(zip(cols, r))
             d["score"] = round(float(d["score"]), 4)
             d["sim"] = round(float(d["sim"]), 4) if d["sim"] is not None else None
+            if not aside:
+                del d["aside"]
             d["last_commit"] = d["last_commit"].isoformat() if d["last_commit"] else None
             out.append(d)
         return out

@@ -63,7 +63,8 @@ blocks removed) to `POST /hint`, with your bearer token, which names the agent, 
 (`COMMONBOOK_HINT_MIN_SIM`) and the version of the hook (12
 characters of a hash of its own files; the server keeps the latest per token). Slash commands and text that starts with a
 tag are not sent. The hook does not scan that text for
-secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits) and deletes it after
+secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits, and why a hint was
+held back, if it was) and deletes it after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days: default 30, `0` keeps it forever, `1` is the shortest. Anyone who can read the
 database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or `install.sh --uninstall`. Without a
 `hint.json` (install without `--url`) it calls no server and shows only the plain hint. For reuse signals (`POST /signal`) it sends only the id of each hit it showed or that the agent

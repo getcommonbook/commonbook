@@ -46,7 +46,9 @@ each skill folder on your machine. They send none of it. Files leave your machin
 skill, after you have seen every file and said yes.
 
 **What the server keeps:** each `/hint` call is stored as a search: the time, the agent name with `:hook` added, the
-prompt text as sent, the top hits and the time taken. Signals are stored without any text. Both are deleted after
+prompt text as sent, the top hits, the time taken and, when the server [held a hint back](#when-you-get-no-hint), the
+reason and the hits it held. A prompt that gets no hint is stored too. Signals are stored without any text. Both are
+deleted after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days, 30 by default. Anyone who can read your Postgres or a backup of it can read
 the stored prompts (see [What is stored](../production/#what-is-stored)).
 
@@ -95,7 +97,8 @@ The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only
 
 - **Every task prompt** of four words or more: it asks the server's `/hint` endpoint (at most 2 seconds in total) and adds
   the closest existing tools, skills, scripts and docs to the agent's context, one quoted line each. Only hits with a
-  similarity of at least 0.40 count, and each hit is shown once per session.
+  similarity of at least 0.40 count, and each hit is shown once per session. Some prompts
+  [get no hint](#when-you-get-no-hint).
 - **A build prompt** ("write a script that…") also gets a reminder to call `find_existing`. The hook does not ask
   the agent to call `report_outcome`; that tool stays available and is optional.
 - **A new reusable file** (a script, a `SKILL.md`, or a file under `scripts/`, `tools/`, `bin/`, `skills/`,
@@ -115,6 +118,25 @@ The endpoint accepts at most 16 KiB of `application/json` and refuses requests t
 [HTTP endpoints](../../reference/mcp/#http-endpoints)).
 
 Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../../reference/environment/).
+
+### When you get no hint
+
+A prompt that asks for no new work gets no hint. The server decides this from the words of the prompt, in English and
+Dutch, without a language model. When it is not sure, it shows the hint. It holds back:
+
+| Reason in the search log | What |
+|---|---|
+| `agent_message` | a message from another agent or a program that asks for nothing. It is recognised by a header at the start that names a sender, such as `[from billing-agent]`, `[relay van ops, pane 2]` or `[Cross-session idle notice]`, or by a tag such as `<task-notification>`. With a question or a task in it ("can you check…", "Check the export") the hint is shown, unless the message says that no action is needed. A message of 1000 characters or more also gets the hint: the server does not see how it ends |
+| `go_ahead` | a prompt of only approval and words on how to work ("go ahead with all steps", "work in parallel where possible"), or a yes of at most 12 words ("yes, merge the invoice branch"). A question, a yes that goes on with "and", "but" or "also", and one that asks to make something still get the hint |
+| `test_folder` | hits below a folder named `test`, `tests`, `testing`, `testen`, `__tests__`, `testdata` (also `test-data` and `test_data`), `testgegevens`, `trial`, `trials`, `proef`, `proeven`, `sample`, `samples`, `voorbeeldbestanden`, `fixture`, `fixtures`, `__fixtures__`, `attachment`, `attachments`, `bijlage` or `bijlagen`. The next best hits take their places. Only the whole name of a folder counts, so `tools/test-runner/run.sh` stays, and so does a file that the prompt names |
+
+`find_existing` has none of these rules and still finds everything.
+
+If your agents send each other messages that start in another way, name those starts in
+`COMMONBOOK_HINT_AGENT_PREFIXES` on the server, separated by commas: `Relay>>,Bot:`. `COMMONBOOK_HINT_GATE=0` on the server
+turns all of this off. Both need a restart of the server; nothing changes on the machines with the hook.
+
+A build prompt still gets the hook's own reminder, because the hook adds that without the server.
 
 ## Sharing the skills you make
 
@@ -301,9 +323,18 @@ keep the hints, or `COMMONBOOK_HINT_STATE_DIR` to move the state folder.
 
 `GET /metrics` has `commonbook_hint_hits_total{agent, event="shown"|"used"}`; divide the two `rate()`s for a
 used/shown ratio per agent. A use only counts when it is unambiguous, so the ratio is a floor, not a total. This is
-how you check, on your own team and your own work, whether agents reuse what Commonbook shows them. On the server, `commonbook-report` prints the last 7 days:
+how you check, on your own team and your own work, whether agents reuse what Commonbook shows them.
+`commonbook_hints_held_total{agent, reason}` counts the prompts of which the server
+[held something back](#when-you-get-no-hint). On the server, `commonbook-report` prints the last 7 days:
 
 ```sh
-docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts
+docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts, prompts held per reason
 docker compose exec mcp commonbook-report --days 30 --top 20 --json
+```
+
+To read what was held back, and see whether you agree, look in the search log. The held hits are marked `"held": true`:
+
+```sh
+docker compose exec postgres psql -U commonbook -d commonbook -c \
+  "SELECT at, agent, held, left(intent, 80) AS prompt, hits FROM searches WHERE held IS NOT NULL ORDER BY id DESC LIMIT 20"
 ```

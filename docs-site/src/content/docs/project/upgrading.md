@@ -2,6 +2,23 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.3.0 to the next release
+
+### Fewer hints
+
+The server no longer gives a hint on a prompt that asks for no new work, and leaves out items from test and attachment
+folders. This works for every hook that is already installed. What it holds back and how to turn it off is in
+[When you get no hint](../../guides/claude-code/#when-you-get-no-hint). If your agents send each other messages, check in the
+search log that they are recognised, and set `COMMONBOOK_HINT_AGENT_PREFIXES` if they are not.
+
+The retrieval eval follows the same rules, so "shown by hook" and the false alarms can drop without a change in the search.
+
+### One new column and one new table
+
+The server makes the column `searches.held` and the table `search_held_totals` when it first opens the database. Version
+0.3.0 ignores both, so you can go back. Held hints that 0.3.0 deletes after the retention are not added to
+`commonbook_hints_held_total`.
+
 ## From 0.2.0 to 0.3.0
 
 1. Back up the database. For example:
