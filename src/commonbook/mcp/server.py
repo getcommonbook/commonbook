@@ -166,6 +166,12 @@ SKILL_SIMILAR_ENV = "COMMONBOOK_SKILL_SIMILAR_MIN_SIM"
 # find_existing's floor on purpose: that one asks "is this relevant", this one "is this a duplicate".
 SKILL_SIMILAR_DEFAULT = 0.75
 METRICS_CACHE_SECONDS = 30.0
+METRICS_WAIT_SECONDS = 5.0  # how long a scrape waits for the one before it; 503 after that
+OPEN_WAIT_SECONDS = 15.0  # how long calls wait for the store to open for the first time (OneStore)
+OPEN_RETRY_SECONDS = 5.0  # after a failed opening, this long before the next one
+OPEN_AGAIN_WAIT_SECONDS = 2.0  # how long calls wait for an opening after a failed one
+STORE_OPEN_SECONDS = 10.0  # the store's own wait for its first database connection
+STORE_WAIT_SECONDS = 10.0  # and for a free or new connection, for each query
 METRICS_TOKEN_ENV = "COMMONBOOK_METRICS_TOKEN_REQUIRED"
 TOKEN_ENV = "COMMONBOOK_MCP_TOKEN"
 TOKENS_ENV = "COMMONBOOK_MCP_TOKENS"
@@ -319,39 +325,83 @@ class CommonbookStore(Protocol):
 
 
 class OneStore:
-    """The single Store for this process, opened on first use.
+    """The single Store for this process, opened on first use, once, in a thread of its own.
 
-    Opening is serialised by a lock: tools run in worker threads, and without it two first calls would each
-    open a pool and load the embedding models. A failed open is retried on the next call.
+    Tools run in worker threads: two first calls that each opened a store would each load the embedding models. All
+    callers wait together, until OPEN_WAIT_SECONDS after the opening began, and get ToolError after that while the
+    opening goes on. A failed open is tried again by the first call OPEN_RETRY_SECONDS later, and calls wait at most
+    OPEN_AGAIN_WAIT_SECONDS for that one, so a database that stays down does not take every worker thread.
     """
 
     def __init__(self, factory: Callable[[], CommonbookStore]):
         self._factory = factory
         self._lock = threading.Lock()
         self._store: CommonbookStore | None = None
+        self._opening: threading.Event | None = None  # set when the opening that runs now has ended
+        self._began = 0.0
+        self._failed_at: float | None = None  # when the last opening failed; None before the first failure
 
     def get(self) -> CommonbookStore:
         with self._lock:
+            if self._store is not None:
+                return self._store
+            now = _monotonic()
+            if self._opening is None:
+                if self._failed_at is not None and now - self._failed_at < OPEN_RETRY_SECONDS:
+                    raise ToolError(UNAVAILABLE)
+                self._opening, self._began = threading.Event(), now
+                threading.Thread(target=self._open, args=(self._opening,), name="commonbook-open", daemon=True).start()
+            opening = self._opening
+            limit = OPEN_WAIT_SECONDS if self._failed_at is None else OPEN_AGAIN_WAIT_SECONDS
+            wait = max(0.0, self._began + limit - now)
+        opening.wait(wait)
+        with self._lock:
             if self._store is None:
-                try:
-                    self._store = self._factory()
-                except Exception as e:  # any open failure (pool timeout, bad DSN, model load) means the same to the agent
-                    log.error("could not open the Commonbook store: %s", e)
-                    raise ToolError(UNAVAILABLE) from e
+                raise ToolError(UNAVAILABLE)
             return self._store
+
+    def _open(self, opening: threading.Event) -> None:
+        store = None
+        try:
+            store = self._factory()
+        except Exception as e:  # any open failure (pool timeout, bad DSN, model load) means the same to the agent
+            log.error("could not open the Commonbook store: %s", e)
+        finally:
+            with self._lock:
+                wanted = self._opening is opening  # not after close()
+                if wanted:
+                    self._opening = None
+                    self._store = store
+                    self._failed_at = _monotonic() if store is None else None
+            if store is not None and not wanted:
+                store.close()
+            opening.set()
 
     def close(self) -> None:
         with self._lock:
+            self._opening = None
             if self._store is not None:
                 self._store.close()
                 self._store = None
 
 
+def _asked[T](what: str, query: Callable[[], T]) -> T:
+    """The answer of a query on the store. When it fails, ToolError(UNAVAILABLE), and only the kind of error in the
+    log: the text of a database error can hold what somebody searched for."""
+    try:
+        return query()
+    except ToolError:
+        raise
+    except Exception as e:
+        log.warning("could not %s: %s", what, type(e).__name__)
+        raise ToolError(UNAVAILABLE) from None
+
+
 def open_store() -> Store:
     """Open the database pool, create the reuse-signal and account tables if they are missing, and load both embedding
-    models now, while OneStore holds its lock. A failure to create the tables is logged, not fatal: searches still
+    models now, while OneStore's callers wait. A failure to create the tables is logged, not fatal: searches still
     work, and /signal, /metrics and the account routes answer 503 until the sync job's next cycle creates them."""
-    store = Store()
+    store = Store(open_wait=STORE_OPEN_SECONDS, wait=STORE_WAIT_SECONDS)
     try:
         try:
             store.ensure_signal_tables()
@@ -535,7 +585,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         wanted = list(dict.fromkeys(kinds)) if kinds else None
         started = time.monotonic()
         store = get_store()
-        groups, best_below = above_floor(results.find(store, intent, k, wanted), intent, floor)
+        found = _asked("search", lambda: results.find(store, intent, k, wanted))
+        groups, best_below = above_floor(found, intent, floor)
         ms = round((time.monotonic() - started) * 1000)
         try:  # the log is for us; the agent gets its answer even when writing it fails
             store.record_search(intent, k, wanted, groups, ms, agent=caller_identity(ctx, local_agent))
@@ -571,10 +622,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         agent = caller_identity(ctx, local_agent)
         try:
             check_event(intent, outcome, kind, reason)  # before the store: a missing reason is reported even when it is down
-            event_id = get_store().record_event(intent, outcome, repo=repo, kind=kind, path=path, reason=reason,
-                                                agent=agent)
         except ValueError as e:
             raise ToolError(str(e)) from e
+        event_id = _asked("record an outcome", lambda: get_store().record_event(
+            intent, outcome, repo=repo, kind=kind, path=path, reason=reason, agent=agent))
         return f"Recorded: {outcome} (event {event_id})."
 
     @server.custom_route(HEALTH_PATH, methods=["GET"], include_in_schema=False)
@@ -891,6 +942,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 return agent, "token"
             session = request.scope.get(ADMIN_SESSION_KEY)
             if login is None or not isinstance(session, oidc_mod.Session):
+                if request.scope.get(accounts_mod.UNCHECKED_KEY):
+                    return accounts_mod.cannot_check()
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
             if request.method != "GET":
                 refusal = _page_request_refusal(request, login.config.public_url)
@@ -1361,8 +1414,9 @@ async def _read_capped(request: Request, limit: int) -> bytes | None:
 class _MetricsCache:
     """The rendered /metrics text, kept for METRICS_CACHE_SECONDS so scrapes do not run the GROUP BY queries each time.
 
-    One lock around render and store: concurrent scrapes wait for one render instead of each running it. Only a
-    successful render is kept; a failure (store down) is raised again on the next call.
+    One lock around render and store: concurrent scrapes wait for one render instead of each running it, at most
+    METRICS_WAIT_SECONDS (ToolError after that). Only a successful render is kept; a failure (store down) is raised
+    again on the next call.
     """
 
     def __init__(self, render: Callable[[], str]):
@@ -1372,12 +1426,16 @@ class _MetricsCache:
         self._at = 0.0
 
     def get(self) -> str:
-        with self._lock:
+        if not self._lock.acquire(timeout=METRICS_WAIT_SECONDS):
+            raise ToolError(UNAVAILABLE)
+        try:
             now = _monotonic()
             if self._text is None or now - self._at >= METRICS_CACHE_SECONDS:
                 self._text = self._render()
                 self._at = now
             return self._text
+        finally:
+            self._lock.release()
 
 
 def _monotonic() -> float:  # a seam for tests
@@ -1387,7 +1445,7 @@ def _monotonic() -> float:  # a seam for tests
 def _hint_search(get_store: Callable[[], CommonbookStore], intent: str, k: int, agent: str | None) -> list[dict]:
     started = time.monotonic()
     store = get_store()
-    groups = results.find(store, intent, k)
+    groups = _asked("search for a hint", lambda: results.find(store, intent, k))
     ms = round((time.monotonic() - started) * 1000)
     try:
         store.record_search(intent, k, None, groups, ms, agent=f"{agent}:hook" if agent else "hook")
@@ -1405,7 +1463,7 @@ def _metrics_text(get_store: Callable[[], CommonbookStore], compares: Sequence[t
     from .. import evals
 
     store = get_store()
-    usage, last = store.usage(), store.last_eval()
+    usage, last = _asked("read the numbers for /metrics", lambda: (store.usage(), store.last_eval()))
     out = []
 
     def metric(name: str, kind: str, help_: str, samples: list[tuple[dict, float]]) -> None:
@@ -1524,6 +1582,8 @@ def _confirmation_routes(server: MCPServer, caller: Callable[[Request], tuple[st
 NOT_AN_ADMINISTRATOR = ("You are signed in at your identity provider, but your account is not a Commonbook "
                         "administrator, so you are not signed in to Commonbook. Ask an administrator to add you to an "
                         "administrator group.")
+CANNOT_CHECK_ROLE = ("Commonbook cannot reach its database right now, so it cannot see whether you are an administrator. "
+                     "Try again in a minute.")
 
 
 def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset[str],
@@ -1534,6 +1594,17 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
 
     def clear(response: Response, name: str, samesite: Literal["lax", "strict"]) -> None:
         response.delete_cookie(name, path="/", secure=cfg.secure, httponly=True, samesite=samesite)
+
+    def unchecked(done: oidc_mod.Finished) -> Response:
+        """The answer to someone who signed in at the provider while the database could not say what they may do: no
+        session, and no step towards the limit on sign-ins per account."""
+        login.uncount(done.sub)
+        log.warning("oidc: sign-in not finished: sub=%s cannot be checked without the database", done.sub)
+        if site is not None and done.to == "portal":
+            return portal_mod.cannot_check(done.back)
+        response = _sign_in_page(503, CANNOT_CHECK_ROLE)
+        response.headers.update(accounts_mod.RETRY_AFTER)
+        return response
 
     @server.custom_route(oidc_mod.LOGIN_PATH, methods=["GET"], include_in_schema=False)
     async def oidc_login(_: Request) -> Response:
@@ -1566,12 +1637,17 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
         except oidc_mod.OidcError as e:
             log.info("oidc: sign-in failed: %s", e)
             response = _sign_in_page(e.status, f"Sign-in failed: {e}.")
+        except accounts_mod.CannotCheck:
+            response = unchecked(done)
         except Exception as e:  # only the kind: a message here may quote what the provider sent
             log.error("oidc: sign-in failed on an unexpected %s", type(e).__name__)
             response = _sign_in_page(502, "Sign-in failed: the identity provider's answer could not be handled.")
         else:
-            handled = (await run_in_threadpool(portal_mod.after_sign_in, site, login, done, accounts)
-                       if site is not None else None)
+            try:
+                handled = (await run_in_threadpool(portal_mod.after_sign_in, site, login, done, accounts)
+                           if site is not None else None)
+            except accounts_mod.CannotCheck:
+                handled = unchecked(done)
             if handled is not None:
                 response = handled
             elif done.session is None or done.cookie is None:  # someone else signed in at the provider in this browser
@@ -1598,6 +1674,7 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
             log.info("oidc: signed out: admin=%s via=oidc", session.sub)
         response = Response(status_code=204, headers=NO_STORE)
         clear(response, login.session_cookie, "strict")
+        clear(response, login.member_cookie, "lax")  # the portal's session, from the same sign-in or an earlier one
         return response
 
     @server.custom_route(oidc_mod.ME_PATH, methods=["GET"], include_in_schema=False)
@@ -1609,21 +1686,26 @@ def _oidc_routes(server: MCPServer, login: oidc_mod.OidcLogin, admins: frozenset
             return JSONResponse({"via": "token", "name": agent}, headers=NO_STORE)
         session = request.scope.get(ADMIN_SESSION_KEY)
         if not isinstance(session, oidc_mod.Session):
+            if request.scope.get(accounts_mod.UNCHECKED_KEY):
+                return accounts_mod.cannot_check()
             return JSONResponse({"error": "unauthorized"}, status_code=401, headers=NO_STORE)
         return JSONResponse({"via": "oidc", "name": session.name, "sub": session.sub, "expires": session.expires},
                             headers=NO_STORE)
 
 
-class HideCallbackQuery(logging.Filter):
+class HideQueries(logging.Filter):
     """uvicorn's access log writes each path with its query (args: client, method, path, version, status). For the
-    sign-in callback the query is the provider's code and state; this keeps them out of the log. The path is compared
-    unquoted, the way the router sees it."""
+    sign-in callback the query is the provider's code and state, and under /portal it can be what somebody searched
+    for (also inside the `next` of a sign-in); this keeps them out of the log. The path is compared unquoted, the way
+    the router sees it."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
             path, query, _ = args[2].partition("?")
-            if query and urllib.parse.unquote(path) == oidc_mod.CALLBACK_PATH:
+            plain = urllib.parse.unquote(path)
+            if query and (plain in (oidc_mod.CALLBACK_PATH, portal_mod.PREFIX)
+                          or plain.startswith(portal_mod.PREFIX + "/")):
                 record.args = (*args[:2], f"{path}?(hidden)", *args[3:])
         return True
 
@@ -1631,7 +1713,8 @@ class HideCallbackQuery(logging.Filter):
 class AdminSessions:
     """ASGI wrapper: puts the oidc.Session of a valid session cookie into the scope (ADMIN_SESSION_KEY), for the admin
     API paths, the sign-out and /admin/api/me only. Any value already under that key is removed first. With `accounts`,
-    a session that rests on a role given in Commonbook counts only while the person still has that role."""
+    a session that rests on a role given in Commonbook counts only while the person still has that role. When that
+    cannot be checked, the session is left out and accounts.UNCHECKED_KEY is set, for a 503."""
 
     def __init__(self, app: ASGIApp, login: oidc_mod.OidcLogin, accounts: accounts_mod.Accounts | None = None):
         self.app = app
@@ -1644,9 +1727,13 @@ class AdminSessions:
             path = scope["path"]
             if ADMIN_SESSION_PATHS.fullmatch(path) or path in (oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH):
                 session = self.login.read_session(Request(scope).cookies.get(self.login.session_cookie))
-                if session is not None and session.via == "role" and (
-                        self.accounts is None or not await self.accounts.session_holds(session)):
+                try:
+                    if session is not None and session.via == "role" and (
+                            self.accounts is None or not await self.accounts.session_holds(session)):
+                        session = None
+                except accounts_mod.CannotCheck:
                     session = None
+                    scope[accounts_mod.UNCHECKED_KEY] = True
                 if session is not None:
                     scope[ADMIN_SESSION_KEY] = session
         await self.app(scope, receive, send)
@@ -1742,7 +1829,8 @@ class BearerAuth:
     ASGI scope under AGENT_SCOPE_KEY.
 
     With `accounts`, a token the environment does not know is looked up among the database tokens (accounts.py); the
-    environment tokens never wait for the database.
+    environment tokens never wait for the database. When the database cannot be read, such a token gets 503 with
+    Retry-After: a 401 would tell the agent that its token is wrong. Open paths see accounts.UNCHECKED_KEY instead.
     """
 
     def __init__(self, app: ASGIApp, tokens: Sequence[AgentToken], open_paths: frozenset[str] = OPEN_PATHS,
@@ -1803,7 +1891,11 @@ class BearerAuth:
             return
         if kind not in ("http", "websocket"):
             raise RuntimeError(f"unsupported ASGI scope type {kind!r}")
-        agent = await self._identify_any(scope)
+        try:
+            agent = await self._identify_any(scope)
+        except accounts_mod.CannotCheck:
+            agent = None
+            scope[accounts_mod.UNCHECKED_KEY] = True
         if agent is not None:
             scope[AGENT_SCOPE_KEY] = agent
             await self.app(scope, receive, send)
@@ -1812,12 +1904,14 @@ class BearerAuth:
         elif (kind == "http" and ADMIN_SESSION_KEY in scope and ADMIN_SESSION_PATHS.fullmatch(scope["path"])
               and not self._duplicated(scope)):
             await self.app(scope, receive, send)  # an administrator's session, put there by AdminSessions
+        elif kind == "http" and scope.get(accounts_mod.UNCHECKED_KEY):
+            await accounts_mod.cannot_check()(scope, receive, send)
         elif kind == "http":
             deny = JSONResponse({"error": "unauthorized"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Bearer realm="commonbook"'})
             await deny(scope, receive, send)
-        else:
-            await send({"type": "websocket.close", "code": 1008})
+        else:  # 1013: try again later
+            await send({"type": "websocket.close", "code": 1013 if scope.get(accounts_mod.UNCHECKED_KEY) else 1008})
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")  # what the SDK allows on /mcp when bound to loopback
@@ -1983,8 +2077,8 @@ def main(argv: list[str] | None = None) -> int:
             log.warning("no %s or %s set: /mcp is open to anyone who can reach %s", TOKENS_ENV, TOKEN_ENV, a.host)
         import uvicorn  # a dependency of mcp; only the HTTP transport needs it
 
-        if login is not None:  # uvicorn's logging setup keeps a filter that is already on its logger
-            logging.getLogger("uvicorn.access").addFilter(HideCallbackQuery())
+        # uvicorn's logging setup keeps a filter that is already on its logger.
+        logging.getLogger("uvicorn.access").addFilter(HideQueries())
         uvicorn.run(app, host=a.host, port=a.port, log_level="info")
         return 0
     finally:

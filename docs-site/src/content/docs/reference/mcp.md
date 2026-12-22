@@ -365,12 +365,13 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | 401, 403, 415 | as for the proposal routes |
 | 404 | no such token or person |
 | 409 | the name is an environment token or `default`; an active token has that name; 500 tokens are active; the server runs without tokens; or a signed-in caller changes their own roles or record (grant, revoke or remove; a token administrator has no record) |
-| 503 | the database could not be reached |
+| 503 | the database could not be reached. With `Retry-After` when it is the token or session that cannot be checked |
 
 Database tokens are checked after the environment tokens, against a copy kept in each server process that is read
 again after 5 seconds. A revocation takes effect at once in the process that handled it and within 5 seconds in
-others; a process that cannot read the database for 30 seconds refuses database tokens (and sessions that rest on a
-role) until it can. Environment tokens never wait for the database. Each change is logged as
+others; a process that cannot read the database for 30 seconds answers database tokens (and sessions that rest on a
+role) with 503 and `Retry-After` until it can, on every route that takes a token. The same goes for an unknown token,
+because nobody can tell the two apart then. Environment tokens never wait for the database. Each change is logged as
 `accounts: admin=<name> via=token|oidc <what> ...`; the raw token is never logged.
 
 #### AI review settings
@@ -413,9 +414,9 @@ session itself. The answers are not cached and send no `Referer`.
 | Route | What |
 |---|---|
 | `GET /admin/login` | starts a sign-in: a redirect to the provider's authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`, redirect URI `<COMMONBOOK_PUBLIC_URL>/admin/callback`) and a signed, `HttpOnly`, `SameSite=Lax` cookie with those values for 10 minutes. 503 when the provider's discovery document cannot be read or used |
-| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read or 4 sign-ins are already being finished. A failed callback clears only the pre-login cookie, never an existing session |
-| `POST /admin/logout` | clears the session cookie (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
-| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 401 otherwise |
+| `GET /admin/callback` | where the provider sends the browser back. An administrator gets the session cookie and a redirect to `/admin`; anyone else a plain text page: 403 when the account is not an administrator or the provider refused, 400 when the answer does not belong to this browser's sign-in, was used before, or its ID token or user info fails a check, 502 when the provider could not be reached or gave an unusable answer, 429 when this account finished 10 sign-ins in the last 10 minutes, 503 when its discovery document cannot be read, 4 sign-ins are already being finished, or the database is down and Commonbook cannot see what the account may do (with `Retry-After`; not counted as a sign-in). A failed callback clears only the pre-login cookie, never an existing session |
+| `POST /admin/logout` | clears the session cookie, and the portal's (204). Needs the same `Origin` and `Content-Type` as the other cookie requests |
+| `GET /admin/api/me` | who is signed in: `{"via": "oidc", "name", "sub", "expires"}`, or `{"via": "token", "name"}` for an administrator's token; 503 when a session that rests on a role cannot be checked; 401 otherwise |
 
 The session cookie is `__Host-commonbook-admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, path `/`; without the
 prefix and `Secure` only when `COMMONBOOK_PUBLIC_URL` is plain `http`). It holds the subject, a display name and the
@@ -477,9 +478,9 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin/api/proposals`, `GET /admin/api/proposals/handled`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject`, `GET` and `POST /admin/api/proposals/<id>/review` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
 | `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
-| `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
+| `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |
-| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable |
+| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable or a query fails |
 
 `POST /hint` and `POST /signal` are meant for the hook, not for browsers, and are strict:
 

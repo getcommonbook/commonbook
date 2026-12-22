@@ -420,7 +420,8 @@ The session cookie is `__Host-commonbook-admin`: `HttpOnly`, `Secure`, `SameSite
 user's subject (`sub`), a display name and the expiry, signed with a key derived from the client secret; nothing in it
 is secret, and Commonbook keeps no list of sessions. So:
 
-- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser.
+- A session ends at its expiry, or when you choose Sign out, which clears the cookie in that browser and the
+  [portal](../portal/)'s cookie with it.
 - **A session cannot be ended earlier from the server.** Removing someone from an administrator group takes effect
   at their next sign-in, so at the latest after `COMMONBOOK_OIDC_SESSION_SECONDS`. To end every session at once,
   give Commonbook a new client secret. Keep the lifetime short. The exception is a session that rests on a role given
@@ -474,8 +475,9 @@ without tokens does not check them. At most 500 tokens made on the page can be a
 
 How fast a change takes effect: each server process keeps a copy of the active database tokens and reads it again
 when it is older than 5 seconds. A revocation takes effect at once in the process that handled it, and within 5
-seconds in the others. When a process cannot read the database for 30 seconds, it refuses every database token until
-it can again; environment tokens are not affected. "Last used" is written about once a minute, not on every request.
+seconds in the others. When a process cannot read the database for 30 seconds, it answers every database token with 503
+until it can again; environment tokens are not affected. See
+[When the database is down](../production/#when-the-database-is-down). "Last used" is written about once a minute, not on every request.
 
 The command-line way still works and is the only way for environment tokens:
 `commonbook-mcp --hash-token` turns a token into the hash for `COMMONBOOK_MCP_TOKENS`.

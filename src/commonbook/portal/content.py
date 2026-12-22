@@ -40,7 +40,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
@@ -100,7 +100,7 @@ class Content:
     news: tuple[Doc, ...]
     connect: tuple[Doc, ...]
     revision: str
-    skipped: tuple[str, ...] = ()  # "folder/file: why", for the log
+    skipped: tuple[str, ...] = ()  # "folder/file: why", for the log and the administration page
     read_at: str = ""  # when this snapshot was read (ISO 8601, UTC), for administrators
 
     def guideline(self, gid: str) -> Doc | None:
@@ -185,12 +185,13 @@ def _identity(body: str) -> str:
     return body
 
 
-def parse(files: Mapping[str, str], revision: str, fill: Callable[[str], str] = _identity) -> Content:
+def parse(files: Mapping[str, str], revision: str, fill: Callable[[str], str] = _identity,
+          left_out: Iterable[str] = ()) -> Content:
     """A snapshot from the files of the content repository, keyed by their path ("index.md", "faq/vpn.md"), each body
     filled in (`fill`) and formatted as HTML. A text that is too long or comes after the formatting budget ran out
-    is shown as plain text and logged."""
+    is shown as plain text and logged. `left_out`: what the source did not read and why, for `skipped`."""
     found: dict[str, list[Doc]] = {f: [] for f in FOLDERS}
-    skipped: list[str] = []
+    skipped: list[str] = list(left_out)
     home = None
     for path in sorted(files):
         folder, _, name = path.rpartition("/")
@@ -227,8 +228,30 @@ class Source(Protocol):
     def revision(self) -> str | None:
         """An id of the current state (a commit), or None when the source cannot tell and is read every time."""
 
-    def files(self, revision: str | None) -> dict[str, str]:
-        """The portal's files at that revision, keyed by path."""
+    def files(self, revision: str | None, left_out: list[str] | None = None) -> dict[str, str]:
+        """The portal's files at that revision, keyed by path. A file in a portal folder that is not among them is
+        added to `left_out` as "folder/file: why"."""
+
+
+BAD_NAME = "the name must be lower case letters, digits and dashes (at most 64), ending in .md"
+TOO_LARGE = f"larger than {FILE_MAX // 1024} KiB"
+NOT_A_FILE = "a folder, a symbolic link or another kind of file; only plain files are read"
+TOO_MANY = f"past the first {FILES_MAX} files of this folder"
+UNREADABLE = f"not a plain file of at most {FILE_MAX // 1024} KiB that can be read"
+
+
+def _pick(folder: str, entries: Iterable[tuple[str, str]], left_out: list[str]) -> list[str]:
+    """The names of a folder to read, from (name, why it cannot be read or ""). The others go to `left_out`, but not
+    names that start with a dot (.gitkeep): nobody means those as a page."""
+    names = []
+    for name, why in sorted(entries):
+        why = why or ("" if _NAME.fullmatch(name) else BAD_NAME)
+        if not why:
+            names.append(name)
+        elif not name.startswith("."):
+            left_out.append(f"{folder}/{clean_line(name, TITLE_MAX)}: {why}")
+    left_out += [f"{folder}/{name}: {TOO_MANY}" for name in names[FILES_MAX:]]
+    return names[:FILES_MAX]
 
 
 class DirSource:
@@ -243,22 +266,34 @@ class DirSource:
     def revision(self) -> str | None:
         return None
 
-    def files(self, revision: str | None) -> dict[str, str]:
+    @staticmethod
+    def _why(entry: os.DirEntry[str]) -> str:
+        if not entry.is_file(follow_symlinks=False):
+            return NOT_A_FILE
+        return TOO_LARGE if entry.stat(follow_symlinks=False).st_size > FILE_MAX else ""
+
+    def files(self, revision: str | None, left_out: list[str] | None = None) -> dict[str, str]:
         if not self.root.is_dir():
             raise OSError("the portal folder is not there")
+        left_out = [] if left_out is None else left_out
         out: dict[str, str] = {}
         home = read_inside(self.root, self.root / HOME, FILE_MAX)
         if home is not None:
             out[HOME] = home
+        elif os.path.lexists(self.root / HOME):
+            left_out.append(f"{HOME}: {UNREADABLE}")
         for folder in FOLDERS:
             base = self.root / folder
+            if base.is_symlink():
+                left_out.append(f"{folder}: {NOT_A_FILE}")
             if base.is_symlink() or not base.is_dir():
                 continue
-            names = sorted(e.name for e in os.scandir(base) if _NAME.fullmatch(e.name))[:FILES_MAX]
-            for name in names:
+            for name in _pick(folder, ((e.name, self._why(e)) for e in os.scandir(base)), left_out):
                 text = read_inside(self.root, base / name, FILE_MAX)  # None for a symlink, a folder or too large
                 if text is not None:
                     out[f"{folder}/{name}"] = text
+                else:
+                    left_out.append(f"{folder}/{name}: {UNREADABLE}")
         return out
 
 
@@ -300,20 +335,31 @@ class GiteaSource:
         raw = base64.b64decode(content)
         return raw.decode("utf-8", "replace") if len(raw) <= FILE_MAX else None
 
-    def files(self, revision: str | None) -> dict[str, str]:
+    @staticmethod
+    def _why(entry: Mapping[str, object]) -> str:
+        if entry.get("type") != "file":
+            return NOT_A_FILE
+        size = entry.get("size")
+        return "" if isinstance(size, int) and size <= FILE_MAX else TOO_LARGE
+
+    def files(self, revision: str | None, left_out: list[str] | None = None) -> dict[str, str]:
+        left_out = [] if left_out is None else left_out
         out: dict[str, str] = {}
-        home = self._get(HOME, revision, dict)
-        if home is not None and (text := self._text(home)) is not None:
-            out[HOME] = text
+
+        def read(path: str) -> None:
+            entry = self._get(path, revision, dict)
+            text = self._text(entry) if entry is not None else None
+            if text is not None:
+                out[path] = text
+            elif entry is not None or path != HOME:  # without index.md the portal has its own welcome text
+                left_out.append(f"{path}: {UNREADABLE}")
+
+        read(HOME)
         for folder in FOLDERS:
             entries = self._get(folder, revision, list) or []
-            names = sorted(e["name"] for e in entries if isinstance(e, dict) and e.get("type") == "file"
-                           and isinstance(e.get("name"), str) and _NAME.fullmatch(e["name"])
-                           and isinstance(e.get("size"), int) and e["size"] <= FILE_MAX)[:FILES_MAX]
-            for name in names:
-                entry = self._get(f"{folder}/{name}", revision, dict)
-                if entry is not None and (text := self._text(entry)) is not None:
-                    out[f"{folder}/{name}"] = text
+            for name in _pick(folder, ((e["name"], self._why(e)) for e in entries
+                                       if isinstance(e, dict) and isinstance(e.get("name"), str)), left_out):
+                read(f"{folder}/{name}")
         return out
 
 
@@ -350,7 +396,9 @@ class ContentCache:
                 if current is not None and revision is not None and revision == current.revision:
                     self._at = now
                     return current
-                content = parse(self.source.files(revision), revision or "files", self.fill)
+                left_out: list[str] = []
+                files = self.source.files(revision, left_out)
+                content = parse(files, revision or "files", self.fill, left_out)
             except (OSError, ValueError, http.client.HTTPException) as e:
                 # Only the kind and an HTTP status: a forge's error text is not passed on.
                 status = f" (HTTP {e.code})" if isinstance(e, urllib.error.HTTPError) else ""
@@ -359,8 +407,10 @@ class ContentCache:
                     raise ContentUnavailable() from None
                 self._at = now - self.seconds + RETRY_SECONDS
                 return current
+            before = current.skipped if current is not None else ()
             for line in content.skipped:
-                log.info("portal: skipped %s", line)
+                if line not in before:  # a folder on disk is read again every `seconds`: once per file is enough
+                    log.warning("portal: left out %s", line)
             content = replace(content, read_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
             self._content, self._at = content, now
             return content

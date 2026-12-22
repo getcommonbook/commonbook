@@ -452,7 +452,8 @@ def test_environment_tokens_work_while_the_database_is_down(gitea, store, clock)
         assert client.get(srv.ADMIN_API, headers=_as(BOB)).status_code == 403
         assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 403  # the copy is still young
         clock[0] += acc.STALE_SECONDS
-        assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 401  # too old to use: refused
+        r = client.get(srv.ADMIN_API, headers=_as(raw))  # too old to use: refused, and the agent keeps its token
+        assert r.status_code == 503 and r.headers["retry-after"] == "10" and "www-authenticate" not in r.headers
         assert client.get(srv.ADMIN_API, headers=_as(ALICE)).status_code == 200
         listed = client.get(acc.TOKENS_PATH, headers=_as(ALICE))
         assert listed.status_code == 200 and listed.json()["database"] is False
@@ -489,7 +490,54 @@ def test_a_revocation_holds_here_even_when_the_next_read_fails(gitea, store, clo
         assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 403
         assert client.post(f"{acc.TOKENS_PATH}/{made['id']}/revoke", headers=_as(ALICE)).status_code == 200
         store.down = True
+        assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 503  # not in the copy: refused
+        store.down = False
+        clock[0] += acc.CACHE_SECONDS
         assert client.get(srv.ADMIN_API, headers=_as(made["token"])).status_code == 401
+
+
+def test_a_database_token_is_told_to_come_back_after_a_restart_without_a_database(gitea, store, clock):
+    first, _ = _setup(gitea, store)
+    with first:
+        raw = _create(first, "ci-bot").json()["token"]
+    store.down = True
+    restarted, _ = _setup(gitea, store)  # no copy of the tokens yet
+    with restarted:
+        for method, path in (("POST", srv.MCP_PATH), ("POST", srv.HINT_PATH), ("GET", srv.ADMIN_API)):
+            for token in (raw, "unknown-token-0123456789abcdef0123456789"):  # nobody can tell the two apart now
+                r = restarted.request(method, path, headers=_as(token), json={} if method == "POST" else None)
+                assert r.status_code == 503 and r.headers["retry-after"] == "10", (path, r.text)
+                assert r.json() == {"error": acc.UNAVAILABLE}
+            assert restarted.request(method, path).status_code == 401  # no token at all: nothing to check
+        store.down = False
+        clock[0] += acc.CACHE_SECONDS
+        assert restarted.get(srv.ADMIN_API, headers=_as(raw)).status_code == 403
+        assert restarted.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 401
+
+
+def test_a_new_token_is_not_called_unknown_before_the_copy_is_read_again(gitea, store, clock):
+    client, _ = _setup(gitea, store)
+    with client:
+        client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789"))  # a copy without the token
+        raw = _create(client, "ci-bot").json()["token"]
+        store.down = True
+        assert client.get(srv.ADMIN_API, headers=_as(raw)).status_code == 503
+
+
+def test_a_role_session_that_cannot_be_checked_is_503_and_can_still_sign_out(gitea, store, idp, clock):
+    client, _ = _setup(gitea, store, idp)
+    with client:
+        assert _sign_in(client, idp, USER).status_code == 403
+        store.roles[next(iter(store.people))] = {"admin"}
+        clock[0] += acc.CACHE_SECONDS
+        assert _sign_in(client, idp, USER).status_code == 303 and client.get(oidc.ME_PATH).status_code == 200
+        store.down = True
+        clock[0] += acc.STALE_SECONDS
+        for path in (oidc.ME_PATH, srv.ADMIN_API, acc.PEOPLE_PATH):
+            r = client.get(path)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10" and "Uma" not in r.text, path
+        assert client.get(srv.ADMIN_API, headers=_as(ALICE)).status_code == 200  # a token needs no session
+        assert client.post(oidc.LOGOUT_PATH, headers=PAGE).status_code == 204
 
 
 def test_the_copy_is_read_once_per_cache_time_not_per_request(gitea, store, clock):
@@ -515,7 +563,7 @@ def test_a_failed_read_is_not_retried_on_every_request(gitea, store, clock):
         real = store.account_snapshot
         store.account_snapshot = lambda issuer: (calls.append(1), real(issuer))[1]
         for _ in range(10):
-            assert client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 401
+            assert client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789")).status_code == 503
         assert len(calls) == 1
         clock[0] += acc.CACHE_SECONDS
         client.get(srv.ADMIN_API, headers=_as("unknown-token-0123456789abcdef0123456789"))
@@ -674,7 +722,11 @@ def test_sign_in_works_while_the_database_is_down(gitea, store, idp, caplog):
     with client:
         store.down = True
         assert _sign_in(client, idp, ADMIN).status_code == 303  # a group administrator still signs in
-        assert _sign_in(client, idp, USER).status_code == 403
+        client.cookies.clear()
+        for _ in range(oidc.SUBJECT_SIGN_INS_MAX + 2):  # whether a role makes them one is unknown; no lockout for it
+            r = _sign_in(client, idp, USER)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10" and "not a Commonbook" not in r.text
+        assert client.get(oidc.ME_PATH).status_code == 401
     assert store.people == {} and "could not record a sign-in" in _log(caplog)
 
 

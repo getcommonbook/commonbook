@@ -16,6 +16,7 @@ import re
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 from test_oidc import ADMIN, ALICE, PUBLIC, USER, FakeIdP
@@ -369,6 +370,63 @@ def test_error_and_empty_states_meet_the_checklist(tmp_path, idp, monkeypatch):
         audit("member-content-unavailable", r)
 
 
+def test_the_front_page_claims_nothing_it_cannot_know(tmp_path, idp):
+    folder = _content(tmp_path / "c", **{"onboarding/rules.md": "---\ntitle: Read the rules\ncheck: guidelines\n---\nRead."})
+    with _member(folder, idp, store=DownStore()) as client:
+        page = client.get(portal_app.HOME_PATH).text
+        assert 'data-computed="todo"' in page and 'data-computed="done"' not in page
+        assert "to confirm</h2>" not in page and TEXT["home_all_confirmed"] not in page
+        assert TEXT["home_confirm_unknown"] in page and "hunter2" not in page
+        assert 'data-computed="done"' not in client.get(portal_app.START_PATH).text
+
+
+def test_an_administrator_who_follows_a_link_is_offered_the_way_in(tmp_path, idp):
+    folder = _content(tmp_path / "c")
+    again = f"{portal_app.CONFIRMATIONS_PATH}?missing=working-with-ai"
+    sign_in = f"{portal_app.LOGIN_PATH}?{urlencode({portal_app.NEXT: again})}"
+    with _member(folder, idp, ADMIN, store=_store()) as client:
+        client.cookies.delete("__Host-commonbook-admin")  # Strict: the browser leaves it off a link in web mail
+        r = client.get(again, headers={"Sec-Fetch-Site": "cross-site"})
+        assert r.status_code == 403
+        audit("admin-from-a-link", r)
+        assert f'<a class="btn" href="{again}">{TEXT["forbidden_open_again"]}</a>' in r.text  # sent from here, it is there
+        assert f'href="{sign_in}"' in r.text
+        r = client.get(again, headers={"Sec-Fetch-Site": "same-origin"})
+        assert r.status_code == 403 and TEXT["forbidden_open_again"] not in r.text  # it would only come back here
+        assert f'href="{sign_in}"' in r.text
+
+
+def test_nobody_is_told_to_sign_in_where_there_is_no_sign_in(tmp_path):
+    with _client(_content(tmp_path / "c"), None, access="network", store=_store()) as client:
+        listed = client.get(portal_app.GUIDELINES_PATH)
+        one = client.get(portal_app.GUIDELINE_PATH, params={"id": "working-with-ai"})
+        for r in (listed, one):
+            assert r.status_code == 200 and TEXT["status_anonymous"] not in r.text
+        assert 'href="#confirm"' not in one.text and TEXT["guideline_no_sign_in"] in one.text
+
+
+def test_administrators_see_which_content_files_are_left_out_and_why(tmp_path, idp, caplog, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(portal_content, "_monotonic", lambda: clock[0])
+    folder = _content(tmp_path / "c", **{
+        "guidelines/Our Rules.md": "# Rules", "faq/big.md": "x" * (portal_content.FILE_MAX + 1),
+        "news/undated.md": "# No date", "faq/<b>.txt": "x", "guidelines/.gitkeep": ""})
+    (folder / "faq" / "more").mkdir()
+    (folder / "connect" / "linked.md").symlink_to(folder / "index.md")
+    with _member(folder, idp, ADMIN, store=_store()) as client:
+        r = client.get(portal_app.ADMIN_PATH)
+        audit("admin-left-out", r)
+        for shown in ("guidelines/Our Rules.md: the name", "faq/big.md: larger than 64 KiB", "news/undated.md: a news post",
+                      "faq/&lt;b&gt;.txt: the name", "faq/more: ", "connect/linked.md: "):
+            assert shown in r.text, shown
+        assert ".gitkeep" not in r.text and "6 files" in r.text
+        logged = [rec for rec in caplog.records if "left out" in rec.getMessage()]
+        assert len(logged) == 6 and all(rec.levelname == "WARNING" for rec in logged)
+        clock[0] += 3600  # read again, nothing changed: not in the log again
+        client.get(portal_app.ADMIN_PATH)
+        assert len([rec for rec in caplog.records if "left out" in rec.getMessage()]) == 6
+
+
 def test_a_busy_search_and_a_refused_or_failed_sign_in_meet_the_checklist(tmp_path, idp, monkeypatch):
     folder = _content(tmp_path / "c")
     monkeypatch.setattr(portal_app, "SEARCHES_AT_ONCE", 0)  # every search waits for a turn that never comes
@@ -514,6 +572,16 @@ def test_administrators_see_who_has_not_confirmed_and_can_export_it(tmp_path, id
 
 
 # ---------- the stylesheet and the tokens ----------
+def test_a_page_prints_in_the_light_colours_whatever_the_theme():
+    """The paper is white: the light ink of the dark theme is not readable on it."""
+    printing = STYLE[STYLE.rindex("@media print{"):]
+    assert ":root,:root[data-theme]{color-scheme:light}" in printing
+    assert STYLE.index(":root[data-theme=dark]{color-scheme:dark}") < STYLE.rindex("@media print{")  # so print wins
+    fallback = STYLE[STYLE.index("@supports not (color:light-dark("):].split("\n", 1)[0]
+    for dark in ("(prefers-color-scheme:dark)", ":root[data-theme=dark]"):  # browsers without light-dark()
+        assert fallback.rindex("@media screen", 0, fallback.index(dark)) > 0
+
+
 def test_every_colour_pair_meets_its_contrast_in_both_themes_and_with_more_contrast():  # A12
     for theme in (0, 1):
         for more in (False, True):

@@ -536,12 +536,59 @@ def test_a_former_role_administrator_keeps_no_access_through_the_member_cookie(f
         assert _signed_out(client)  # not in the member groups, no longer an admin
 
 
-def test_a_member_session_that_cannot_be_checked_is_refused(folder, idp, clock):
+def test_a_member_session_that_cannot_be_checked_gets_a_503_not_a_sign_in(folder, idp, clock):
     store = FakeStore()
     with _member(folder, idp, store=store) as client:
         store.fail = True
         clock[0] += accounts_mod.STALE_SECONDS + 1
+        for path in sorted(portal_app.RETURN_PATHS):
+            r = client.get(path, follow_redirects=False)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10", path
+            _checked(r)
+            assert "Try again" in r.text and "working-with-ai" not in r.text, path  # none of the portal's content
+        r = client.post(portal_app.CONFIRM_PATH, json={"id": "x", "version": "y"}, headers=JSON_PAGE)
+        assert r.status_code == 503 and r.headers["content-type"] == "application/json"
+        assert client.get(portal_app.EXPORT_PATH).status_code == 503
+        assert client.get(portal_app.EXPORT_PATH, headers={"Authorization": f"Bearer {ALICE}"}).status_code == 503
+        store.forget(idp.issuer, USER["sub"])  # removed meanwhile: still out once the check works again
+        store.fail = False
+        _later(clock)
+        assert client.get(portal_app.EXPORT_PATH, headers={"Authorization": f"Bearer {ALICE}"}).status_code == 200
         assert _signed_out(client)
+
+
+def test_signing_in_while_the_database_is_down_does_not_loop_or_lock_out(folder, idp, clock):
+    store = FakeStore()
+    with _client(folder, idp, store=store) as client:
+        client.get(portal_app.HOME_PATH)
+        store.fail = True  # the copy of the people is still young, and this person is not in it
+        for _ in range(oidc.SUBJECT_SIGN_INS_MAX + 2):
+            r = _portal_sign_in(client, idp, USER)
+            assert r.status_code == 503 and r.headers["retry-after"] == "10" and "Try again" in r.text
+            _checked(r)
+            assert not client.cookies.get("__Host-commonbook-member")
+        store.fail = False
+        assert _portal_sign_in(client, idp, USER).status_code == 303
+        assert client.get(portal_app.HOME_PATH).status_code == 200
+
+
+def test_an_administrator_by_group_can_still_read_the_portal_without_the_database(folder, idp, clock):
+    store = FakeStore(fail=True)
+    with _client(folder, idp, store=store) as client:
+        r = _portal_sign_in(client, idp, ADMIN)
+        # Not a redirect: the browser leaves the Strict cookie off it, and the member cookie cannot be checked.
+        assert r.status_code == 503 and f'href="{portal_app.HOME_PATH}"' in r.text
+        assert client.get(portal_app.FAQ_PATH, follow_redirects=False).status_code == 200
+
+
+def test_network_access_keeps_its_pages_readable_when_a_session_cannot_be_checked(folder, idp, clock):
+    store = FakeStore()
+    with _member(folder, idp, store=store, access="network") as client:
+        store.fail = True
+        clock[0] += accounts_mod.STALE_SECONDS + 1
+        r = client.get(portal_app.FAQ_PATH)  # anyone on this network may read it
+        assert r.status_code == 200 and USER["name"] not in r.text
+        assert client.get(portal_app.CONFIRMATIONS_PATH, follow_redirects=False).status_code == 503
 
 
 def test_removing_a_person_on_this_server_takes_them_out_at_once():
@@ -643,7 +690,7 @@ def test_a_role_that_cannot_be_read_lets_nobody_in(folder, idp):
     client = _client(folder, idp, store=store, **{portal_app.MEMBER_GROUPS_ENV: "portal-users"})
     with client:
         store.fail = True
-        assert _portal_sign_in(client, idp, USER).status_code == 403
+        assert _portal_sign_in(client, idp, USER).status_code == 503
         assert not client.cookies.get("__Host-commonbook-member")
 
 
@@ -900,7 +947,7 @@ def test_accounts_logs_a_failed_store_by_its_kind_only(folder, idp, caplog, cloc
     caplog.set_level(logging.DEBUG)
     store = FakeStore(fail=True)
     with _client(folder, idp, store=store, **GROUPS) as client:  # groups: the sign-in also reads the roles
-        assert _portal_sign_in(client, idp, USER).status_code == 403
+        assert _portal_sign_in(client, idp, USER).status_code == 503
         clock[0] += accounts_mod.STALE_SECONDS + 1
         client.get(portal_app.HOME_PATH)  # reads the copy, which fails
     lines = [r.getMessage() for r in caplog.records if r.name == "commonbook.accounts"]
@@ -1088,6 +1135,7 @@ class ContentGitea:
 def test_a_gitea_repository_is_read_at_one_commit_and_only_again_when_it_moves(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     gitea = ContentGitea({"index.md": "# Hello\n\nWelcome.", "guidelines/a.md": "---\ntitle: A\n---\nRule A.",
+                          "guidelines/B.md": "wrong name", "faq/big.md": "x" * (portal_content.FILE_MAX + 1),
                           "guidelines/link.md": "---\ntitle: L\n---\nvia a link", "faq/q.md": "x",
                           "news/n.md": "---\ntitle: N\ndate: 2026-12-01\n---\nPost.", "other/x.md": "ignored"})
     clock = [0.0]
@@ -1097,6 +1145,8 @@ def test_a_gitea_repository_is_read_at_one_commit_and_only_again_when_it_moves(m
         snapshot = cache.get()
         assert snapshot.revision == "1" * 40 and snapshot.home.title == "Hello"
         assert [d.id for d in snapshot.guidelines] == ["a"]  # the symlink is not followed
+        assert [s.partition(":")[0] for s in snapshot.skipped] == ["guidelines/B.md", "guidelines/link.md", "faq/big.md"]
+        assert not any("big.md" in path or "B.md" in path for path, _ in gitea.calls)
         assert all(auth == f"token {PORTAL_TOKEN}" for _, auth in gitea.calls)
         assert not any("/other" in path for path, _ in gitea.calls)
         calls = len(gitea.calls)

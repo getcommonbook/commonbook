@@ -28,6 +28,10 @@ class FakeStore:
         self.calls.append("sync")
         return {"loaded": 1, "unchanged": 2, "dropped": 0, "artifacts": 5, "failed": list(FakeStore.sync_failed)}
 
+    def prune(self):
+        self.calls.append("prune")
+        return {"searches_pruned": 3, "signals_pruned": None, "failed": ["signal retention: OperationalError: gone"]}
+
     def close(self):
         self.calls.append("close")
 
@@ -84,6 +88,35 @@ def test_failed_cycle_is_logged_and_the_loop_keeps_going(capsys, monkeypatch):
     assert [r["ok"] for r in recs] == [False, True]
     assert "forge unreachable" in recs[0]["error"]
     assert len(runs) == 2
+
+
+def test_a_failed_cycle_still_deletes_old_searches(capsys, monkeypatch):
+    """The retention is a promise in days; a forge that stays unreachable, or a load that fails, must not stretch it."""
+    monkeypatch.setattr(sync, "run_indexer", lambda *a: (_ for _ in ()).throw(RuntimeError("forge unreachable")))
+    assert sync.serve(args(once=True), threading.Event()) == 1
+    (store,) = FakeStore.instances
+    assert store.calls == ["prune", "close"]
+    (rec,) = lines(capsys)
+    assert rec["ok"] is False and rec["db"] == {"searches_pruned": 3, "signals_pruned": None,
+                                                "failed": ["signal retention: OperationalError: gone"]}
+
+    monkeypatch.setattr(sync, "run_indexer", lambda *a: {})
+    FakeStore.fail_ensure = SystemExit("database was built with another model")
+    assert sync.serve(args(once=True), threading.Event()) == 1
+    assert FakeStore.instances[-1].calls == ["prune", "close"]
+
+
+def test_a_failed_cycle_without_a_database_says_the_search_log_was_not_pruned(capsys, monkeypatch):
+    monkeypatch.setenv("PGPASSWORD", "hunter2-hunter2")
+
+    def down():
+        raise RuntimeError("no database for hunter2-hunter2")
+
+    monkeypatch.setattr(sync, "Store", down)
+    assert sync.serve(args(once=True), threading.Event()) == 1
+    (rec,) = lines(capsys)
+    assert rec["db"]["searches_pruned"] is None and "search log retention: RuntimeError" in rec["db"]["failed"][0]
+    assert "hunter2" not in json.dumps(rec)
 
 
 def test_interval_is_respected(capsys):
