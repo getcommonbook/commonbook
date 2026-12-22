@@ -2,8 +2,78 @@
 
 ## Unreleased
 
+Upgrade note: run `integrations/claude-code/install.sh` again on every machine with the hook, and copy `skillgate.py`
+again if you use the skill gate. The first sync reads every repository again, once. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+### Search
+
+- A search returns `k` different items whenever that many are close enough. Weak hits and copies of one skill used to
+  take places, so agents often saw one or two hits where there were more. The same copy is now shown every time.
+- "Updated N days ago" is the date of the item itself. It was the date of the last commit in the repository. An item
+  without a known date says "update date unknown". For this the sync keeps the last 2000 commits of each repository,
+  without file contents, in its cache.
+- Owners can change. `CODEOWNERS` is read the way GitHub or Gitea reads it, and a rule for a skill's folder owns the skill.
+- Skills and MCP servers in a folder named `build`, `dist`, `vendor` or `venv` are found, and so are MCP servers on
+  `@modelcontextprotocol/server` or with a dependency such as `mcp (>=1.2,<2)`.
+- `commonbook-search` shows copies as one result.
+- The retrieval eval scores what agents get, so `commonbook_eval_score` can drop without a change in the search. Check
+  a `--min-recall5` gate or an alert on it. If you set `COMMONBOOK_FIND_MIN_SIM`, set it for the sync service too. In
+  the JSON report `below_threshold` is now `hidden_by_hook`.
+
+### Claude Code hook
+
+- More real use of a hit is counted: `get_skill` and `get_mcp`, edits, a skill typed as `/name`, and a script run after
+  `cd` or by its full path.
+- The admin page shows for each token which hook it last used, and whether that is the one this server ships. The hook
+  sends its version for this (12 characters, a hash of its own file). New table: `agent_hooks`.
+- Slash commands, notifications, short build prompts and `~~~` code blocks no longer leave the machine. The docs promised
+  this already.
+- A slow server holds a prompt for at most the promised time, and the hint is no longer lost.
+- No more reminders for files in the temporary folders of macOS, or for files that only sit under `~/tools` or `~/bin`.
+- The uninstaller cleans the settings before it removes files, stops at invalid JSON, and also reads
+  `settings.local.json`. A missing hook file no longer blocks prompts. Installing with another `--url` moves the MCP
+  server too.
+- API: `POST /hint` takes `min_sim` and `hook`. Hooks that send neither keep working.
+
+### Sharing skills
+
+- `share_skill` and `share_mcp` refuse frontmatter that the index cannot read, and say what to change. Such a proposal
+  could be approved and then never show up in a search.
+- The check for private details also finds quoted names (`"api_key": "..."`), Google and npm keys, Slack webhooks, and
+  addresses or home folders before a full stop.
+- More invisible characters are refused. The joiners that Persian and Hindi need, and those in emoji, are allowed.
+- A proposal that was changed on the forge stays in the list, with only a button to reject it. It used to disappear and
+  keep its name taken. API: `unreadable` in `GET /admin/api/proposals`.
+- A slow merge is no longer reported as a failure, a proposal that fails leaves no branch behind, and long AI reviews in
+  other scripts than Latin are kept.
+- Skill gate: it reads every file of a skill, and fails on files under `skills/` that belong to no skill.
+
+### When something is down
+
+- With the database down, members of the portal and agents with a token from the admin page get 503 with `Retry-After`.
+  Members ended up in a sign-in loop and were locked out for ten minutes; agents got a 401. Alerts on those codes need
+  a look. `/metrics` and `/hint` answer 503 when a query fails.
+- A source that cannot be listed no longer stops the sync for the others, and its repositories stay in the index. A
+  damaged `state.json` or cached clone repairs itself.
+- Old searches and signals are deleted after a failed sync cycle too.
+- The sync changes the database schema only when something is missing, and waits at most 3 seconds for a lock.
+- The AI review and the identity provider have one time limit for the whole answer.
+
+### Portal and admin page
+
+- What people search for on the portal stays out of Commonbook's access log. A reverse proxy has its own log: leave out
+  the query for `/portal` there.
+- Signing out on `/admin` ends the portal session too.
+- An administrator who opens a portal admin page from a mail or chat gets a way in instead of only a refusal.
+- `/portal/admin` and the log name the content files that are left out, with the reason.
+- Corrected messages, button labels and late answers on the admin page. Pages print in light colours with the dark theme.
+
+### Proposals for shared skills
+
 - `share_skill` can propose a new version of a skill that is in the shared skills already (parameter `update`,
-  with the new field `version` of `get_skill`). The admin page shows such a proposal as differences per file, and approving is refused when the skill changed in the meantime.
+  with the new field `version` of `get_skill`). The admin page shows such a proposal as differences per file, and
+  approving is refused when the skill changed in the meantime.
   API: `update` in `GET /admin/api/proposals` and in `GET /admin/api/proposals/handled`.
 - Admin page: **Review with AI** on a waiting proposal asks the AI reviewer for a judgement, also for a proposal made
   before the review was set up, and **Review again with AI** replaces an earlier one. It reads the commit shown on the
