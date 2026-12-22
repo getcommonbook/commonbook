@@ -146,6 +146,14 @@ main:focus{outline:none}
 .proposal details.file{margin-block-start:var(--s4)}
 .proposal details.file>summary{cursor:pointer;margin-block-end:var(--s2)}
 .proposal details.file>summary h4{display:inline;margin:0;font-family:var(--mono)}
+.proposal details.file>summary .chip{margin-inline-start:var(--s2)}
+.proposal pre.diff{max-block-size:none}
+.proposal .update{margin-block:var(--s4) 0}
+.proposal .diff span{display:block}
+.proposal .diff .add{font-weight:700;border-inline-start:3px solid currentColor;padding-inline-start:var(--s2)}
+.proposal .diff .del{opacity:.75;border-inline-start:3px dotted currentColor;padding-inline-start:var(--s2)}
+.proposal .diff .same,.proposal .diff .gap{padding-inline-start:calc(var(--s2) + 3px)}
+.proposal .diff .gap{font-style:italic}
 .proposal ul{padding-inline-start:1.25rem}
 .handled{border-block-start:1px solid var(--line)}
 .handled>summary{cursor:pointer;padding-block:var(--s3)}
@@ -591,6 +599,7 @@ dialog .actions{margin-block-start:var(--s5)}
   function summaryLine(proposal, isMcp) {
     var line = make("p", "summary");
     line.appendChild(make("span", "chip", isMcp ? "MCP server" : "Skill"));
+    if (proposal.update) { line.appendChild(make("span", "chip sun", "New version")); }
     var when = make("span", "hint");
     when.appendChild(document.createTextNode("proposed "));
     when.appendChild(timeNode(proposal.created, String(proposal.created)));
@@ -608,6 +617,135 @@ dialog .actions{margin-block-start:var(--s5)}
     return line;
   }
 
+  // ----- a new version of a shared skill, as differences -----
+  // The lines of two texts as [" " | "-" | "+", line], by Myers' algorithm. Past DIFF_EDITS changed lines the rest is
+  // shown as removed and added whole: longer, never wrong, and no text can keep the browser busy.
+  var DIFF_EDITS = 600;
+  var DIFF_CONTEXT = 3;
+  function diffLines(oldText, newText) {
+    var a = oldText === "" ? [] : oldText.split("\n");
+    var b = newText === "" ? [] : newText.split("\n");
+    var start = 0, endA = a.length, endB = b.length;
+    while (start < endA && start < endB && a[start] === b[start]) { start++; }
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+    function mark(sign, lines) { return lines.map(function (line) { return [sign, line]; }); }
+    return mark(" ", a.slice(0, start)).concat(diffMiddle(a.slice(start, endA), b.slice(start, endB), mark),
+      mark(" ", a.slice(endA)));
+  }
+
+  function diffMiddle(a, b, mark) {
+    var n = a.length, m = b.length, most = Math.min(n + m, DIFF_EDITS), trace = [], v = { 1: 0 }, d, k, x, y, found = false;
+    for (d = 0; d <= most && !found; d++) {
+      trace.push(Object.assign({}, v));
+      for (k = -d; k <= d; k += 2) {
+        x = k === -d || (k !== d && v[k - 1] < v[k + 1]) ? v[k + 1] : v[k - 1] + 1;
+        y = x - k;
+        while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+        v[k] = x;
+        if (x >= n && y >= m) { found = true; break; }
+      }
+    }
+    if (!found) { return mark("-", a).concat(mark("+", b)); }
+    var out = [];
+    x = n; y = m;
+    for (d = trace.length - 1; d >= 0; d--) {
+      v = trace[d];
+      k = x - y;
+      var before = k === -d || (k !== d && v[k - 1] < v[k + 1]) ? k + 1 : k - 1;
+      var fromX = d ? v[before] : 0, fromY = d ? fromX - before : 0;
+      while (x > fromX && y > fromY) { out.push([" ", a[--x]]); y--; }
+      if (d) { out.push(x === fromX ? ["+", b[--y]] : ["-", a[--x]]); }
+    }
+    return out.reverse();
+  }
+
+  var DIFF_CLASS = { " ": "same", "-": "del", "+": "add" };
+  function renderDiff(oldText, newText) {
+    var pre = make("pre", "raw diff");
+    var lines = diffLines(oldText, newText);
+    var near = [];  // whether a line is within DIFF_CONTEXT lines of a change
+    var i, j;
+    for (i = 0; i < lines.length; i++) {
+      if (lines[i][0] === " ") { continue; }
+      for (j = Math.max(0, i - DIFF_CONTEXT); j <= Math.min(lines.length - 1, i + DIFF_CONTEXT); j++) { near[j] = true; }
+    }
+    // One element per run of lines with the same sign, not per line: a file can have tens of thousands of lines.
+    for (i = 0; i < lines.length; i = j) {
+      var sign = lines[i][0], run = [];
+      for (j = i; j < lines.length && lines[j][0] === sign && !near[j] === !near[i]; j++) {
+        run.push(sign + " " + lines[j][1]);
+      }
+      pre.appendChild(near[i] ? make("span", DIFF_CLASS[sign], run.join("\n")) :
+        make("span", "gap", run.length === 1 ? "1 unchanged line" : run.length + " unchanged lines"));
+    }
+    return pre;
+  }
+
+  function newText(proposal, path) {
+    if (path === "SKILL.md") { return proposal.skill_md; }
+    var file = (proposal.files || []).filter(function (f) { return f.path === path; })[0];
+    return file ? file.text : null;
+  }
+
+  function fileBox(path, open, chip) {
+    var details = make("details", "file");
+    details.open = open;
+    var summary = make("summary", "");
+    summary.appendChild(make("h4", "", path));
+    if (chip) { summary.appendChild(make("span", chip === "removed" ? "chip sun" : "chip", chip)); }
+    details.appendChild(summary);
+    return details;
+  }
+
+  // Every file the new version changes, adds or removes, open, as differences; the whole new SKILL.md stays at hand.
+  function renderUpdate(card, proposal, name) {
+    var id = "proposal-" + String(proposal.id);
+    card.appendChild(make("p", "hint update", "This replaces the shared skill of this name. Lines with + are new, lines with - go away."));
+    proposal.update.changes.forEach(function (change, i) {
+      var details = fileBox(change.path, true, change.change);
+      var after = change.change === "removed" ? "" : newText(proposal, change.path);
+      if (change.old === null && change.change !== "added") {
+        details.appendChild(make("p", "hint", "The current version of this file is not text that can be shown here."));
+      }
+      var pre = renderDiff(change.old || "", after);
+      pre.id = id + "-change-" + String(i);
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", "Changes in " + change.path + " of " + name);
+      details.appendChild(pre);
+      card.appendChild(details);
+    });
+    var whole = fileBox("SKILL.md, whole new text", false);
+    var text = make("pre", "raw", proposal.skill_md);
+    text.id = id + "-text";
+    text.tabIndex = 0;
+    text.setAttribute("aria-label", "SKILL.md text of " + name);
+    whole.appendChild(text);
+    card.appendChild(whole);
+    if (proposal.update.same.length) {
+      card.appendChild(make("p", "hint", "Not changed: " + proposal.update.same.join(", ")));
+    }
+  }
+
+  function renderFiles(card, proposal, name, isMcp) {
+    var file = isMcp ? "MCP.md" : "SKILL.md";
+    card.appendChild(make("h4", "", file));
+    var pre = make("pre", "raw", proposal.skill_md);
+    pre.id = "proposal-" + String(proposal.id) + "-text";
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", file + " text of " + name);
+    card.appendChild(pre);
+    // The other files of the skill folder: approving merges them too, so each is shown, open, under its path.
+    (proposal.files || []).forEach(function (extra, i) {
+      var details = fileBox(extra.path, true);
+      var text = make("pre", "raw", extra.text);
+      text.id = "proposal-" + String(proposal.id) + "-file-" + String(i);
+      text.tabIndex = 0;
+      text.setAttribute("aria-label", extra.path + " text of " + name);
+      details.appendChild(text);
+      card.appendChild(details);
+    });
+  }
+
   function renderProposal(proposal) {
     var name = String(proposal.name);
     var card = make("article", "proposal");
@@ -621,27 +759,7 @@ dialog .actions{margin-block-start:var(--s5)}
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
     card.appendChild(reviewBox(proposal, name, card));
 
-    var file = isMcp ? "MCP.md" : "SKILL.md";
-    card.appendChild(make("h4", "", file));
-    var pre = make("pre", "raw", proposal.skill_md);
-    pre.id = "proposal-" + String(proposal.id) + "-text";
-    pre.tabIndex = 0;
-    pre.setAttribute("aria-label", file + " text of " + name);
-    card.appendChild(pre);
-    // The other files of the skill folder: approving merges them too, so each is shown, open, under its path.
-    (proposal.files || []).forEach(function (extra, i) {
-      var details = make("details", "file");
-      details.open = true;
-      var summary = make("summary", "");
-      summary.appendChild(make("h4", "", extra.path));
-      details.appendChild(summary);
-      var text = make("pre", "raw", extra.text);
-      text.id = "proposal-" + String(proposal.id) + "-file-" + String(i);
-      text.tabIndex = 0;
-      text.setAttribute("aria-label", extra.path + " text of " + name);
-      details.appendChild(text);
-      card.appendChild(details);
-    });
+    if (proposal.update) { renderUpdate(card, proposal, name); } else { renderFiles(card, proposal, name, isMcp); }
 
     var actions = make("div", "actions");
     var approve = actionButton("Approve", "btn", name);
@@ -649,12 +767,16 @@ dialog .actions{margin-block-start:var(--s5)}
     var buttons = [approve, reject];
     var sha = String(proposal.sha || "");
     approve.addEventListener("click", function () {
-      askConfirm(approve, "Approve " + name + "?", "You approve the text shown on this page (commit " +
+      askConfirm(approve, "Approve " + name + "?", (proposal.update ?
+        "You approve the changes shown on this page; they replace the shared skill (commit " :
+        "You approve the text shown on this page (commit ") +
         sha.slice(0, 12) + "). If it changed since, the server refuses. Agents can find it after the next index run.",
         "Yes, approve", false, function () { perform(approve, buttons, proposal, name, card, "approve"); });
     });
     reject.addEventListener("click", function () {
-      askConfirm(reject, "Reject " + name + "?", "The proposal is closed and agents will not find it.",
+      askConfirm(reject, "Reject " + name + "?", proposal.update ?
+        "The proposal is closed and agents keep the current version." :
+        "The proposal is closed and agents will not find it.",
         "Yes, reject", true, function () { perform(reject, buttons, proposal, name, card, "reject"); });
     });
     actions.appendChild(approve);
@@ -830,6 +952,7 @@ dialog .actions{margin-block-start:var(--s5)}
     var approved = item.outcome === "approved";
     facts.appendChild(make("span", approved ? "chip ok" : "chip sun", approved ? "Approved" : "Rejected"));
     facts.appendChild(make("span", "chip", item.kind === "mcp" ? "MCP server" : "Skill"));
+    if (item.update === true) { facts.appendChild(make("span", "chip line", "New version")); }
     facts.appendChild(make("span", review && review.verdict === "ok" ? "chip ok" : review ? "chip sun" : "chip line",
       review ? "AI review: " + String(review.verdict) : "No AI review"));
     var when = make("span", "hint");
@@ -871,11 +994,22 @@ dialog .actions{margin-block-start:var(--s5)}
       typeof file.text === "string";
   }
 
+  function validUpdate(item) {
+    var update = item.update;
+    return typeof update === "object" && Array.isArray(update.same) && Array.isArray(update.changes) &&
+      update.changes.length > 0 && update.changes.every(function (c) {
+        return c && typeof c === "object" && typeof c.path === "string" && c.path !== "" &&
+          (c.old === null || typeof c.old === "string") &&
+          (c.change === "removed" || ((c.change === "added" || c.change === "changed") && newText(item, c.path) !== null));
+      });
+  }
+
   // A proposal this page can show in full; one with a malformed file list is left out, never shown in part.
   function validProposal(item) {
     return item && typeof item === "object" && item.id !== undefined && item.id !== null &&
       typeof item.name === "string" && typeof item.skill_md === "string" &&
-      (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile)));
+      (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile))) &&
+      (item.update === undefined || item.update === null || validUpdate(item));
   }
 
   var loadSerial = 0;
