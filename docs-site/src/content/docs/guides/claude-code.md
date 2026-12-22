@@ -278,7 +278,7 @@ and descriptions first and to wait for your OK.
 "Indexed" means a skill with that name is in the index. Follow its link before you conclude it is yours: a common
 name such as `deploy` can belong to another team's skill.
 
-To keep a skill out of what is sent, pass `--exclude NAME` (repeatable; the skill's name or its folder name). An
+To keep a skill out of what is sent, pass `--exclude NAME` (repeatable; the skill's name, or its folder name when no skill has that name). An
 excluded skill is listed as excluded and is not in the request.
 
 A skill whose frontmatter cannot be read is listed as skipped with the reason. A description longer than 1000
@@ -306,7 +306,7 @@ The agent then shows you the lines that differ and asks what to do:
 
 | Your answer | What happens |
 |---|---|
-| Take the shared version | the agent removes the files the scan names as only yours and writes the ones it names as different or missing. **Your own changes in those files are lost**. A file the scan did not name stays as it is |
+| Take the shared version | the agent runs the scan again and asks again when something changed since it showed you the difference. Then it removes the files the scan names as only yours and writes the ones it names as different or missing. **Your own changes in those files are lost**. A file the scan did not name stays as it is |
 | Propose mine | your copy goes to the administrator as [a new version](../share-skills/#a-new-version-of-a-shared-skill), after you have seen every file |
 | Leave it | nothing changes, and you are not asked again until your copy or the shared version changes |
 | No answer | nothing; it is in the next scan again |
@@ -317,8 +317,11 @@ The hook and the scan never change a skill themselves. "Leave it" is this comman
 python3 ~/.claude/commonbook/hooks/commonbook_skills.py --leave pdf-invoices   # after a scan that reported the difference
 ```
 
-The name is that of the skill or of its folder. When two skills fit, nothing changes and the message says which names to
-use; `--skip` and `--bundle` do the same. Of a file of more than 256 KiB the scan looks only at the size and the time it was
+The name is the one the scan prints. The name of the skill's folder works too, when no skill has that name. `--skip`,
+`--exclude` and `--bundle` read a name the same way. When two folders of that name fit (with `--skills-dir`), nothing changes
+and the message says which names to use.
+
+Of a file of more than 256 KiB the scan looks only at the size and the time it was
 last changed, so touching it is enough to be asked again.
 
 The report names at most 60 files of each kind; `--json` has them all.
