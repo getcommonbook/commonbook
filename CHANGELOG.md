@@ -8,8 +8,9 @@ the hook, to compare your skills with the shared ones. Fewer hints work without 
 
 ### Hints
 
-- The server gives no hint on an approval, on words about how to work, or on a message from another agent that asks for
-  nothing. When it is not sure, it gives the hint. `COMMONBOOK_HINT_GATE=0` turns this off.
+- The server gives no hint on an approval or on words about how to work. When it is not sure, it gives the hint.
+- A message from another agent gets a hint only when it asks for work. An order in the middle of a sentence, or of two
+  words, can be missed. `COMMONBOOK_HINT_GATE=0` turns this and the rule above off.
 - Items in test, trial, sample, fixture and attachment folders are left out of hints. `find_existing` still finds them.
 - `COMMONBOOK_HINT_AGENT_PREFIXES` names what messages between your agents start with, when the server does not
   recognise them.
