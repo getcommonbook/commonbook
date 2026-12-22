@@ -34,8 +34,8 @@
 - Indexer: a skill folder is one entry. Nothing in or below a folder with a `SKILL.md`, in any indexed repository,
   becomes a `tool` or `doc` entry of its own (scripts, executables, documents, a `README.md` at any level); a deeper
   `SKILL.md` and an MCP server inside it still do. A `SKILL.md` at the top of a repository is an exception: the rest
-  of that repository keeps its own entries (in progress on fix-code; check against the merged code). The index format
-  is now 4, so the first sync after the upgrade reads every repository again.
+  of that repository keeps its own entries, apart from its top `README.md`. The index format is now 4, so the
+  first sync after the upgrade reads every repository again.
 - Claude Code hook: a new skill with more files than its `SKILL.md` (scripts, references, subfolders) is now asked
   about too. The question is skipped only for a skill `share_skill` cannot take, for example one with a symlink inside,
   a file that breaks the path and character rules, or frontmatter the server would refuse (no `---` block, no
