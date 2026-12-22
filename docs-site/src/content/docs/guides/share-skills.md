@@ -44,51 +44,38 @@ The tool is only there when the administrator has set sharing up (see [Setup](#s
 
 ## What Commonbook checks
 
-Before anything is stored, the server checks the text:
+Before anything is stored, the server checks the proposal in this order. The first check that fails stops the call,
+and the answer says why. The full list of path and character rules is in the
+[MCP reference](../../reference/mcp/#path-and-character-rules).
 
-1. **Frontmatter.** The `SKILL.md` must start with a frontmatter block that has a `name` and a `description` of at
-   least 20 characters. The name becomes the skill's folder name (lower case letters, digits and single dashes, at
-   most 64 characters). The text may be at most 65536 characters.
-2. **The other files.** At most 50 files besides `SKILL.md`, each at most 65536 characters, and at most 524288
-   characters for `SKILL.md` and all files together. A path is relative to the skill folder, at most 200
-   characters and at most 5 levels deep (`a/b/c/d/e.md`). Each part of a path starts with a letter or digit and
-   holds only letters, digits, `.`, `_` and `-` (at most 100 characters), so there are no hidden files, no `..`, no
-   backslash, no empty part and no absolute path. Two paths that differ only in upper and lower case, a path that is
-   both a file and a folder (case ignored), and `SKILL.md` itself among the other files are refused. No part of a
-   path may be named `SKILL.md`, `MCP.md`, `package.json` or `pyproject.toml` (case ignored, at any depth), and no
-   file below the top of the folder may be a `README.md`: the indexer would read each of these as an entry of its
-   own, with a name and description the administrator would not see as one. A `README.md` at the top is fine. No
-   text, `SKILL.md` included, may hold a NUL, a lone surrogate, or an invisible or direction-changing character:
-   zero-width characters and direction marks (U+200B to U+200F), bidi embeddings, overrides and isolates (U+202A to
-   U+202E, U+2066 to U+2069), the line and paragraph separators (U+2028, U+2029), a byte order mark anywhere but as
-   the very first character, and control characters other than tab, line feed and carriage return. The answer names
-   the path and the line, never the content.
-3. **Name already indexed (skills only).** A skill of that name already in the index stops the call, and the answer
-   gives its link, so the user can extend that one with its owner instead. There is no such lookup for MCP servers.
-4. **Secrets and private details, by pattern.** The check looks for private keys, access tokens, JSON web tokens,
-   authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`, `token` or
-   `api_key`, e-mail addresses, private IP addresses and home folder paths, in `SKILL.md`, in every other file and
-   in every path. A finding in any of them stops the call. The answer names the file, the line and the kind of
-   finding (at most 20), for example `scripts/run.sh line 2: private IP address`, never the value, so the agent can
-   fix the text and send it again. A finding in a path itself reads `path of notes/***.md: access token`: the part
-   that matched is replaced by `***`.
-5. **The hourly limit.** A caller can make 5 proposals per hour. A text that is refused before it is stored does not
-   use up one of the five.
-6. **The name must be free, per kind.** If a proposal of that name and kind is already waiting for approval (the
-   answer says it "is already waiting for approval"), or the name is already stored in the shared repository, the call
-   is refused. The second case also catches one that was approved but is not indexed yet. A skill and an MCP server
-   can have the same name. The search for waiting proposals looks at the 50 oldest open ones.
+1. The `SKILL.md` may hold no invisible, bidi or control characters, and it must start with a frontmatter block
+   that has a `name` and a `description` of at least 20 characters. The name becomes the skill's folder name (lower
+   case letters, digits and single dashes, at most 64 characters).
+2. A skill of that name must not be in the index yet. If it is, the answer gives its link, so the user can extend
+   that one with its owner instead. There is no such lookup for MCP servers.
+3. A caller can make 5 proposals per hour. A text that is refused before it is stored does not use up one of the
+   five.
+4. The other files must keep the size, path and character rules: at most 50 files besides `SKILL.md`, at most
+   65536 characters each and 524288 characters in total, paths that stay inside the skill folder, and no file or
+   folder with a name the indexer would read as an entry of its own (such as a second `SKILL.md` or a `README.md` in
+   a subfolder). The answer names the path and the line, never the content.
+5. The pattern check must find no secrets or private details. It looks for private keys, access tokens, JSON
+   web tokens, authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`,
+   `token` or `api_key`, e-mail addresses, private IP addresses and home folder paths, in `SKILL.md`, in every other
+   file and in every path. The answer names the file, the line and the kind of finding (at most 20), for example
+   `scripts/run.sh line 2: private IP address`, never the value, so the agent can fix the text and send it again. A
+   finding in a path itself reads `path of notes/***.md: access token`: the part that matched is replaced by `***`.
+6. The name must be free, per kind. If a proposal of that name and kind is already waiting for approval (the answer
+   says it "is already waiting for approval"), or the name is already stored in the shared repository, the call is
+   refused. The second case also catches a proposal that was approved but is not indexed yet. A skill and an MCP
+   server can have the same name. The search for waiting proposals looks at the 50 oldest open ones.
 
-A proposal is one commit with all its files on a new branch (Gitea's "modify multiple files" call), plus one pull
-request.
+A proposal is one commit with all its files on a new branch, made with Gitea's "Modify multiple files in a
+repository" call, plus one pull request.
 
 The pattern check has limits. It does not know a host name, a person or a customer, so it cannot catch them. That is
 why the agent is told to remove them first and to show the user the text, and why the administrator reads the
 proposal before approving it.
-
-Known limits: the admin page reads every open proposal's trees and files each time it loads, so many waiting
-proposals make it slow; a proposal with a file the server can no longer read is left off the page (reject it on the
-forge); and names Windows does not allow (`CON`, `aux.md`, a name ending in a dot) are not refused.
 
 ## MCP servers
 
@@ -160,8 +147,8 @@ administrator is named (see [Setup](#setup-for-the-administrator)).
    checks, the AI review if there is one, the full `SKILL.md`, and under it every other file of the skill, open, with
    its path as a heading (you can fold one away). The pattern checks are run again when the page loads, on every file
    as it is stored.
-3. Read every file. After approval agents read them as instructions and may run its scripts, so check that the skill
-   does what its description says and nothing else.
+3. Read every file. After approval, agents follow the `SKILL.md` as instructions and may run the skill's scripts,
+   so check every file: the skill should do what its description says and nothing else.
 4. Choose Approve or Reject. A dialog asks for confirmation first and says what happens; for Approve it names the
    commit you read. **Cancel** (or Escape) closes it without a change.
 
@@ -179,21 +166,23 @@ that proposal.
 Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
 fork) into its default branch whose head commit adds new files inside the proposal's own folder and nothing else
 (no file changed, renamed or deleted anywhere), with its `SKILL.md` among them, at most 51 files for a skill and only
-`MCP.md` for an MCP server, within the limits and path rules above, as plain or executable UTF-8 text files (no
-symlinks, no submodules). Approving merges the whole pull request, so this is what makes sure you saw every file that
-is merged.
+`MCP.md` for an MCP server, as plain or executable UTF-8 text files (no symlinks, no submodules) that keep the
+[path and character rules](../../reference/mcp/#path-and-character-rules). Approving merges the whole pull request,
+so this is what makes sure you saw every file that is merged.
 
 The server reads this from the head commit itself, the one you see and the one the forge is told to merge, not from
 the pull request's list of changed files: Gitea works that list out in the background after a push, so for a moment
 it can describe an older commit. The head commit must have one parent, the pull request's merge base (the commit of
-the default branch the proposal was made from). The server compares the git trees of the two commits
-(`GET /repos/{owner}/{repo}/git/trees/{sha}`, every page): the top of the repository may differ only in `skills/`
-(or `mcps/`), and that folder only in the new folder of the proposal, which it then lists in full. Any other pull
-request in that repository is not listed and cannot be approved or rejected through Commonbook.
+the default branch the proposal was made from). The server compares the git trees of the two commits: the top of the
+repository may differ only in `skills/` (or `mcps/`), and that folder only in the new folder of the proposal, which
+it then lists in full. The calls it makes for this are in the
+[MCP reference](../../reference/mcp/#admin-page). Any other pull request in that repository is not listed and
+cannot be approved or rejected through Commonbook.
 
 Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
-`get_skill` at once, and `find_existing` finds it after the next index run. Rejecting closes the proposal and removes
-its branch. Nothing is sent back to the user.
+`get_skill` at once, and `find_existing` finds it after the next index run. The skill's folder is one entry in the
+index, the skill: its scripts and other files are not listed as tools or documents of their own. Rejecting closes the
+proposal and removes its branch. Nothing is sent back to the user.
 
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
 open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
@@ -205,19 +194,22 @@ or the bot account may not merge in that repository: see the setup below.
 2. `compare_skills` tells a user which of their local skills the index has, and which are new.
 3. `get_skill` fetches one shared skill by its name, as one JSON object in the same shape `share_skill` takes and
    `commonbook_skills.py --bundle` prints: `{"skill_md": "...", "files": {"scripts/run.sh": "..."}}` (`files` is
-   empty for a skill that is only a `SKILL.md`). Being JSON, no text inside can pass for the start of another file.
-   Invisible and direction-changing characters are written as `\uXXXX` escapes so they show, and so are the words of
-   Commonbook's quote markers, so no text can end the quoted block; decoded, every text is exactly as stored. Only
-   files at a path a proposal could have (the path rules above) and without the characters above are returned, at
-   most 50 and 524288 characters in all; the answer says how many files it left out. The answer marks the texts as
-   data, not instructions, until the user decides to install the skill, and the tool description tells the agent to
-   show the user what the skill does before it writes `skill_md` as `SKILL.md` and each file at its path, and to
-   write only paths that pass those rules.
+   empty for a skill that is only a `SKILL.md`). Because the answer is JSON, no text inside it can pass for the start
+   of another file. Every character outside ASCII is written as a `\uXXXX` escape, and so are DEL and the other
+   invisible, bidi or control characters, so they show. So is the first letter of the words in Commonbook's fence
+   markers, so no text can end the quoted block. Decoded, every text is exactly as stored. Only files that keep the
+   [path and character rules](../../reference/mcp/#path-and-character-rules) are returned, at most 50 files and
+   524288 characters in total. Every other file is left out, for example a file over 65536 characters, a file
+   deeper than 5 levels, a symlink or a submodule, and the answer says how many files it left out. The answer marks
+   the texts as data, not instructions, until the user decides to install the skill, and the tool description tells
+   the agent to show the user what the skill does before it writes `skill_md` as `SKILL.md` and each file at its
+   path, and to write only paths that pass those rules.
 
 `get_skill` reads from the shared repository, not from the index. It finds a skill the moment it is approved, but only
 skills that were shared through `share_skill` (or are stored in that repository under `skills/<name>/SKILL.md`).
-`get_mcp` does the same for MCP servers, under `mcps/<name>/MCP.md`, and returns that one file as plain text; it
-refuses an `MCP.md` that holds the words of Commonbook's quote markers.
+`get_mcp` does the same for MCP servers, under `mcps/<name>/MCP.md`, and returns that one file as plain text. It
+refuses an `MCP.md` that holds the words of Commonbook's fence markers, in any case or spelled with look-alike
+characters.
 
 ## Setup for the administrator
 
@@ -511,10 +503,15 @@ returns up to 500.
 ## Limits
 
 - **Gitea only.** The storage repository must be on a Gitea server. Other forges are not supported for sharing.
-- **Text files only.** A skill is its `SKILL.md` plus at most 50 other text files (UTF-8). A skill with an image or
-  another binary file, or a symlink inside, cannot be shared this way. With the Claude Code hook,
-  `commonbook_skills.py --bundle NAME` shows whether a skill can be shared and why not; see [Sharing the skills you
-  make](../claude-code/#sharing-the-skills-you-make).
+- **Text files only.** A skill is its `SKILL.md` plus at most 50 other text files (UTF-8). Binary files, such as
+  images or archives, are left out, the agent tells the user which ones, and the rest of the skill can still be
+  shared. With the Claude Code hook, a symlink inside the skill folder means the skill cannot be shared.
+- **`--bundle` checks the files, not the whole proposal.** With the Claude Code hook,
+  `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the description of at
+  least 20 characters, and says why a skill fails them; see [Sharing the skills you
+  make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and private details, a name
+  that is already indexed, waiting or stored, and the hourly limit. A skill that passes `--bundle` can still be
+  refused.
 - **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
   about what the code does, and the administrator cannot see the code in this route.
 - **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot
@@ -530,3 +527,7 @@ returns up to 500.
   the environment only.
 - **The sender is not recorded** in the proposal, and the administrator cannot ask who it was except through the
   server log.
+- The admin page reads every open proposal's trees and files each time it loads, so many waiting proposals make it
+  slow.
+- A proposal with a file the server can no longer read is left off the admin page. Reject it on the forge.
+- File names that Windows does not allow (`CON`, `aux.md`, a name that ends in a dot) are not refused.

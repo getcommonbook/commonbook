@@ -26,15 +26,15 @@ Commonbook indexes the skills, MCP servers, scripts, CLIs and docs in your organ
 
 MCP server `commonbook`, tool `find_existing`. Its `report_outcome` tool is optional: the hook already measures which hits you use, so you do not need to call it. Describe the intent as what it should do, not how: "send an alert to Telegram from a shell script", not "curl telegram api".
 
-The skills scan and the skip list are one script, installed with the hook: `python3 "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commonbook/hooks/commonbook_skills.py"`.
+The skills scan, the skip list and the bundle are one script, installed with the hook: `python3 "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commonbook/hooks/commonbook_skills.py"`.
 
 | The user wants | Arguments |
 |---|---|
-| Which local skills are missing in Commonbook | none (sends names and descriptions; `--dry-run` shows them first) |
+| Which local skills are missing from Commonbook | none (sends names and descriptions; `--dry-run` shows them first) |
 | Never be asked about a skill again | `--skip NAME...` |
 | See which skills are skipped | `--skipped` |
 | Be asked again | `--unskip NAME...` |
-| Share a skill: its `SKILL.md` and other files, as `share_skill` takes them | `--bundle NAME` (prints JSON `{"skill_md", "files"}`, or why it cannot be shared) |
+| Collect a skill's files to share it | `--bundle NAME` (prints the JSON for `share_skill`, or why it cannot be shared) |
 
 Without the script (only the MCP server is connected) `compare_skills` does the comparison; there is no skip list then.
 
