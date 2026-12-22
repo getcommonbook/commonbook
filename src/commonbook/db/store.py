@@ -211,7 +211,7 @@ def _create_signal_tables(c) -> None:
 # a person into the portal (commonbook.portal) when its member groups would not.
 ROLES = ("admin", "member")
 AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget", "review_set",
-                 "review_off")
+                 "review_off", "proposal_approve", "proposal_reject")
 AUDIT_MAX = 500  # entries one audit() call returns at most
 
 
@@ -272,7 +272,7 @@ def _create_account_tables(c) -> None:
         updated_at        timestamptz NOT NULL DEFAULT now(),
         updated_by_token  text,
         updated_by_person bigint REFERENCES people (id) ON DELETE SET NULL)""")
-    # Every change made on the admin page to tokens, roles and the AI review: who (a token name or a person), what, and
+    # Every change made on the admin page to tokens, roles, proposals and the AI review: who (a token name or a person), what, and
     # to whom. For the AI review target_token holds the model's name, never the key.
     c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
         id            bigserial PRIMARY KEY,
@@ -283,6 +283,8 @@ def _create_account_tables(c) -> None:
         target_token  text,
         target_person bigint REFERENCES people (id) ON DELETE SET NULL,
         role          text)""")
+    # The number of the pull request, for an approved or rejected proposal; target_token then holds its name.
+    c.execute("ALTER TABLE admin_audit ADD COLUMN IF NOT EXISTS proposal bigint")
     c.execute("CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit (at)")
 
 
@@ -305,11 +307,12 @@ def _actor(c, actor: dict) -> tuple[str | None, int | None]:
 
 
 def _audit(c, action: str, actor: tuple[str | None, int | None], target_token: str | None = None,
-           target_person: int | None = None, role: str | None = None) -> None:
+           target_person: int | None = None, role: str | None = None, proposal: int | None = None) -> None:
     if action not in AUDIT_ACTIONS:
         raise ValueError(f"unknown audit action {action!r}")
-    c.execute("""INSERT INTO admin_audit (action, actor_token, actor_person, target_token, target_person, role)
-                 VALUES (%s, %s, %s, %s, %s, %s)""", (action, actor[0], actor[1], target_token, target_person, role))
+    c.execute("""INSERT INTO admin_audit (action, actor_token, actor_person, target_token, target_person, role, proposal)
+                 VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+              (action, actor[0], actor[1], target_token, target_person, role, proposal))
 
 
 # How a person or token that made a change is shown: the token name, the person's current name (e-mail, subject), or
@@ -689,6 +692,21 @@ class Store:
             _audit(c, "review_off", who, target_token=row[0])
         return True
 
+    # ---------- who approved or rejected a proposal (the proposals themselves are on the forge) ----------
+    def record_proposal(self, action: str, number: int, name: str, actor: dict) -> None:
+        with self.pool.connection() as c, c.transaction():
+            _audit(c, action, _actor(c, actor), target_token=_text(name), proposal=number)
+
+    def proposal_handlers(self, numbers: list[int]) -> dict[tuple[int, str], str]:
+        """(number, name) -> who handled it last, for the proposals of which that is known."""
+        with self.pool.connection() as c:
+            rows = c.execute(
+                f"""SELECT DISTINCT ON (a.proposal, a.target_token) a.proposal, a.target_token,
+                           coalesce({_WHO.format(t='a.actor_token', p='a.actor_person', alias='ap')}, 'a removed person')
+                    FROM admin_audit a LEFT JOIN people ap ON ap.id = a.actor_person
+                    WHERE a.proposal = ANY(%s) ORDER BY a.proposal, a.target_token, a.id DESC""", (numbers,)).fetchall()
+        return {(int(n), name): who for n, name, who in rows}
+
     def audit(self, limit: int = 100) -> list[dict]:
         """The newest `limit` audit entries (at most AUDIT_MAX)."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= AUDIT_MAX:
@@ -707,6 +725,8 @@ class Store:
             # A person target is gone once the person is removed: ON DELETE SET NULL leaves neither id nor name.
             if action in ("review_set", "review_off"):
                 target = f"model {target_token}"
+            elif action in ("proposal_approve", "proposal_reject"):
+                target = f"proposal {target_token}"
             else:
                 target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
             out.append({"id": int(i), "at": _iso(at), "action": action,

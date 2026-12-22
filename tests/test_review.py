@@ -843,3 +843,23 @@ def test_the_plainer_requests_share_one_time_limit(llm, monkeypatch):
     with pytest.raises(review.ReviewError, match="HTTP 400"):
         made.review("text")
     assert limits == [45, 25, 5]
+
+
+def test_the_handled_list_and_the_audit_name_who_decided(admin):
+    from test_share import SKILL
+
+    from commonbook.mcp import server as srv
+    from commonbook.sources import share
+
+    client, store, gitea = admin()
+    share.propose(gitea.target, SKILL)
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Pdf Tools"))
+    with client:
+        assert client.post(f"{srv.ADMIN_API}/7/approve", json={"sha": f"{7:040x}"}).json() == {"ok": True}
+        store.down = True  # the forge has done it: a database that is down does not make it fail
+        assert client.post(f"{srv.ADMIN_API}/8/reject", json={}).json() == {"ok": True}
+        assert [p["by"] for p in client.get(srv.ADMIN_API + "/handled").json()["proposals"]] == [None, None]
+        store.down = False
+        found = client.get(srv.ADMIN_API + "/handled").json()["proposals"]
+    assert [(p["id"], p["outcome"], p["by"]) for p in found] == [(8, "rejected", None), (7, "approved", "token alice")]
+    assert [(e["action"], e["target_token"], e["proposal"]) for e in store.entries] == [("proposal_approve", "water-garden", 7)]

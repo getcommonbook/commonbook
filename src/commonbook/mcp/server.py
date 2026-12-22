@@ -134,7 +134,7 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 # Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
-ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject|review))?|" + accounts_mod.SESSION_PATHS
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/handled|/[0-9]+/(?:approve|reject|review))?|" + accounts_mod.SESSION_PATHS
                                  + "|" + confirmations_mod.SESSION_PATHS + "|" + review_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
@@ -876,6 +876,30 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                     return refusal
             return session.sub, "oidc"
 
+        def note_handler(request: Request, action: str, number: object, name: object) -> None:
+            """Write to the audit who approved or rejected a proposal. It is done on the forge by now, so a database
+            that is down does not turn it into an error."""
+            if accounts is None:
+                return
+            try:
+                actor = actor_of(request)
+                if isinstance(actor, accounts_mod.Actor):
+                    accounts.store().record_proposal(f"proposal_{action}", number, name,  # type: ignore[attr-defined]
+                                                     actor.for_store(accounts.issuer))
+            except Exception as e:
+                log.warning("skill share: could not write to the audit who handled proposal %s (%s)", number,
+                            type(e).__name__)
+
+        def handled_proposals(target: share.Target) -> list[dict]:
+            found = share.handled(target)
+            who: dict = {}
+            if accounts is not None and found:
+                try:
+                    who = accounts.store().proposal_handlers([p["id"] for p in found])  # type: ignore[attr-defined]
+                except Exception as e:
+                    log.warning("skill share: could not read who handled the proposals (%s)", type(e).__name__)
+            return [p | {"by": who.get((p["id"], p["name"]))} for p in found]
+
         async def admin_do(request: Request, action: Callable[..., object], *args: object) -> JSONResponse:
             caller = admin_caller(request)
             if isinstance(caller, JSONResponse):
@@ -888,6 +912,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             if args:
                 log.info("skill share: admin=%s via=%s %s proposal=%s name=%s", who, how, action.__name__, args[0],
                          answer)
+                await run_in_threadpool(note_handler, request, action.__name__, args[0], answer)
                 return JSONResponse({"ok": True}, headers=NO_STORE)
             return JSONResponse({"proposals": answer}, headers=NO_STORE)  # holds the proposed texts
 
@@ -909,6 +934,10 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 return [p | {"review_state": review_state(p["id"], p["sha"])} for p in share.proposals(target)]
 
             return await admin_do(request, listed)
+
+        @server.custom_route(ADMIN_API + "/handled", methods=["GET"], include_in_schema=False)
+        async def admin_handled(request: Request) -> JSONResponse:
+            return await admin_do(request, handled_proposals)
 
         @server.custom_route(ADMIN_CONFIG, methods=["GET"], include_in_schema=False)
         async def admin_config(_: Request) -> JSONResponse:

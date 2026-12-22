@@ -66,8 +66,8 @@ class FakeAccountStore:
             pid = self.record_sign_in(actor["issuer"], actor["subject"], actor.get("name"), None, False, "")
         return (None, pid)
 
-    def _audit(self, action, who, target_token=None, target_person=None, role=None):
-        self.entries.append({"action": action, "actor": who, "target_token": target_token,
+    def _audit(self, action, who, target_token=None, target_person=None, role=None, proposal=None):
+        self.entries.append({"action": action, "actor": who, "target_token": target_token, "proposal": proposal,
                              "target_person": target_person, "role": role, "at": _now()})
 
     def account_snapshot(self, issuer):
@@ -180,6 +180,15 @@ class FakeAccountStore:
         self.roles.pop(person_id, None)
         self._audit("person_forget", who if who[1] != person_id else (who[0], None))
         return True
+
+    def record_proposal(self, action, number, name, actor):
+        self._up()
+        self._audit(action, self._actor(actor), target_token=name, proposal=number)
+
+    def proposal_handlers(self, numbers):
+        self._up()
+        return {(e["proposal"], e["target_token"]): self._who(e["actor"]) or "a removed person"
+                for e in self.entries if e["proposal"] in numbers}
 
     def audit(self, limit=100):
         self._up()

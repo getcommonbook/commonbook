@@ -415,6 +415,7 @@ def _exists(target: Target, path: str, ref: str) -> bool:
 _BRANCH = re.compile(r"(share|share-mcp)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
 _KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()}
 PROPOSALS_MAX = 50
+HANDLED_PAGE = 25  # pull requests of one call: each can hold a review, and an answer is read up to ANSWER_MAX
 # Tree listings (GET /git/trees/{sha}): entries asked for per page (Gitea caps it at DEFAULT_GIT_TREES_PER_PAGE,
 # 1000 unless the forge's administrator changed it), and at most this many entries in one folder of the shared
 # repository (its top, or skills/ or mcps/) before the listing is given up as not a proposal.
@@ -454,14 +455,16 @@ def _head_sha(pull: dict) -> str:
     return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else ""
 
 
-def _proposal(pull: dict, target: Target, default_branch: str) -> tuple[str, str] | None:
+def _proposal(pull: dict, target: Target, default_branch: str, state: str = "open") -> tuple[str, str] | None:
     """(kind, folder name) when this pull request is an open proposal as propose() makes them, else None: open,
     from a share branch of the shared repository itself (not a fork: the page reads the file from this repository)
-    into its default branch."""
+    into its default branch. With state "closed": the same for one that was approved or rejected."""
     head, base = pull.get("head"), pull.get("base")
     ref = head.get("ref") if isinstance(head, dict) else None
+    if state == "closed" and isinstance(head, dict) and isinstance(ref, str) and ref.startswith("refs/pull/"):
+        ref = head.get("label")  # the branch is removed: Gitea keeps its name here
     m = _BRANCH.fullmatch(ref) if isinstance(ref, str) else None
-    if not m or pull.get("state") != "open" or pull.get("merged") is True or not isinstance(base, dict):
+    if not m or pull.get("state") != state or not isinstance(base, dict) or (state == "open" and pull.get("merged") is True):
         return None
     repo = head.get("repo")
     full_name = repo.get("full_name") if isinstance(repo, dict) else None
@@ -671,6 +674,28 @@ def proposals(target: Target) -> list[dict]:
                       "checks": findings(text, extra, SHARED[kind][1]),
                       "review": _review_of(target, pull.get("body"), sha)})
     return found
+
+
+@_forge("list the handled proposals")
+def handled(target: Target) -> list[dict]:
+    """The proposals that were approved or rejected, newest first, at most PROPOSALS_MAX: id, kind, name, outcome
+    ("approved" or "rejected"), when, and the AI review when one was attached. Their texts are not read."""
+    base = _default_branch(target)
+    found: dict[int, dict] = {}
+    for page in range(1, PROPOSALS_MAX // HANDLED_PAGE + 1):
+        pulls = _call(target, "GET", f"/pulls?state=closed&sort=recentupdate&limit={HANDLED_PAGE}&page={page}", kind=list)
+        for pull in pulls:
+            what = _proposal(pull, target, base, "closed") if isinstance(pull, dict) else None
+            if what is None or not isinstance(pull.get("number"), int):
+                continue
+            merged = pull.get("merged") is True
+            at = (pull.get("merged_at") if merged else None) or pull.get("closed_at")
+            found[pull["number"]] = {
+                "id": pull["number"], "kind": what[0], "name": what[1], "outcome": "approved" if merged else "rejected",
+                "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
+        if len(pulls) < HANDLED_PAGE:
+            break
+    return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)
 
 
 def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str, str, str, str]:
