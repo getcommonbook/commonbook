@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `share_skill` can propose a new version of a skill that is in the shared skills already (parameter `update`,
+  with the new field `version` of `get_skill`). The admin page shows such a proposal as differences per file, and approving is refused when the skill changed in the meantime.
+  API: `update` in `GET /admin/api/proposals` and in `GET /admin/api/proposals/handled`.
 - Admin page: **Review with AI** on a waiting proposal asks the AI reviewer for a judgement, also for a proposal made
   before the review was set up, and **Review again with AI** replaces an earlier one. It reads the commit shown on the
   page and refuses when the proposal changed since. API: `POST /admin/api/proposals/<id>/review`.

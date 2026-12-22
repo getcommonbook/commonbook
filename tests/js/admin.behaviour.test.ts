@@ -200,6 +200,69 @@ describe("proposals", () => {
     expect(shown[1].compareDocumentPosition(approve) & 4).toBe(4);
   });
 
+  const NEW = "---\nname: disk-report\n---\nReports disk use per folder.";
+  const UPDATE = { ...PROPOSAL, skill_md: NEW, files: [{ path: "new.md", text: "<img src=x>\n" }], update: { same: ["keep.md"], changes: [
+    { path: "SKILL.md", change: "changed", old: PROPOSAL.skill_md },
+    { path: "new.md", change: "added", old: null },
+    { path: "old.sh", change: "removed", old: "rm old" }] } };
+  const listed = (...proposals: unknown[]) => page(adminRoutes({ "GET /admin/api/proposals": () => ({ status: 200, body: { proposals } }) }), "t");
+
+  test("a new version shows what changes per file, as text, and says so before approving", async () => {
+    const { d } = listed(UPDATE);
+    await settle();
+    const card = d.querySelector("article.proposal")!;
+    expect(card.querySelector(".summary")!.textContent).toContain("New version");
+    const boxes = [...card.querySelectorAll("details.file")] as HTMLDetailsElement[];
+    expect(boxes.map((x) => [x.open, x.querySelector("summary")!.textContent])).toEqual([
+      [true, "SKILL.mdchanged"], [true, "new.mdadded"], [true, "old.shremoved"], [false, "SKILL.md, whole new text"]]);
+    const lines = (i: number) => [...boxes[i].querySelectorAll("pre.diff span")].map((x) => x.className + "|" + x.textContent);
+    expect(lines(0)).toEqual(["same|  ---\n  name: disk-report\n  ---", "del|- Reports disk use.", "add|+ Reports disk use per folder."]);
+    expect(lines(1)).toEqual(["add|+ <img src=x>\n+ "]);
+    expect(lines(2)).toEqual(["del|- rm old"]);
+    expect(card.querySelector("img")).toBeNull();
+    expect(boxes[3].querySelector("pre")!.textContent).toBe(NEW);
+    expect(card.textContent).toContain("Not changed: keep.md");
+    (card.querySelector(".actions button") as HTMLButtonElement).click();
+    expect(d.querySelector("dialog")!.textContent).toContain("they replace the shared skill");
+  });
+
+  test("the differences rebuild both texts, whatever changed, and long unchanged parts are folded", async () => {
+    let seed = 7;
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const text = (n: number) => Array.from({ length: n }, () => "abcdef"[next(6)]).join("\n");
+    const pairs = Array.from({ length: 60 }, () => [text(1 + next(12)), text(1 + next(12))]);
+    pairs.push([text(1500), text(1500)]);  // past the limit on edits: removed and added whole
+    const { d } = listed({ ...UPDATE, files: pairs.map((p, i) => ({ path: "f" + i, text: p[1] })),
+      update: { same: [], changes: pairs.map((p, i) => ({ path: "f" + i, change: "changed", old: p[0] })) } });
+    await settle();
+    const pres = [...d.querySelectorAll("pre.diff")];
+    expect(pres.length).toBe(pairs.length);
+    let compared = 0;
+    pairs.forEach(([a, b], i) => {
+      const spans = [...pres[i].querySelectorAll("span")];
+      if (spans.some((x) => x.className === "gap")) { return; }
+      const side = (drop: string) => spans.filter((x) => x.className !== drop).flatMap((x) => x.textContent!.split("\n").map((l) => l.slice(2))).join("\n");
+      expect([side("add"), side("del")]).toEqual([a, b]);
+      compared++;
+    });
+    expect(compared).toBeGreaterThan(40);
+    const long = Array.from({ length: 40 }, (_, i) => "line " + i);
+    const folded = listed({ ...UPDATE, skill_md: long.map((l, i) => i === 20 ? "other" : l).join("\n"), files: [],
+      update: { same: [], changes: [{ path: "SKILL.md", change: "changed", old: long.join("\n") }] } });
+    await settle();
+    const shown = [...folded.d.querySelectorAll("pre.diff span")].map((x) => x.textContent);
+    expect(shown).toEqual(["17 unchanged lines", "  line 17\n  line 18\n  line 19", "- line 20", "+ other",
+      "  line 21\n  line 22\n  line 23", "16 unchanged lines"]);
+  });
+
+  test("a new version that cannot be shown in full is left out", async () => {
+    const change = (c: object) => ({ ...UPDATE, update: { same: [], changes: [c] } });
+    const { d } = listed(change({ path: "gone.md", change: "added", old: null }), change({ path: "SKILL.md", change: "moved", old: "" }),
+      change({ path: "SKILL.md", change: "changed" }), { ...UPDATE, update: { same: [], changes: [] } }, { ...UPDATE, update: {} });
+    await settle();
+    expect(d.querySelectorAll("article.proposal").length).toBe(0);
+  });
+
   test("a proposal with a malformed file list is left out, never shown in part", async () => {
     const bad = [
       { ...PROPOSAL, id: 8, files: "reference.md" },

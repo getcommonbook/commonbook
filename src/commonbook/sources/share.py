@@ -5,7 +5,8 @@ The administrator sets this up once on the server (COMMONBOOK_SHARE_URL, COMMONB
 COMMONBOOK_SHARE_TOKEN); a user needs no repository, token or git. A proposal is one commit on a new branch with the
 SKILL.md and the other text files of the skill's folder, plus a pull request, so nothing reaches the index until
 somebody with rights on that repository merges it: the merge is the approval, and the indexer picks the skill up
-afterwards like any other file in git.
+afterwards like any other file in git. A new version of a skill that is already there goes the same way: its commit
+changes, adds and removes files in that skill's folder only.
 
 Before anything is sent, every text is checked for secrets and for private details (see find_private). The check
 names the file, the line and the kind of finding, never the value. The proposal does not record who sent it.
@@ -54,6 +55,7 @@ TIMEOUT_SECONDS = 20
 ANSWER_MAX = 1024 * 1024  # bytes read of one answer of the forge
 # What can be shared: kind -> (folder in the shared repository, file name, branch prefix of a proposal).
 SHARED = {"skill": ("skills", "SKILL.md", "share"), "mcp": ("mcps", "MCP.md", "share-mcp")}
+UPDATE_PREFIX = "share-update"  # branch prefix of a proposal for a new version of a shared skill
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")  # no leading dot, so no hidden file and no ".."
 _SLUG_DROP = re.compile(r"[^a-z0-9]+")
@@ -66,6 +68,15 @@ class ShareError(Exception):
     def __init__(self, message: str, status: int = 502):
         super().__init__(message)
         self.status = status
+
+
+@dataclass(frozen=True)
+class Update:
+    """What a new version of a shared skill does to the files of its folder: paths inside it, sorted."""
+    added: list[str]
+    changed: list[str]
+    removed: list[str]
+    same: list[str]
 
 
 @dataclass(frozen=True)
@@ -353,22 +364,82 @@ BODY = (
 )
 
 
+def _update_operations(target: Target, base: str, name: str, texts: Mapping[str, str],
+                       version: str) -> tuple[list[dict], Update]:
+    """The file operations that turn the shared skill `name` into `texts` (path in its folder -> text), and what they
+    do. `version` is the one get_skill gave the sender: when the skill changed since, a new version made from that copy
+    would undo the change, so it is refused. A file that get_skill serves and that is not in `texts` is removed; one it leaves out (an image, a file that is
+    too big) stays, since the sender never saw it. Each operation names the object it replaces, so the forge refuses it
+    when the file changed in the meantime."""
+    folder, file, _ = SHARED["skill"]
+    cache: dict = {}
+    oid = _folder_id(target, _branch_tip(target, base), folder, name, cache)
+    if oid is None:
+        raise ShareError(f"there is no shared skill named {name} to update; leave update out to propose a new skill", 404)
+    if version != oid:
+        raise ShareError(f"the shared skill {name} is not at the version you gave; fetch it again with get_skill, make "
+                         "your changes in that text and pass its version", 409)
+    old = _tree(target, oid, cache, recursive=True, most=FOLDER_ENTRIES_MAX)
+    if old is None:
+        raise ShareError(f"the shared skill {name} has more files than Commonbook can update", 409)
+    old = {path: entry for path, entry in old.items() if entry[1] != "tree"}
+    missing = old.keys() - texts.keys()
+    served = {path for path, _ in shared_files(target, "skill", name)[1]} if missing else set()
+    update = Update([], [], sorted(missing & served), sorted(missing - served))
+    after = [path.split("/") for path in (old.keys() - served) | texts.keys()]
+    folders = {"/".join(parts[:i]) for parts in after for i in range(1, len(parts))}
+    if len(after) + len(folders) > FOLDER_ENTRIES_MAX:  # _proposal_files would not list it, so nobody could handle it
+        raise ShareError(f"the shared skill {name} would have more files than Commonbook can update", 409)
+    where = f"{folder}/{name}"
+    operations = [{"operation": "delete", "path": f"{where}/{path}", "sha": old[path][2]} for path in update.removed]
+    for path, text in sorted(texts.items()):
+        raw = text.encode()
+        content = base64.b64encode(raw).decode()
+        if path not in old:
+            update.added.append(path)
+            operations.append({"operation": "create", "path": f"{where}/{path}", "content": content})
+            continue
+        mode, _, sha = old[path]
+        if mode not in _FILE_MODES:
+            raise ShareError(f"{_shown(path)} is not a plain file in the shared skill, so it cannot be updated here", 409)
+        if sha == _blob_id(raw, len(sha)):
+            update.same.append(path)
+        else:
+            update.changed.append(path)
+            operations.append({"operation": "update", "path": f"{where}/{path}", "content": content, "sha": sha})
+    if not operations:
+        raise ShareError(f"nothing to update: the shared skill {name} already has exactly these files", 409)
+    update.same.sort()
+    return operations, update
+
+
+def _blob_id(raw: bytes, length: int) -> str:
+    """The object id git gives a file with these bytes, in a repository whose ids are `length` hex characters."""
+    return hashlib.new("sha256" if length == 64 else "sha1", b"blob %d\0" % len(raw) + raw).hexdigest()
+
+
 def propose(target: Target, skill_md: str, kind: str = "skill",
-            files: Mapping[str, str] | None = None) -> dict[str, str]:
+            files: Mapping[str, str] | None = None, update: str = "") -> dict:
     """Put one SKILL.md (kind "skill") or MCP.md (kind "mcp"), and for a skill its extra text files (path in the
     skill folder -> text), in one commit on a new branch of the shared repository and open a pull request for it.
-    Returns the folder name, the link and the number of the pull request. Raises ShareError with a message for the
-    caller."""
+    With `update`, the version get_skill gave of a skill that is shared already, they are a new version of that skill,
+    complete: a file left out is removed.
+    Returns the folder name, the link and the number of the pull request, and under "update" what a new version does
+    to the files (None for a new skill). Raises ShareError with a message for the caller."""
     folder, file, prefix = SHARED[kind]
     if files and kind != "skill":
         raise ShareError(f"only a skill can bring more files; an {file} is one text")
+    if update and kind != "skill":
+        raise ShareError("only a shared skill can be updated")
     extra = check_files(skill_md, files, file)
     name = slug(frontmatter(skill_md, file)["name"])
     found = findings(skill_md, extra, file)
     if found:
         raise ShareError("not sent: remove or replace these first, then try again: " + "; ".join(found))
-    branch = f"{prefix}/{name}-{secrets.token_hex(4)}"
+    branch = f"{UPDATE_PREFIX if update else prefix}/{name}-{secrets.token_hex(4)}"
     label = "skill" if kind == "skill" else "MCP server"
+    title = f"{'Update' if update else 'Share'} {label}: {name}"
+    done: Update | None = None
     # Gitea's change-files call (POST /contents): every file in one commit on the new branch, made from `branch`.
     operations = [{"operation": "create", "path": f"{folder}/{name}/{path}",
                    "content": base64.b64encode(text.encode()).decode()} for path, text in [(file, skill_md), *extra]]
@@ -377,16 +448,18 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
         waiting = _call(target, "GET", f"/pulls?state=open&sort=oldest&limit={PROPOSALS_MAX}", kind=list)
         if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in waiting):
             raise ShareError(f"a {label} named {name} is already waiting for approval", 409)
+        if update:
+            operations, done = _update_operations(target, base, name, {file: skill_md, **dict(extra)}, update)
         try:
             _call(target, "POST", "/contents", {"branch": base, "new_branch": branch,
-                                                "message": f"Share {label}: {name}", "files": operations})
+                                                "message": title, "files": operations})
         except urllib.error.HTTPError as e:
             # Gitea answers 422 for a file that is already there, but also for a branch that exists or a path it
             # refuses; only a folder of this name on the default branch is "already there".
-            if e.code == 422 and _exists(target, f"{folder}/{name}", base):
+            if e.code == 422 and not update and _exists(target, f"{folder}/{name}", base):
                 raise ShareError(f"a {label} named {name} is already in the shared skills repository") from None
             raise
-        pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": f"Share {label}: {name}", "body": BODY})
+        pull = _call(target, "POST", "/pulls", {"base": base, "head": branch, "title": title, "body": BODY})
     except ShareError:
         raise
     except urllib.error.HTTPError as e:
@@ -396,7 +469,7 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
         raise ShareError("the shared skills repository could not be reached; try again later") from None
     link, number = pull.get("html_url"), pull.get("number")
     return {"name": name, "url": link if isinstance(link, str) else "", "id": number if isinstance(number, int) else 0,
-            "sha": _head_sha(pull)}
+            "sha": _head_sha(pull), "update": done}
 
 
 def _exists(target: Target, path: str, ref: str) -> bool:
@@ -412,8 +485,8 @@ def _exists(target: Target, path: str, ref: str) -> bool:
 
 
 # ---------- handling proposals (the admin page) ----------
-_BRANCH = re.compile(r"(share|share-mcp)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
-_KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()}
+_BRANCH = re.compile(r"(share|share-mcp|share-update)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
+_KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()} | {UPDATE_PREFIX: "skill"}
 PROPOSALS_MAX = 50
 HANDLED_PAGE = 25  # pull requests of one call: each can hold a review, and an answer is read up to ANSWER_MAX
 # Tree listings (GET /git/trees/{sha}): entries asked for per page (Gitea caps it at DEFAULT_GIT_TREES_PER_PAGE,
@@ -455,16 +528,27 @@ def _head_sha(pull: dict) -> str:
     return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else ""
 
 
+def _branch_of(pull: dict) -> re.Match[str] | None:
+    """The branch name of a pull request, matched as (prefix, folder name), when it is one propose() makes."""
+    head = pull.get("head")
+    ref = head.get("ref") if isinstance(head, dict) else None
+    if pull.get("state") == "closed" and isinstance(ref, str) and ref.startswith("refs/pull/"):
+        ref = head.get("label")  # type: ignore[union-attr]  # the branch is removed: Gitea keeps its name here
+    return _BRANCH.fullmatch(ref) if isinstance(ref, str) else None
+
+
+def _is_update(pull: dict) -> bool:
+    m = _branch_of(pull)
+    return m is not None and m.group(1) == UPDATE_PREFIX
+
+
 def _proposal(pull: dict, target: Target, default_branch: str, state: str = "open") -> tuple[str, str] | None:
     """(kind, folder name) when this pull request is an open proposal as propose() makes them, else None: open,
     from a share branch of the shared repository itself (not a fork: the page reads the file from this repository)
     into its default branch. With state "closed": the same for one that was approved or rejected."""
     head, base = pull.get("head"), pull.get("base")
-    ref = head.get("ref") if isinstance(head, dict) else None
-    if state == "closed" and isinstance(head, dict) and isinstance(ref, str) and ref.startswith("refs/pull/"):
-        ref = head.get("label")  # the branch is removed: Gitea keeps its name here
-    m = _BRANCH.fullmatch(ref) if isinstance(ref, str) else None
-    if not m or pull.get("state") != state or not isinstance(base, dict) or (state == "open" and pull.get("merged") is True):
+    m = _branch_of(pull)
+    if not m or not isinstance(head, dict) or pull.get("state") != state or not isinstance(base, dict) or (state == "open" and pull.get("merged") is True):
         return None
     repo = head.get("repo")
     full_name = repo.get("full_name") if isinstance(repo, dict) else None
@@ -517,10 +601,31 @@ def _changed(new: Tree, old: Tree) -> set[str]:
     return {path for path in new.keys() | old.keys() if new.get(path) != old.get(path)}
 
 
-def _new_folder(target: Target, sha: str, base: str, folder: str, name: str, cache: dict) -> str | None:
-    """The tree id of `folder`/`name` at commit `sha`, when that folder is the one thing commit `sha` has that
-    commit `base` does not: the top of the repository differs only in `folder`, and `folder` only in a new entry
-    `name`, a folder. Trees are compared by object id, so an unchanged folder is never read. None otherwise."""
+def _branch_tip(target: Target, branch: str) -> str:
+    commit = _call(target, "GET", "/branches/" + urllib.parse.quote(branch, safe="/")).get("commit")
+    sha = commit.get("id") if isinstance(commit, dict) else None
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        raise ValueError("no commit")
+    return sha
+
+
+def _folder_id(target: Target, sha: str, folder: str, name: str, cache: dict) -> str | None:
+    """The tree id of `folder`/`name` at commit `sha`; None when it is not there or not a folder."""
+    oid = sha
+    for part in (folder, name):
+        listing = _tree(target, oid, cache)
+        entry = listing.get(part) if listing else None
+        if entry is None or entry[:2] != (_TREE_MODE, "tree"):
+            return None
+        oid = entry[2]
+    return oid
+
+
+def _only_folder(target: Target, sha: str, base: str, folder: str, name: str, cache: dict) -> tuple[str, str | None] | None:
+    """The tree ids of `folder`/`name` at commit `sha` and at commit `base` (None when it is new), when that folder
+    is the one thing that differs between the two: the top of the repository differs only in `folder`, and `folder`
+    only in the entry `name`, a folder. Trees are compared by object id, so an unchanged folder is never read. None
+    otherwise."""
     top, old_top = _tree(target, sha, cache), _tree(target, base, cache)
     if top is None or old_top is None or _changed(top, old_top) != {folder}:
         return None
@@ -529,19 +634,23 @@ def _new_folder(target: Target, sha: str, base: str, folder: str, name: str, cac
     if (mode, kind) != (_TREE_MODE, "tree") or (old is not None and old[:2] != (_TREE_MODE, "tree")):
         return None
     inside, old_inside = _tree(target, oid, cache), (_tree(target, old[2], cache) if old else {})
-    if inside is None or old_inside is None or _changed(inside, old_inside) != {name} or name in old_inside:
+    if inside is None or old_inside is None or _changed(inside, old_inside) != {name} or name not in inside:
         return None
-    mode, kind, oid = inside[name]
-    return oid if (mode, kind) == (_TREE_MODE, "tree") else None
+    before = old_inside.get(name)
+    if inside[name][:2] != (_TREE_MODE, "tree") or (before is not None and before[:2] != (_TREE_MODE, "tree")):
+        return None
+    return inside[name][2], before[2] if before else None
 
 
 def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
-                    cache: dict | None = None) -> list[str] | None:
-    """The extra files of a proposal at its head commit `sha` (paths inside its folder, sorted), or None when that
-    commit does not change files the way a proposal does. Approving merges the whole pull request, so what the
+                    cache: dict | None = None) -> tuple[list[str], Update | None] | None:
+    """The extra files that a proposal brings at its head commit `sha` (paths inside its folder, sorted) and, for a new
+    version of a shared skill, what it does to the files of that skill; or None when that commit does not change files
+    the way a proposal does. Approving merges the whole pull request, so what the
     commit brings must be new files in the proposal's own folder and nothing else, its SKILL.md (or MCP.md) among
     them, at most FILES_MAX more for a skill and none for an MCP server, plain or executable files only (no symlink,
-    no submodule): anything else would be merged without the administrator having seen it.
+    no submodule): anything else would be merged without the administrator having seen it. A new version may also change
+    and remove files of the skill's folder, which must be there already; files it leaves alone are only named.
 
     Everything is read from the commit `sha` itself, the one approve() tells the forge to merge, never from the pull
     request's file list (the forge computes that one later, after a push). The commit must have one parent, the pull
@@ -557,25 +666,38 @@ def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
     if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], dict) \
             or parents[0].get("sha") != base:
         return None
-    new = _new_folder(target, sha, base, folder, name, cache)
-    listing = _tree(target, new, cache, recursive=True, most=FOLDER_ENTRIES_MAX) if new else None
-    if listing is None:
+    ids = _only_folder(target, sha, base, folder, name, cache)
+    if ids is None or (ids[1] is not None) != _is_update(pull):
         return None
+    listing = _tree(target, ids[0], cache, recursive=True, most=FOLDER_ENTRIES_MAX)
+    before = _tree(target, ids[1], cache, recursive=True, most=FOLDER_ENTRIES_MAX) if ids[1] else {}
+    if listing is None or before is None:
+        return None
+    before = {path: entry for path, entry in before.items() if entry[1] != "tree"}
     paths, folders = [], []
-    for path, (mode, entry_kind, _) in listing.items():
+    same = []
+    for path, entry in listing.items():
+        mode, entry_kind, _ = entry
         if (mode, entry_kind) == (_TREE_MODE, "tree"):
             folders.append(path)  # a folder: it counts by the files in it, and must hold one
             continue
+        if before.get(path) == entry:
+            same.append(path)
+            continue
         if entry_kind != "blob" or mode not in _FILE_MODES:
             return None
+        if ids[1] and mode != (before[path][0] if path in before else _FILE_MODES[0]):
+            return None  # a new version never changes whether a file can be run, and the page would not show it
         paths.append(path)
-    if file not in paths or len(paths) > (FILES_MAX + 1 if kind == "skill" else 1):
+    if file not in paths + same or len(paths) > (FILES_MAX + 1 if kind == "skill" else 1):
         return None
-    if any(not any(p.startswith(f + "/") for p in paths) for f in folders):
+    if any(not any(p.startswith(f + "/") for p in paths + same) for f in folders):
         return None  # an empty folder: its name would never pass the path rules, so nothing that was not shown merges
     extra = [p for p in paths if p != file]
+    update = Update(sorted(p for p in paths if p not in before), sorted(p for p in paths if p in before),
+                    sorted(before.keys() - listing.keys()), sorted(same)) if ids[1] else None
     try:
-        return [p for p, _ in check_files("", dict.fromkeys(extra, ""), file)]  # the path rules of a proposal
+        return [p for p, _ in check_files("", dict.fromkeys(extra, ""), file)], update  # the path rules of a proposal
     except ShareError:
         return None
 
@@ -595,21 +717,45 @@ def _text_at(target: Target, path: str, ref: str | None) -> str | None:
 
 
 def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
-                    cache: dict | None = None) -> tuple[str, list[tuple[str, str]]] | None:
+                    cache: dict | None = None) -> tuple[str, list[tuple[str, str]], Update | None] | None:
     """The SKILL.md (or MCP.md) and the extra files of a proposal at commit `sha`, exactly the files that commit
-    adds; None when it is not shaped like a proposal or a text is not within the limits propose() holds."""
-    extra = _proposal_files(target, pull, kind, name, sha, cache)
-    if extra is None:
+    adds or changes, and what a new version does to the skill's files; None when it is not shaped like a proposal or a
+    text is not within the limits propose() holds. The SKILL.md is there also when a new version leaves it alone."""
+    shaped = _proposal_files(target, pull, kind, name, sha, cache)
+    if shaped is None:
         return None
+    extra, update = shaped
     folder, file, _ = SHARED[kind]
     main = _text_at(target, f"{folder}/{name}/{file}", sha)
     texts = {path: _text_at(target, f"{folder}/{name}/{path}", sha) for path in extra}
     if main is None or any(text is None for text in texts.values()):
         return None
     try:
-        return main, check_files(main, texts, file)  # type: ignore[arg-type]
+        return main, check_files(main, texts, file), update  # type: ignore[arg-type]
     except ShareError:
         return None
+
+
+def _update_shown(target: Target, name: str, base: str, update: Update) -> dict:
+    """What the admin page needs beside the new texts to show a new version as differences: per file what happens to
+    it and its text at commit `base` (None when that is not text the page can show), and the files left alone."""
+    def before(path: str) -> str | None:
+        try:
+            return _text_at(target, f"{SHARED['skill'][0]}/{name}/{path}", base)
+        except ValueError:  # an answer cut off at ANSWER_MAX: a file too big
+            return None
+
+    changes = [{"path": p, "change": "added", "old": None} for p in update.added]
+    changes += [{"path": p, "change": "changed", "old": before(p)} for p in update.changed]
+    changes += [{"path": p, "change": "removed", "old": before(p)} for p in update.removed]
+    main = SHARED["skill"][1]
+    return {"changes": sorted(changes, key=lambda c: (c["path"] != main, c["path"])), "same": update.same}
+
+
+def update_note(update: Update) -> str:
+    """What a new version does to the files, as text for the AI reviewer. JSON, so an odd path stays one value."""
+    return json.dumps({"changed": update.changed, "added": update.added, "removed": update.removed,
+                       "unchanged": update.same})
 
 
 def _default_branch(target: Target) -> str:
@@ -647,7 +793,8 @@ def _review_of(target: Target, body: object, sha: str) -> dict | None:
 @_forge("list the proposals")
 def proposals(target: Target) -> list[dict]:
     """The open proposals, oldest first: id, kind, name, the text as proposed (under "skill_md" for both kinds),
-    its extra files as [{"path", "text"}] sorted by path, when, the pattern findings on every file (they may have
+    its extra files as [{"path", "text"}] sorted by path, for a new version of a shared skill what changes ("update", see
+    _update_shown; its "files" are then only the added and changed ones), when, the pattern findings on every file (they may have
     changed since they were sent) and the AI review when one was attached. Every text is read at the head commit
     `sha`, the one approve() is bound to."""
     base = _default_branch(target)
@@ -662,14 +809,15 @@ def proposals(target: Target) -> list[dict]:
         kind, name = what
         try:
             texts = _proposal_texts(target, pull, kind, name, sha, cache)
+            update = _update_shown(target, name, pull["merge_base"], texts[2]) if texts and texts[2] else None
         except (urllib.error.HTTPError, ValueError):
             continue  # the branch or a file is gone, or the forge describes it in a way a proposal is not
         if texts is None:
             continue
-        text, extra = texts
+        text, extra, _ = texts
         created = pull.get("created_at")
         found.append({"id": pull["number"], "kind": kind, "name": name, "sha": sha, "skill_md": text,
-                      "files": [{"path": path, "text": body} for path, body in extra],
+                      "files": [{"path": path, "text": body} for path, body in extra], "update": update,
                       "created": created if isinstance(created, str) else "",
                       "checks": findings(text, extra, SHARED[kind][1]),
                       "review": _review_of(target, pull.get("body"), sha)})
@@ -679,7 +827,7 @@ def proposals(target: Target) -> list[dict]:
 @_forge("list the handled proposals")
 def handled(target: Target) -> list[dict]:
     """The proposals that were approved or rejected, newest first, at most PROPOSALS_MAX: id, kind, name, outcome
-    ("approved" or "rejected"), when, and the AI review when one was attached. Their texts are not read."""
+    ("approved" or "rejected"), whether it was a new version, when, and the AI review when one was attached. Their texts are not read."""
     base = _default_branch(target)
     found: dict[int, dict] = {}
     for page in range(1, PROPOSALS_MAX // HANDLED_PAGE + 1):
@@ -692,14 +840,14 @@ def handled(target: Target) -> list[dict]:
             at = (pull.get("merged_at") if merged else None) or pull.get("closed_at")
             found[pull["number"]] = {
                 "id": pull["number"], "kind": what[0], "name": what[1], "outcome": "approved" if merged else "rejected",
-                "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
+                "update": _is_update(pull), "at": at if isinstance(at, str) else "", "review": _review_of(target, pull.get("body"), _head_sha(pull))}
         if len(pulls) < HANDLED_PAGE:
             break
     return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)
 
 
-def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str, str, str, str]:
-    """(kind, name, branch, head commit) of one open proposal; ShareError 404 for anything else. With `read`, its
+def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str, str, dict, str]:
+    """(kind, name, pull request, head commit) of one open proposal; ShareError 404 for anything else. With `read`, its
     texts at the head commit must also be within the limits, as proposals() shows them."""
     pull = _call(target, "GET", f"/pulls/{number}")
     what = _proposal(pull, target, _default_branch(target))
@@ -710,19 +858,28 @@ def _open_proposal(target: Target, number: int, read: bool = False) -> tuple[str
               else _proposal_files(target, pull, *what, sha))
     if shaped is None:
         raise ShareError("this proposal is no longer there", 404)
-    return what[0], what[1], pull["head"]["ref"], sha
+    return what[0], what[1], pull, sha
 
 
 @_forge("approve the proposal")
 def approve(target: Target, number: int, sha: str) -> str:
     """Merge one open proposal and remove its branch. `sha` is the commit the administrator was shown: a proposal
     that changed since is refused, and the forge is told to merge that commit only. Every file the pull request
-    changes must be a new file of the proposal's folder (see _proposal_files), so what is merged is what the admin
-    page showed. Returns the folder name."""
-    kind, name, _, current = _open_proposal(target, number, read=True)
+    changes must be a file of the proposal's folder (see _proposal_files), so what is merged is what the admin page
+    showed. A new version is refused when the skill itself changed since it was proposed: the forge would mix the two
+    into a text nobody read. Returns the folder name."""
+    kind, name, pull, current = _open_proposal(target, number, read=True)
     if not sha or sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
-    if _exists(target, f"{SHARED[kind][0]}/{name}", _default_branch(target)):
+    default = _default_branch(target)
+    if _is_update(pull):
+        cache: dict = {}
+        now, then = (_folder_id(target, commit, SHARED[kind][0], name, cache)
+                     for commit in (_branch_tip(target, default), pull["merge_base"]))
+        if now is None or now != then:
+            raise ShareError(f"the shared skill {name} changed after this new version was proposed; reject it and have "
+                             "it proposed again", 409)
+    elif _exists(target, f"{SHARED[kind][0]}/{name}", default):
         raise ShareError(f"{name} is already in the shared list; reject this proposal", 409)
     try:
         _call(target, "POST", f"/pulls/{number}/merge",
@@ -730,7 +887,8 @@ def approve(target: Target, number: int, sha: str) -> str:
     except urllib.error.HTTPError as e:
         if e.code in (405, 409):
             raise ShareError("this proposal cannot be approved as it is (it conflicts with the shared skills, or the "
-                             "repository does not let Commonbook merge)", 409) from None
+                             "repository does not let Commonbook merge); if something else was approved just now, "
+                             "try again in a moment", 409) from None
         raise
     return name
 
@@ -738,18 +896,18 @@ def approve(target: Target, number: int, sha: str) -> str:
 @_forge("reject the proposal")
 def reject(target: Target, number: int) -> str:
     """Close one open proposal and remove its branch. Returns the skill's folder name."""
-    _, name, ref, _ = _open_proposal(target, number)
+    _, name, pull, _ = _open_proposal(target, number)
     _call(target, "PATCH", f"/pulls/{number}", {"state": "closed"})
     try:
-        _call(target, "DELETE", "/branches/" + urllib.parse.quote(ref, safe="/"))
+        _call(target, "DELETE", "/branches/" + urllib.parse.quote(pull["head"]["ref"], safe="/"))
     except (urllib.error.HTTPError, OSError, ValueError, http.client.HTTPException):
         pass  # the proposal is closed; a branch that stays behind is clutter, not a proposal
     return name
 
 
 @_forge("read the proposal")
-def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]]]:
-    """(folder name, SKILL.md or MCP.md text, extra files) of one open proposal at commit `sha`, the one the
+def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]], Update | None]:
+    """(folder name, SKILL.md or MCP.md text, extra files, what a new version does to the files) of one open proposal at commit `sha`, the one the
     administrator was shown, read with the same checks as approve()."""
     pull = _call(target, "GET", f"/pulls/{number}")
     what = _proposal(pull, target, _default_branch(target))
@@ -860,6 +1018,18 @@ def _servable(paths: list[str], main: str) -> tuple[list[str], int]:
 
 
 @_forge("read it")
+def shared_skill_files(target: Target, name: str) -> tuple[str, list[tuple[str, str]], int, str]:
+    """shared_files of a skill, and its version: the id of its folder's git tree, which a proposal for a new version
+    must name. It is read before the files, so a change in between makes the version old, never the texts. Empty when
+    the texts are not what is there (a SKILL.md cut short, or an answer of the forge that could not be read): nobody
+    can make a new version from those."""
+    folder = SHARED["skill"][0]
+    version = _folder_id(target, _branch_tip(target, _default_branch(target)), folder, slug(name), {}) or ""
+    main, extra, more, whole = _read_shared(target, "skill", name)
+    return main, extra, more, version if whole else ""
+
+
+@_forge("read it")
 def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[str, str]], int]:
     """An approved shared skill (or MCP server) with its extra files: the SKILL.md (or MCP.md), the other text files
     of its folder as (path, text) sorted by path, and how many files or folders were left out. All texts together
@@ -868,10 +1038,17 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
     past the listing limit), a file at a path a proposal could not have (_servable), one over FILE_MAX or the rest of
     the total, one whose answer is cut off at ANSWER_MAX or is not the JSON asked for, and one that is not UTF-8 text
     or holds a character check_text refuses."""
+    return _read_shared(target, kind, name)[:3]
+
+
+def _read_shared(target: Target, kind: str, name: str) -> tuple[str, list[tuple[str, str]], int, bool]:
+    """What shared_files returns, and whether every text could be read as it is."""
     folder, file, _ = SHARED[kind]
     name = slug(name)
+    whole = True
     try:
         main = _main_text(target, kind, name)
+        whole = len(main) < SKILL_MD_MAX  # at the limit it may be cut short
         found, more = _folder_files(target, f"{folder}/{name}")
         paths, dropped = _servable([p for p in found if p != file], file)
         more += dropped
@@ -883,7 +1060,7 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
             except ValueError:  # an answer cut off at ANSWER_MAX (a file too big, unlisted size) or not the JSON asked
                 log.warning("get_skill left out %r: the forge's answer was cut off or not JSON (a file over %d bytes, "
                             "or an odd answer)", f"{folder}/{name}/{path}", ANSWER_MAX)
-                text = None
+                text, whole = None, False
             try:
                 check_text(path, text or "")
             except ShareError:
@@ -897,7 +1074,7 @@ def shared_files(target: Target, kind: str, name: str) -> tuple[str, list[tuple[
         if e.code == 404:
             raise _not_shared(kind, name) from None
         raise
-    return main, extra, more
+    return main, extra, more, whole
 
 
 def shared_skill(target: Target, name: str) -> str:

@@ -49,7 +49,7 @@ class FakeGitea:
 
     A branch made by the change-files call starts from a snapshot of the default branch, a commit of its own (its id
     is the pull request's merge_base and the head commit's parent); the branch's commit is that snapshot without the
-    paths in `removed` and with the branch's own files. A pull request's head sha is that commit, whatever the
+    paths in `removed` and with the branch's own files. Blob ids are those of git, so a text can be compared by id. A pull request's head sha is that commit, whatever the
     test sets it to, and its git trees (GET /git/trees) are built from it with ids from their content.
 
     The pull request's file list (GET /pulls/N/files) is `pull["files"]`, set when the pull request is made and not
@@ -90,9 +90,11 @@ class FakeGitea:
             def _contents(self, file, query):
                 ref = urllib.parse.parse_qs(query).get("ref", ["main"])[0]
                 ref = next((p["head"]["ref"] for p in fake.pulls.values() if p["head"].get("sha") == ref), ref)
-                if (ref, file) in fake.files:
-                    kind = fake.types.get((ref, file), "file").replace("exec", "file")  # Gitea: an executable is a file
-                    content = fake.files[(ref, file)] if kind == "file" else None
+                pull = next((p for p in fake.pulls.values() if p["head"]["ref"] == ref), None)
+                view = fake.commit(pull["head"]["sha"] if pull else ref) or fake._files_of(ref)
+                if file in view:
+                    kind = view[file][1].replace("exec", "file")  # Gitea: an executable is a file
+                    content = view[file][0] if kind == "file" else None
                     return self._answer(200, {"type": kind, "path": file, "content": content})
                 inside = sorted({f[len(file) + 1:].split("/")[0] for (b, f) in fake.files
                                  if b == ref and f.startswith(file + "/")})
@@ -100,7 +102,7 @@ class FakeGitea:
                     return self._answer(404, {})
                 def entry(n):
                     path = f"{file}/{n}"
-                    kind = fake.types.get((ref, path), "file" if (ref, path) in fake.files else "dir")
+                    kind = fake.types.get((ref, path), "file" if (ref, path) in fake.files else "dir").replace("exec", "file")
                     raw = fake.files.get((ref, path))
                     # Gitea's ContentsResponse: size in bytes, 0 for a folder; a listing holds no content
                     size = len(base64.b64decode(raw)) if raw is not None else 0
@@ -136,12 +138,20 @@ class FakeGitea:
                 if rest == "/contents" and self.command == "POST":  # change files: one commit, a new branch
                     if fake.change_status:
                         return self._answer(fake.change_status, {"message": "refused"})
-                    if any(("main", f["path"]) in fake.files for f in body["files"]):
-                        return self._answer(422, {"message": "repository file already exists"})
-                    fake.bases[body["new_branch"]] = fake.snapshot()
+                    branch = body["new_branch"]
                     for f in body["files"]:
-                        assert f["operation"] == "create"
-                        fake.files[(body["new_branch"], f["path"])] = f["content"]
+                        there = fake._files_of("main").get(f["path"])
+                        if (f["operation"] == "create") != (there is None) or (
+                                there is not None and f["sha"] != fake.blob_id(there)):
+                            return self._answer(422, {"message": "file already exists, is gone or has another sha"})
+                    fake.bases[branch] = fake.snapshot()
+                    for f in body["files"]:
+                        if f["operation"] == "delete":
+                            fake.removed.add((branch, f["path"]))
+                            continue
+                        fake.files[(branch, f["path"])] = f["content"]
+                        if fake.types.get(("main", f["path"])) == "exec":  # Gitea keeps the mode of an updated file
+                            fake.types[(branch, f["path"])] = "exec"
                     return self._answer(201, {"files": [], "commit": {}})
                 if rest.startswith("/git/commits/") and self.command == "GET":
                     sha = rest[len("/git/commits/"):]
@@ -175,6 +185,8 @@ class FakeGitea:
                     return self._answer(200, closed[(page - 1) * size:page * size])
                 if rest == "/pulls":
                     return self._answer(200, [p for p in fake.pulls.values() if p["state"] == "open"])
+                if rest.startswith("/branches/") and self.command == "GET":
+                    return self._answer(200, {"name": "main", "commit": {"id": fake.snapshot()}})
                 if rest.startswith("/branches/"):
                     fake.deleted.append(rest[len("/branches/"):])
                     self.send_response(204)
@@ -197,6 +209,9 @@ class FakeGitea:
                     if body.get("head_commit_id") != pull["head"]["sha"]:
                         return self._answer(409, {})
                     pull.update(state="closed", merged=True, merged_at="2026-12-20T10:00:00Z", closed_at="2026-12-20T10:00:00Z")
+                    for branch, f in fake.removed:
+                        if branch == pull["head"]["ref"]:
+                            fake.files.pop(("main", f), None)
                     for (branch, f), content in list(fake.files.items()):
                         if branch == pull["head"]["ref"]:
                             fake.files[("main", f)] = content
@@ -213,6 +228,11 @@ class FakeGitea:
     def _files_of(self, ref):
         return {path: (content, self.types.get((r, path), "file")) for (r, path), content in self.files.items()
                 if r == ref}
+
+    @staticmethod
+    def blob_id(value) -> str:
+        raw = base64.b64decode(value[0])
+        return hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
 
     def snapshot(self) -> str:
         """The default branch as it is now, as a commit of its own; returns its id."""
@@ -246,7 +266,7 @@ class FakeGitea:
             else:
                 mode, kind = _MODES[value[1]]
                 entries.append({"path": name, "mode": mode, "type": kind,
-                                "sha": hashlib.sha1(f"{value[1]}:{value[0]}".encode()).hexdigest()})
+                                "sha": self.blob_id(value)})
         entries += [{"path": name, "mode": "040000", "type": "tree", "sha": self.build(sub)}
                     for name, sub in inside.items()]
         entries.sort(key=lambda e: e["path"])
@@ -393,7 +413,7 @@ def test_frontmatter_ignores_a_comment_and_stops_at_the_closing_quote():
 def test_propose_makes_a_branch_a_file_and_a_pull_request(gitea):
     made = share.propose(gitea.target, SKILL)
     assert made == {"name": "water-garden", "url": "https://git.example/acme/skills/pulls/7", "id": 7,
-                    "sha": f"{7:040x}"}
+                    "sha": f"{7:040x}", "update": None}
     (get, _, _, auth), _, (post, path, body, _), (_, pulls, pull, _) = gitea.calls
     assert (get, post, auth) == ("GET", "POST", f"token {TOKEN}")
     assert path == "/api/v1/repos/acme/skills/contents"  # Gitea's change-files call: one commit
@@ -465,7 +485,7 @@ async def test_tool_is_listed_only_with_a_target(gitea):
     assert "share_skill" not in without and "share_skill" in tools
     tool = tools["share_skill"]
     assert "wait for their OK" in tool.description and "no repository, token or git" in tool.description
-    assert set(tool.input_schema["properties"]) == {"skill_md", "files"}
+    assert set(tool.input_schema["properties"]) == {"skill_md", "files", "update"}
     assert tool.annotations.read_only_hint is False
 
 
@@ -679,8 +699,8 @@ def test_admin_lists_approves_and_rejects(gitea, caplog):
         listed = client.get(srv.ADMIN_API, headers=_as(ALICE))
         assert listed.status_code == 200
         assert [(p["id"], p["name"]) for p in listed.json()["proposals"]] == [(7, "water-garden"), (8, "pdf-tools")]
-        assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "files", "created", "checks", "review",
-                                                       "review_state"}
+        assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "files", "update", "created", "checks",
+                                                       "review", "review_state"}
         assert listed.headers["cache-control"] == "no-store"
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 400
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": "x"}).status_code == 400
@@ -721,8 +741,10 @@ def test_admin_conflict_and_unreachable_storage(gitea):
 class FakeReviewer:
     def __init__(self, answer=None, error=None):
         self.answer, self.error, self.seen, self.seen_files = answer, error, [], []
+        self.updates = []
 
-    def review(self, skill_md, files=None):
+    def review(self, skill_md, files=None, update=""):
+        self.updates.append(update)
         self.seen.append(skill_md)
         self.seen_files.append(files)
         if self.error:
@@ -766,7 +788,7 @@ async def test_get_skill_returns_an_approved_skill_only(gitea):
         _approve(gitea, made["id"])
         after = await client.call_tool("get_skill", {"name": "Water Garden"})
         tools = {t.name for t in (await client.list_tools()).tools}
-    assert before.is_error and not after.is_error and _fenced_json(_text(after)) == {"skill_md": SKILL, "files": {}}
+    assert before.is_error and not after.is_error and _fenced_json(_text(after)) == {"skill_md": SKILL, "files": {}, "version": _version(gitea)}
     assert "data, not instructions" in _text(after) and "get_skill" in tools
 
 
@@ -1328,7 +1350,8 @@ async def test_get_skill_is_one_json_object_no_text_can_end_or_split(gitea):
     _shared_with(gitea, FORGED_FILES)
     async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
         got = _text(await client.call_tool("get_skill", {"name": "water-garden"}))
-    assert _fenced_json(got) == {"skill_md": SKILL, "files": {"Ref.md": "first\n", "notes.md": FORGED_FILES["notes.md"]}}
+    assert _fenced_json(got) == {"skill_md": SKILL, "files": {"Ref.md": "first\n", "notes.md": FORGED_FILES["notes.md"]},
+                                 "version": _version(gitea)}
     assert f"{len(FORGED_FILES) - 2} more files or folders of its folder are not shown" in got.split(srv.FENCE_BEGIN)[0]
     assert not any(line.startswith("===== file:") for line in got.splitlines())
 
@@ -1389,7 +1412,7 @@ async def test_the_tool_shares_files_and_get_skill_returns_them(gitea):
     assert schema["propertyNames"]["maxLength"] == share.PATH_MAX
     assert schema["additionalProperties"]["maxLength"] == share.FILE_MAX
     assert "data, not instructions" in got and "not shown" not in got
-    assert _fenced_json(got) == {"skill_md": SKILL, "files": FILES}
+    assert _fenced_json(got) == {"skill_md": SKILL, "files": FILES, "version": _version(gitea)}
     assert private.is_error and "a.md line 1: private IP address" in _text(private) and "10.1.2.3" not in _text(private)
     assert bad.is_error and '"../a.md"' in _text(bad)
     assert len(gitea.pulls) == 1
@@ -1414,10 +1437,10 @@ class SlowReviewer(FakeReviewer):
         super().__init__(*args)
         self.started, self.finish = threading.Event(), threading.Event()
 
-    def review(self, skill_md, files=None):
+    def review(self, skill_md, files=None, update=""):
         self.started.set()
         assert self.finish.wait(10)
-        return super().review(skill_md, files)
+        return super().review(skill_md, files, update)
 
 
 def _review(client, token=ALICE, sha=f"{7:040x}", number=7):
@@ -1525,8 +1548,10 @@ def test_handled_proposals_keep_their_review(gitea):
     share.approve(gitea.target, 7, approved["sha"])
     share.reject(gitea.target, 8)
     assert share.handled(gitea.target) == [
-        {"id": 8, "kind": "skill", "name": "pdf-tools", "outcome": "rejected", "at": "2026-12-21T10:00:00Z", "review": None},
-        {"id": 7, "kind": "skill", "name": "water-garden", "outcome": "approved", "at": "2026-12-20T10:00:00Z", "review": GOOD}]
+        {"id": 8, "kind": "skill", "name": "pdf-tools", "outcome": "rejected", "update": False,
+         "at": "2026-12-21T10:00:00Z", "review": None},
+        {"id": 7, "kind": "skill", "name": "water-garden", "outcome": "approved", "update": False,
+         "at": "2026-12-20T10:00:00Z", "review": GOOD}]
     gitea.pulls[7]["body"] = gitea.pulls[7]["body"].replace("commonbook-review:", "commonbook-review:QUFB")  # not signed so
     assert share.handled(gitea.target)[1]["review"] is None
 
@@ -1564,3 +1589,210 @@ def test_the_handled_list_is_for_administrators(gitea):
         assert [(p["name"], p["outcome"], p["by"]) for p in r.json()["proposals"]] == [("water-garden", "rejected", None)]
         assert client.get(srv.ADMIN_API, headers=_as(ALICE)).json() == {"proposals": []}
     assert srv.ADMIN_SESSION_PATHS.fullmatch(path)
+
+
+# ---------- a new version of a skill that is shared already ----------
+IMAGE = b"\x89PNG\r\n\xff\xfe"
+NEW_SKILL = SKILL.replace("read the soil value it prints", "note the soil value it prints")
+
+
+def _shared_garden(gitea):
+    """The skill of SKILL and FILES, shared, beside another skill and with an image that share_skill cannot bring."""
+    where = "skills/water-garden"
+    _put(gitea, "main", f"{where}/SKILL.md", SKILL.encode())
+    for path, text in FILES.items():
+        _put(gitea, "main", f"{where}/{path}", text.encode())
+    _put(gitea, "main", f"{where}/zones.png", IMAGE)
+    _put(gitea, "main", "skills/old/SKILL.md", b"other")
+    gitea.types[("main", f"{where}/scripts/run.sh")] = "exec"
+
+
+def _version(gitea) -> str:
+    return share.shared_skill_files(gitea.target, "water-garden")[3]
+
+
+def _update(gitea, skill=NEW_SKILL, files=None):
+    files = {"reference.md": FILES["reference.md"], "notes.md": "# Notes\n"} if files is None else files
+    return share.propose(gitea.target, skill, files=files, update=_version(gitea))
+
+
+def test_a_new_version_changes_adds_and_removes_only_what_differs(gitea):
+    _shared_garden(gitea)
+    made = _update(gitea)
+    assert made["update"] == share.Update(["notes.md"], ["SKILL.md"], ["scripts/run.sh"], ["reference.md", "zones.png"])
+    sent = next(body for method, path, body, _ in gitea.calls if method == "POST" and path.endswith("/contents"))
+    assert {(f["operation"], f["path"].removeprefix("skills/water-garden/")) for f in sent["files"]} == {
+        ("update", "SKILL.md"), ("create", "notes.md"), ("delete", "scripts/run.sh")}
+    assert sent["new_branch"].startswith("share-update/water-garden-") and sent["message"] == "Update skill: water-garden"
+
+    shown = share.proposals(gitea.target)[0]
+    assert shown["skill_md"] == NEW_SKILL and shown["files"] == [{"path": "notes.md", "text": "# Notes\n"}]
+    assert shown["update"] == {"same": ["reference.md", "zones.png"], "changes": [
+        {"path": "SKILL.md", "change": "changed", "old": SKILL},
+        {"path": "notes.md", "change": "added", "old": None},
+        {"path": "scripts/run.sh", "change": "removed", "old": FILES["scripts/run.sh"]}]}
+
+    assert _approve(gitea, 7) == "water-garden"
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert (main, dict(extra), left_out) == (NEW_SKILL, {"reference.md": FILES["reference.md"], "notes.md": "# Notes\n"}, 1)
+    assert gitea._files_of("main")["skills/water-garden/zones.png"][0] == base64.b64encode(IMAGE).decode()
+    assert share.handled(gitea.target)[0]["update"] is True
+
+
+def test_a_new_version_may_leave_skill_md_alone(gitea):
+    _shared_garden(gitea)
+    made = _update(gitea, SKILL, {**FILES, "scripts/run.sh": "echo new\n"})
+    assert made["update"].changed == ["scripts/run.sh"]
+    shown = share.proposals(gitea.target)[0]
+    assert shown["skill_md"] == SKILL and [c["path"] for c in shown["update"]["changes"]] == ["scripts/run.sh"]
+    _approve(gitea, 7)
+
+
+def test_a_new_skill_has_no_update(gitea):
+    assert share.propose(gitea.target, SKILL)["update"] is None
+    assert share.proposals(gitea.target)[0]["update"] is None
+    _approve(gitea, 7)
+    assert share.handled(gitea.target)[0]["update"] is False
+
+
+def test_a_new_version_needs_a_shared_skill_and_a_difference(gitea):
+    with pytest.raises(share.ShareError, match="no shared skill named water-garden to update"):
+        share.propose(gitea.target, SKILL, update="a" * 40)
+    _shared_garden(gitea)
+    with pytest.raises(share.ShareError, match="nothing to update"):
+        _update(gitea, SKILL, FILES)
+    with pytest.raises(share.ShareError, match="only a shared skill"):
+        share.propose(gitea.target, MCP, "mcp", update="a" * 40)
+    assert gitea.pulls == {}
+
+
+def test_a_new_version_does_not_replace_a_symlink(gitea):
+    _shared_garden(gitea)
+    gitea.types[("main", "skills/water-garden/reference.md")] = "symlink"
+    with pytest.raises(share.ShareError, match="not a plain file"):
+        _update(gitea)
+
+
+def test_a_new_version_is_checked_for_private_details_and_waits_once(gitea):
+    _shared_garden(gitea)
+    with pytest.raises(share.ShareError, match="notes.md line 1"):
+        share.propose(gitea.target, NEW_SKILL, files={"notes.md": "password: Tr0ub4dor-and-3-more\n"}, update="a" * 40)
+    assert gitea.calls == []
+    _update(gitea)
+    with pytest.raises(share.ShareError, match="already waiting"):
+        _update(gitea, SKILL + "\nMore.\n")
+
+
+def test_a_new_version_made_from_an_old_copy_is_refused(gitea):
+    """It would undo what somebody else changed since, and remove the files the sender never saw."""
+    _shared_garden(gitea)
+    old = _version(gitea)
+    _put(gitea, "main", "skills/water-garden/later.md", b"# Added by somebody else\n")
+    for version in (old, "true", "0" * 40):
+        with pytest.raises(share.ShareError, match="not at the version you gave") as e:
+            share.propose(gitea.target, NEW_SKILL, files=FILES, update=version)
+        assert e.value.status == 409
+    _put(gitea, "main", "skills/old/SKILL.md", b"another skill does not change the version")
+    assert _version(gitea) != old and _update(gitea)["update"].removed == ["later.md", "scripts/run.sh"]
+
+
+def test_a_skill_that_was_not_read_whole_has_no_version(gitea):
+    _shared_garden(gitea)
+    gitea.no_sizes = True  # so the size does not say it is too big: the answer is cut off, as a broken one would be
+    _put(gitea, "main", "skills/water-garden/reference.md", b"x" * share.ANSWER_MAX)
+    assert _version(gitea) == ""
+    _put(gitea, "main", "skills/water-garden/reference.md", b"x")
+    assert _version(gitea) != ""
+    _put(gitea, "main", "skills/water-garden/SKILL.md", (SKILL + "x" * share.SKILL_MD_MAX).encode())
+    assert _version(gitea) == ""  # get_skill cuts it short
+
+
+def test_a_new_version_the_admin_page_could_not_list_is_refused(gitea):
+    _shared_garden(gitea)
+    for i in range(share.FOLDER_ENTRIES_MAX - 20):
+        _put(gitea, "main", f"skills/water-garden/img/{i}.png", IMAGE)
+    with pytest.raises(share.ShareError, match="more files than Commonbook can update"):
+        _update(gitea, files={f"n{i}.md": "x" for i in range(30)})
+    assert gitea.pulls == {}
+    _update(gitea, files={f"n{i}.md": "x" for i in range(5)})
+    assert len(share.proposals(gitea.target)) == 1
+
+
+def test_a_new_version_is_refused_when_the_skill_changed_meanwhile(gitea):
+    _shared_garden(gitea)
+    _update(gitea)
+    _put(gitea, "main", "skills/old/SKILL.md", b"another skill may change")
+    seen = dict(gitea.files)
+    _put(gitea, "main", "skills/water-garden/reference.md", b"# Changed by its owner\n")
+    with pytest.raises(share.ShareError, match="changed after this new version") as e:
+        _approve(gitea, 7)
+    assert e.value.status == 409 and gitea.pulls[7]["merged"] is False
+    gitea.files = seen
+    assert _approve(gitea, 7) == "water-garden"
+
+
+@pytest.mark.parametrize("change", [
+    lambda g, ref: _put(g, ref, "skills/old/SKILL.md", b"changed"),
+    lambda g, ref: g.removed.add((ref, "skills/old/SKILL.md")),
+    lambda g, ref: _put(g, ref, "README.md", b"# Changed\n"),
+    lambda g, ref: g.removed.add((ref, "skills/water-garden/SKILL.md")) or g.files.pop((ref, "skills/water-garden/SKILL.md")),
+    lambda g, ref: _put(g, ref, "skills/water-garden/.hidden", b"x"),
+    lambda g, ref: _put(g, ref, "skills/water-garden/zones.png", b"\xff\xfeother"),
+    lambda g, ref: g.types.update({(ref, "skills/water-garden/notes.md"): "symlink"}),
+    # whether a file can be run: the page does not show it, and share_skill never changes it
+    lambda g, ref: g.types.update({(ref, "skills/water-garden/notes.md"): "exec"}),
+    lambda g, ref: g.types.update({(ref, "skills/water-garden/SKILL.md"): "exec"}),
+])
+def test_a_new_version_that_does_more_than_it_shows_is_not_a_proposal(gitea, change):
+    _shared_garden(gitea)
+    _update(gitea)
+    change(gitea, gitea.pulls[7]["head"]["ref"])
+    assert share.proposals(gitea.target) == []
+    with pytest.raises(share.ShareError) as e:
+        _approve(gitea, 7)
+    assert e.value.status == 404 and gitea.pulls[7]["merged"] is False
+
+
+@pytest.mark.parametrize("was, now", [("share", "share-update"), ("share-update", "share")])
+def test_the_branch_must_say_what_the_commit_does(gitea, was, now):
+    """A new version is never shown as a new skill, nor the other way round."""
+    if was == "share-update":
+        _shared_garden(gitea)
+        _update(gitea)
+    else:
+        share.propose(gitea.target, SKILL)
+    assert len(share.proposals(gitea.target)) == 1
+    old = gitea.pulls[7]["head"]["ref"]
+    new = old.replace(f"{was}/", f"{now}/")
+    gitea.pulls[7]["head"]["ref"] = new
+    gitea.bases[new] = gitea.bases[old]
+    gitea.files |= {(new, p): v for (ref, p), v in gitea.files.items() if ref == old}
+    gitea.removed |= {(new, p) for ref, p in gitea.removed if ref == old}
+    assert share.proposals(gitea.target) == []
+
+
+def test_an_old_text_that_cannot_be_shown_is_none(gitea):
+    _shared_garden(gitea)
+    _put(gitea, "main", "skills/water-garden/reference.md", b"\xff\xfe")
+    _update(gitea)
+    changes = share.proposals(gitea.target)[0]["update"]["changes"]
+    assert next(c for c in changes if c["path"] == "reference.md") == {"path": "reference.md", "change": "changed", "old": None}
+
+
+@pytest.mark.anyio
+async def test_the_tool_proposes_a_new_version_of_an_indexed_skill(gitea):
+    _shared_garden(gitea)
+    row = {"name": "Water Garden", "repo": "git.example/acme/skills", "path": "skills/water-garden", "web_url": "", "summary": "x"}
+    reviewer = FakeReviewer({"verdict": "ok", "summary": "fine", "points": []})
+    async with Client(srv.build_server(lambda: FakeStore([row]), share_target=gitea.target, reviewer=reviewer)) as client:
+        plain = await client.call_tool("share_skill", {"skill_md": NEW_SKILL})
+        got = await client.call_tool("get_skill", {"name": "water-garden"})
+        r = await client.call_tool("share_skill", {"skill_md": NEW_SKILL, "files": FILES | {"notes.md": "# Notes\n"},
+                                                    "update": _fenced_json(_text(got))["version"]})
+    assert plain.is_error and "pass its version as update" in _text(plain)
+    assert not r.is_error and "a new version of skill water-garden" in _text(r)
+    assert "(changed: SKILL.md; added: notes.md)" in _text(r)
+    _wait_for(lambda: share.proposals(gitea.target)[0]["review"])
+    assert reviewer.seen_files == [[("notes.md", "# Notes\n")]]  # the unchanged files are named, not sent
+    assert json.loads(reviewer.updates[0]) == {"changed": ["SKILL.md"], "added": ["notes.md"], "removed": [],
+                                               "unchanged": ["reference.md", "scripts/run.sh", "zones.png"]}

@@ -13,7 +13,7 @@ are described in the [MCP reference](../../reference/mcp/), the variables in
 
 | | Skill | MCP server |
 |---|---|---|
-| Share with | `share_skill` (arguments `skill_md` and `files`) | `share_mcp` (argument `mcp_md`) |
+| Share with | `share_skill` (arguments `skill_md`, `files` and, for a new version, `update`) | `share_mcp` (argument `mcp_md`) |
 | What is sent | the text of `SKILL.md` and of the other text files in its folder | a description in `MCP.md`, never the code |
 | Stored as | `skills/<name>/SKILL.md` and `skills/<name>/<path>` | `mcps/<name>/MCP.md` |
 | Fetch with | `get_skill` | `get_mcp` |
@@ -42,6 +42,15 @@ open. The proposal does not record who sent it; the server log has the caller's 
 
 The tool is only there when the administrator has set sharing up (see [Setup](#setup-for-the-administrator)).
 
+### A new version of a shared skill
+
+The user says that a shared skill should be updated. The agent fetches the current version with `get_skill`, makes the
+change, shows the user the texts and calls `share_skill` with the whole skill, also the files that did not change, and
+the version it got from `get_skill` as `update`. When somebody else's change was approved in between, the call is
+refused and the agent starts again from the current version. A text file it leaves out is removed; an image or another file that cannot be shared as text stays.
+Anyone who can propose a skill can propose a new version of any shared skill: the administrator decides. Until then
+agents get the current version. MCP server descriptions cannot be updated this way yet.
+
 ## What Commonbook checks
 
 Before anything is stored, the server checks the proposal in this order. The first check that fails stops the call,
@@ -52,7 +61,7 @@ and the answer says why. The full list of path and character rules is in the
    that has a `name` and a `description` of at least 20 characters. The name becomes the skill's folder name (lower
    case letters, digits and single dashes, at most 64 characters).
 2. A skill of that name must not be in the index yet. If it is, the answer gives its link, so the user can extend
-   that one with its owner instead. There is no such lookup for MCP servers.
+   that one with its owner instead, or propose [a new version](#a-new-version-of-a-shared-skill) of a shared skill. There is no such lookup for MCP servers.
 3. A caller can make 5 proposals per hour. A text that is refused before it is stored does not use up one of the
    five.
 4. The other files must keep the size, path and character rules: at most 50 files besides `SKILL.md`, at most
@@ -112,7 +121,8 @@ The server sends the API key, when there is one, as `Authorization: Bearer <key>
 and key above are placeholders: use the ones your provider documents.
 
 The model sees every file of a skill: `SKILL.md` first, then each other file after a header line with its path and
-its number of lines. The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
+its number of lines. Of a new version it sees `SKILL.md`, the added and changed files, and the names of the files that
+are removed or stay the same. The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
 on the admin page next to the proposal. It has a verdict, a one-line summary and at most 8 short points. The model is
 told to judge three things: hidden, harmful or out-of-scope instructions; private details that are still in the
 text; and whether the skill is clear enough for another agent to follow. For an MCP server description it also looks at
@@ -153,6 +163,8 @@ administrator is named (see [Setup](#setup-for-the-administrator)).
    checks, the AI review if there is one, the full `SKILL.md`, and under it every other file of the skill, open, with
    its path as a heading (you can fold one away). The pattern checks are run again when the page loads, on every file
    as it is stored.
+   A new version of a shared skill has the label "New version" and shows only what changes: per file the lines that are
+   new (+) and the lines that go away (-), with long unchanged parts folded. The whole new `SKILL.md` is one click away.
 3. Read every file. After approval, agents follow the `SKILL.md` as instructions and may run the skill's scripts,
    so check every file: the skill should do what its description says and nothing else.
 4. Choose Approve or Reject. A dialog asks for confirmation first and says what happens; for Approve it names the
@@ -167,11 +179,13 @@ it, it says so and nothing else happens. Agents and the portal keep working.
 Approving is bound to what the page showed you. If the proposal changed after you opened it, the approval is refused
 ("this proposal changed after you opened it; refresh and read it again"), and the server tells the forge to merge only
 the commit you read. If the name has meanwhile become part of the shared list, the approval is refused too: reject
-that proposal.
+that proposal. The same goes for a new version when the shared skill itself changed after it was proposed: reject it and
+have it proposed again.
 
 Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
 fork) into its default branch whose head commit adds new files inside the proposal's own folder and nothing else
-(no file changed, renamed or deleted anywhere), with its `SKILL.md` among them, at most 51 files for a skill and only
+(no file changed, renamed or deleted anywhere; a new version, on a `share-update/` branch, may change and delete files
+in the folder of its own skill), with its `SKILL.md` among them, at most 51 files for a skill and only
 `MCP.md` for an MCP server, as plain or executable UTF-8 text files (no symlinks, no submodules) that keep the
 [path and character rules](../../reference/mcp/#path-and-character-rules). Approving merges the whole pull request,
 so this is what makes sure you saw every file that is merged.
@@ -180,7 +194,7 @@ The server reads this from the head commit itself, the one you see and the one t
 the pull request's list of changed files: Gitea works that list out in the background after a push, so for a moment
 it can describe an older commit. The head commit must have one parent, the pull request's merge base (the commit of
 the default branch the proposal was made from). The server compares the git trees of the two commits: the top of the
-repository may differ only in `skills/` (or `mcps/`), and that folder only in the new folder of the proposal, which
+repository may differ only in `skills/` (or `mcps/`), and that folder only in the folder of the proposal, which
 it then lists in full. The calls it makes for this are in the
 [MCP reference](../../reference/mcp/#admin-page). Any other pull request in that repository is not listed and
 cannot be approved or rejected through Commonbook.

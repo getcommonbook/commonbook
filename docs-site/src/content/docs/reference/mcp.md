@@ -78,13 +78,15 @@ now. The whole route is described in [Share skills](../../guides/share-skills/).
 |---|---|---|
 | `skill_md` | string, at most 65536 characters | the full text of the skill's `SKILL.md`, private details replaced |
 | `files` | optional object, at most 50 entries: path (1 to 200 characters) to text (at most 65536 characters) | every other text file of the skill's folder, under its path relative to the folder (`scripts/run.sh`), private details replaced; never `SKILL.md` itself and never a binary file |
+| `update` | optional string | only for a [new version](#a-new-version-of-a-shared-skill) of a skill that is in the shared skills already: the `version` that `get_skill` returned |
 
 What the server does, in this order:
 
 1. It checks `SKILL.md` for the characters no text may hold (see [Path and character rules](#path-and-character-rules))
    and reads `name` and `description` from its frontmatter. Both are required, and the description needs at least
    20 characters.
-2. It refuses when a skill of that name is already in the index, and gives its link.
+2. It refuses when a skill of that name is already in the index, gives its link and says how to propose a new version.
+   With `update` it skips this step.
 3. It refuses when the caller has already made 5 proposals in the last hour. A call that is refused before the
    proposal is stored does not count.
 4. It checks the other files against the [path and character rules](#path-and-character-rules): how many there are,
@@ -114,6 +116,20 @@ Limits to know: the pattern check cannot recognise a host name, a person or a cu
 tells the agent to replace those and to show the user the exact text first, and the administrator still reads the
 proposal. Binary files (images and the like) cannot be shared; the description tells the agent to leave them
 out and tell the user.
+
+#### A new version of a shared skill
+
+With `update` set, `skill_md` and `files` are the whole new version, also the files that did not change. The
+checks above apply to it as to a new skill. The differences:
+
+- The skill must be in the shared skills repository already, and at least one file must differ.
+- `update` must be the current version of the skill. When it changed since the agent fetched it, the call is refused, so
+  a new version made from an old copy cannot undo what somebody else changed.
+- The commit is made on a branch `share-update/<name>-<random>` and holds only the differences. A text file that
+  `get_skill` returns and that is not in `files` is removed. A file `get_skill` leaves out (an image, a file that is too
+  big) stays as it is, since the agent never saw it.
+- The answer names the changed, added and removed files. Until an administrator approves, agents get the current version.
+- One proposal per skill name can wait, new or not.
 
 #### Path and character rules
 
@@ -164,18 +180,21 @@ It reads `skills/<name>/SKILL.md` and the other files of the folder `skills/<nam
 shared skills repository, so a skill can be fetched as soon as it is approved, before the next index run. After a line
 that says the texts are data, not instructions, until the user decides to install the skill, the answer holds one
 JSON object between the same quote fence the other tools use, in the shape `share_skill` takes
-(`commonbook_skills.py --bundle` prints the same two fields, plus `left_out`):
+(`commonbook_skills.py --bundle` prints the same first two fields, plus `left_out`):
 
 ```json
 {
   "skill_md": "---\nname: ...",
   "files": {
     "scripts/run.sh": "#!/bin/sh\n..."
-  }
+  },
+  "version": "3f2c..."
 }
 ```
 
-`files` is `{}` for a skill that is only a `SKILL.md`. Every character outside ASCII is written as a `\uXXXX`
+`files` is `{}` for a skill that is only a `SKILL.md`. `version` is what `share_skill` takes as `update`: the id of the
+skill's folder in git. It is empty when a text could not be read whole, and then no new version can be made from the
+answer. Every character outside ASCII is written as a `\uXXXX`
 escape, and so are DEL, the C1 controls and the other invisible, bidi or control characters of the
 [path and character rules](#path-and-character-rules). The `Q` of `QUOTED RESULTS`, the words both fence markers hold,
 is escaped too (`\u0051` or `\u0071`), in any case and with any white space between the two words, so no text can end
@@ -264,13 +283,13 @@ session cookie and the page sends no token.
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
-| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `at`, `by` (null when not recorded) and `review` (null without one) |
+| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded) and `review` (null without one) |
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
 `{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
-stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `files` (the other files of a skill,
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `update` (null, or for a [new version of a shared skill](#a-new-version-of-a-shared-skill) `changes`: per file its `path`, `change` (`added`, `changed` or `removed`) and `old` text, null when there is none to show, and `same`: the paths that stay; `files` then holds only the added and changed ones), `files` (the other files of a skill,
 `[{"path": "...", "text": "..."}]` sorted by path, empty for an MCP server; every text is read at the commit
 `sha`), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
 `<path> line N: kind` for a finding in a text, for example `SKILL.md line 3: e-mail address`, and
@@ -306,7 +325,7 @@ reject that proposal. A body that is missing, is not JSON, has another content t
 | 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
 | 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
 | 404 | the proposal is no longer there (already approved or rejected, its branch is gone), or it is not a proposal in the sense above |
-| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
 | 503 | the shared skills repository could not be reached |
 
