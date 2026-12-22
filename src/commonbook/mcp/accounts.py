@@ -377,8 +377,9 @@ def check_name(name: object, env_tokens: Mapping[str, str]) -> str:
 
 
 def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str, str] | JSONResponse],
-               json_body: Callable[[Request, int], Awaitable[tuple[object, Response | None]]], session_key: str) -> None:
-    """The admin API for tokens, people, administrators and the audit, under /admin/api. `caller` is the admin
+               json_body: Callable[[Request, int], Awaitable[tuple[object, Response | None]]], session_key: str) -> Callable[[Request], Actor | JSONResponse]:
+    """The admin API for tokens, people, administrators and the audit, under /admin/api. Returns its check of who
+    asks (the Actor, or the refusal), for the page's other routes. `caller` is the admin
     page's own check (an administrator's bearer token, or an administrator's session with the page's Origin and a JSON
     Content-Type on a change); `json_body` reads a capped JSON body; `session_key` is where AdminSessions put the
     session in the scope."""
@@ -612,3 +613,5 @@ def add_routes(server, accounts: Accounts, caller: Callable[[Request], tuple[str
             _failed("could not read the audit", e)
             return _refuse(UNAVAILABLE, 503)
         return JSONResponse({"entries": entries}, headers=NO_STORE)
+
+    return actor_of

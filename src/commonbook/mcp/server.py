@@ -118,7 +118,7 @@ from ..sources import share
 from . import accounts as accounts_mod
 from . import confirmations as confirmations_mod
 from . import oidc as oidc_mod
-from .admin_page import PAGE as ADMIN_PAGE
+from .admin_page import page as admin_page_html
 
 log = logging.getLogger("commonbook.mcp")
 
@@ -135,7 +135,7 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
 ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/[0-9]+/(?:approve|reject))?|" + accounts_mod.SESSION_PATHS
-                                 + "|" + confirmations_mod.SESSION_PATHS)
+                                 + "|" + confirmations_mod.SESSION_PATHS + "|" + review_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
 NOT_ADMIN_TOKEN = "this token is not an administrator"
@@ -627,6 +627,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     similar_floor = skill_similar_min_sim()
     admins = admin_names() if admins is None else admins
     reviewer = review_mod.load_reviewer() if reviewer is _FROM_ENV else reviewer
+    # What an administrator chose on the admin page, for when the environment names no reviewer.
+    review_settings = (review_mod.ReviewSettings(accounts.store, share_target.token, reviewer)  # type: ignore[arg-type]
+                       if accounts is not None and isinstance(share_target, share.Target) else None)
     login = load_login() if oidc is _FROM_ENV else oidc
     if login is not None and not isinstance(login, oidc_mod.OidcLogin):
         raise TypeError(f"oidc must be an oidc.OidcLogin or None, not {type(login).__name__}")
@@ -641,9 +644,12 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
     def review_proposal(number: int, skill_md: str, files: list[tuple[str, str]], sha: str) -> None:
         """Ask the AI reviewer about the SKILL.md (or MCP.md) and every extra file, and keep its answer with the
         proposal. Runs beside the call that proposed it; a failure leaves the proposal without a review, which the
-        admin page shows."""
+        admin page shows. Without a reviewer it does nothing."""
         try:
-            share.attach_review(share_target, number, reviewer.review(skill_md, files), sha)  # type: ignore[union-attr]
+            judge = reviewer if review_settings is None else review_settings.current()
+            if judge is None:
+                return
+            share.attach_review(share_target, number, judge.review(skill_md, files), sha)  # type: ignore[union-attr, attr-defined]
         except (review_mod.ReviewError, share.ShareError) as e:
             log.warning("skill share: no AI review for proposal %d: %s", number, e)
         except Exception:
@@ -722,7 +728,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 raise ToolError(str(e)) from e
             log.info("skill share: agent=%s result=proposed skill=%s files=%d", agent or "unknown", made["name"],
                      len(files or {}))
-            if reviewer is not None and made.get("id"):
+            if (reviewer is not None or review_settings is not None) and made.get("id"):
                 threading.Thread(target=review_proposal, args=(made["id"], skill_md, sorted((files or {}).items()),
                                                                made["sha"]), daemon=True).start()
             with_files = f" with {len(files)} more files" if files else ""
@@ -764,7 +770,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 log.info("mcp share: agent=%s result=refused", agent or "unknown")
                 raise ToolError(str(e)) from e
             log.info("mcp share: agent=%s result=proposed mcp=%s", agent or "unknown", made["name"])
-            if reviewer is not None and made.get("id"):
+            if (reviewer is not None or review_settings is not None) and made.get("id"):
                 threading.Thread(target=review_proposal, args=(made["id"], mcp_md, [], made["sha"]),
                                  daemon=True).start()
             return (f"Proposed: MCP server {made['name']} is waiting for approval in Commonbook.\n"
@@ -794,7 +800,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return await shared_text("skill", name, "a skill")
 
     if share_target is not None and (admins or login is not None):
-        page_headers = {"Content-Security-Policy": _csp(ADMIN_PAGE), "X-Content-Type-Options": "nosniff",
+        admin_html = (admin_page_html(portal_mod.admin_page_nav(), portal_mod.PREFIX) if portal_site is not None
+                      else admin_page_html())
+        page_headers = {"Content-Security-Policy": _csp(admin_html), "X-Content-Type-Options": "nosniff",
                         "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
         def admin_caller(request: Request) -> tuple[str, str] | JSONResponse:
@@ -841,7 +849,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         @server.custom_route(ADMIN_PATH, methods=["GET"], include_in_schema=False)
         async def admin_page(_: Request) -> Response:
-            return Response(ADMIN_PAGE, media_type="text/html; charset=utf-8", headers=page_headers)
+            return Response(admin_html, media_type="text/html; charset=utf-8", headers=page_headers)
 
         @server.custom_route(ADMIN_API, methods=["GET"], include_in_schema=False)
         async def admin_list(request: Request) -> JSONResponse:
@@ -871,7 +879,9 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return await admin_do(request, share.reject, request.path_params["number"])
 
         if accounts is not None:
-            accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)
+            actor_of = accounts_mod.add_routes(server, accounts, admin_caller, _json_body, ADMIN_SESSION_KEY)
+            if review_settings is not None:
+                review_mod.add_settings_routes(server, review_settings, actor_of, _json_body, accounts.issuer)
             if portal_site is not None:
                 _confirmation_routes(server, admin_caller, portal_site, accounts)
     if login is not None and (share_target is not None or site is not None):

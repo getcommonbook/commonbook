@@ -334,8 +334,8 @@ def test_the_portal_and_the_admin_page_count_the_same(tmp_path, idp, store, gite
 
 
 def test_the_portal_and_the_admin_page_link_to_each_other(tmp_path, idp, store, gitea):
-    """The portal's administrators' hub and confirmations page link to the admin page; the admin page's Portal link goes
-    to that hub and its confirmations section to the portal's confirmations page."""
+    """The portal's administrators' hub and confirmations page link to the admin page; the admin page carries the
+    portal's menu, with that hub as the current place, and its confirmations section links to the portal's page."""
     from commonbook.mcp.admin_page import PAGE
 
     client, _ = _client(tmp_path, idp, store, gitea)
@@ -345,6 +345,8 @@ def test_the_portal_and_the_admin_page_link_to_each_other(tmp_path, idp, store, 
         assert f'href="{portal_app.ADMIN_PAGE_PATH}"' in hub and f'href="{portal_app.CONFIRMATIONS_PATH}"' in hub
         page = client.get(portal_app.CONFIRMATIONS_PATH).text
         assert f'href="{portal_app.ADMIN_PAGE_PATH}#confirmations-view"' in page
+        served = client.get(srv.ADMIN_PATH)
+        assert f'<a href="{portal_app.ADMIN_PATH}" aria-current="true">' in served.text
+        assert served.headers["content-security-policy"] == srv._csp(served.text)  # the hashes are of this very page
     assert portal_app.ADMIN_PAGE_PATH == "/admin" and 'id="confirmations-view"' in PAGE
-    assert f'PORTAL_ADMIN = "{portal_app.ADMIN_PATH}"' in PAGE
     assert f'PORTAL_CONFIRMATIONS = "{portal_app.CONFIRMATIONS_PATH}"' in PAGE

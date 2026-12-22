@@ -99,15 +99,16 @@ indexed for this too.
 ## The optional AI review
 
 The administrator can connect an AI model that gives a first judgement of each proposal. It is optional and off
-unless `COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The review judges a skill or an MCP server
-description. The endpoint speaks one of two API shapes, chosen with `COMMONBOOK_REVIEW_API`:
+until an administrator [chooses a provider on the admin page](#5-optional-the-ai-review), or until
+`COMMONBOOK_REVIEW_URL` and `COMMONBOOK_REVIEW_MODEL` are set. The review judges a skill or an MCP server
+description. The endpoint speaks one of two API shapes, chosen on the admin page or with `COMMONBOOK_REVIEW_API`:
 
 | `COMMONBOOK_REVIEW_API` | The server posts to | Extra header | Example |
 |---|---|---|---|
 | `openai` (default) | `<base URL>/chat/completions` (OpenAI-compatible: OpenAI, many hosted services and local model servers) | none | `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
 | `anthropic` | `<base URL>/messages` (the Messages API) | `anthropic-version` | `COMMONBOOK_REVIEW_API=anthropic`, `COMMONBOOK_REVIEW_URL=https://llm.example/v1`, `COMMONBOOK_REVIEW_MODEL=<model>` |
 
-With `COMMONBOOK_REVIEW_KEY` set, the server sends it as `Authorization: Bearer <key>` in the `openai` shape and as `x-api-key` in the `anthropic` shape. The base URL, model
+The server sends the API key, when there is one, as `Authorization: Bearer <key>` in the `openai` shape and as `x-api-key` in the `anthropic` shape. The base URL, model
 and key above are placeholders: use the ones your provider documents.
 
 The model sees every file of a skill: `SKILL.md` first, then each other file after a header line with its path and
@@ -270,6 +271,25 @@ The storage repository must be one of the indexed sources in `repos.yaml` (see
 indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<name>/MCP.md` as an MCP server.
 
 ### 5. Optional: the AI review
+
+On the admin page, under **AI review**:
+
+1. Choose the provider: Anthropic, OpenAI, Z.ai, or **Another provider or your own server** with its base URL and API.
+2. Enter an API key from the provider's developer console. A chat or coding subscription is not an API key. Your own
+   server may need none.
+3. Enter the model's name. **List models** fills in the choices, when the provider has a list.
+4. **Save and test** saves it and lets the model judge a sample skill. **Test only** does not save.
+
+It works from the next proposal on, without a restart. **Turn off** ends the review and deletes the key. Both are in the
+[audit trail](#audit-trail), with the model's name. The full text of every new proposal goes to that provider, which
+may charge for it.
+
+The key is stored encrypted, with an encryption key derived from `COMMONBOOK_SHARE_TOKEN`, so a copy of the database
+alone does not reveal it. After you replace that token, enter the API key again. The key is never shown again and never
+logged, and it is only used with the address and API it was saved for: with another address you enter a key again.
+A plain `http` address, for example a model server on your own network, needs `COMMONBOOK_REVIEW_ALLOW_HTTP=true`.
+
+Or set it in the environment. That always wins: the admin page then shows it read-only.
 
 | Variable | Meaning |
 |---|---|
@@ -461,7 +481,7 @@ when someone leaves. These rules keep the installation safe:
   themselves or remove their own record, whatever made them an administrator (group, e-mail address or role). So
   nobody can give themselves a role that outlasts their group, and nobody locks themselves out. Another administrator
   can make the change. A token administrator has no person record, so this rule does not touch them.
-- **Everything is audited.** Each token made or revoked, role given or taken away and person removed is written to
+- **Everything is audited.** Each token made or revoked, role given or taken away, person removed and change of the AI review is written to
   the audit trail with who did it, what and to whom, in the same database transaction as the change.
 
 The section **Administrators and why** lists the administrator tokens, groups and e-mail addresses from the
@@ -489,8 +509,8 @@ confirmed its current version, only an older version, and not the current versio
 no names until you ask: choose a guideline and a group (for example the people who have not confirmed the current
 version) and **Show names**. **Download as CSV** saves that list as a file. Each list of names and each download is
 written to the server log with who asked. The numbers are the same as on the portal's
-[confirmations page](../portal/#guidelines-and-confirmations) (the same code counts both), which the section links to;
-**Portal administration** at the top goes to the portal's administrators' page.
+[confirmations page](../portal/#guidelines-and-confirmations) (the same code counts both), which the section links to. The
+portal's menu stays at the top of the admin page, and both use the same light or dark choice.
 
 Commonbook only knows people who signed in at least once. Someone who never signed in is unknown here and is not
 counted; the section says how many people Commonbook knows. To check against everyone in your organisation, compare

@@ -43,6 +43,9 @@ class FakeLLM:
             def log_message(self, *args):  # quiet
                 pass
 
+            def do_GET(self):
+                self.do_POST()
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
@@ -567,3 +570,276 @@ def test_an_mcp_description_goes_through_the_same_review(llm):
     fake = llm(lambda body: answering(json.dumps(reject)))
     assert fake.reviewer().review(mcp)["verdict"] == "reject"
     assert mcp in fake.calls[0]["body"]["messages"][1]["content"]
+
+
+# --- the reviewer chosen on the admin page ---------------------------------------------------------------------------
+SETTINGS_KEY = "sk-admin-typed-this-0123456789"
+
+
+class SettingsStoreMixin:
+    """What db.store.Store does for the AI review, in memory."""
+    row: dict | None = None
+
+    def review_settings(self):
+        self._up()
+        return self.row
+
+    def set_review_settings(self, provider, api, base_url, model, key_box, actor):
+        self._up()
+        self.row = {"provider": provider, "api": api, "base_url": base_url, "model": model, "key_box": key_box,
+                    "updated_at": "2026-12-22T10:00:00+00:00", "updated_by": "token alice"}
+        self._audit("review_set", self._actor(actor), target_token=model)
+
+    def update_review_model(self, provider, api, base_url, model, actor):
+        self._up()
+        if self.row is None or not self.row["key_box"] or (self.row["base_url"], self.row["api"]) != (base_url, api):
+            return False
+        self.row = self.row | {"provider": provider, "model": model}
+        self._audit("review_set", self._actor(actor), target_token=model)
+        return True
+
+    def clear_review_settings(self, actor):
+        self._up()
+        had, self.row = self.row, None
+        if had:
+            self._audit("review_off", self._actor(actor), target_token=had["model"])
+        return had is not None
+
+
+@pytest.fixture
+def admin(monkeypatch):
+    """(client, store, gitea) of a server whose administrator is the token alice; plain http allowed for the fake."""
+    from starlette.testclient import TestClient
+    from test_accounts import ALICE, BOB, FakeAccountStore
+    from test_share import FakeGitea
+
+    from commonbook.mcp import accounts as acc
+    from commonbook.mcp import server as srv
+
+    class Store(SettingsStoreMixin, FakeAccountStore):
+        pass
+
+    monkeypatch.setenv(review.ALLOW_HTTP_ENV, "true")
+    store, gitea = Store(), FakeGitea()
+    tokens = srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}, bob:{srv.hash_token(BOB)}")
+    accounts = acc.Accounts(lambda: store, srv.token_sources(None, tokens), frozenset({"alice"}))
+
+    def make(from_env=None):
+        server = srv.build_server(lambda: store, share_target=gitea.target, admins=frozenset({"alice"}),
+                                  reviewer=from_env, oidc=None, accounts=accounts, portal=None)
+        client = TestClient(srv.http_app(server, "0.0.0.0", tokens, accounts=accounts), base_url="http://cb.example",
+                            headers={"Authorization": f"Bearer {ALICE}"})
+        return client, store, gitea
+    yield make
+    gitea.close()
+
+
+def _form(fake=None, **changes) -> dict:
+    url = f"http://127.0.0.1:{fake.server.server_port}/v1" if fake else ""
+    return {"provider": "custom", "api": "openai", "base_url": url, "model": "judge-1", "key": SETTINGS_KEY} | changes
+
+
+def test_an_administrator_connects_a_provider_and_the_key_never_comes_back(admin, llm, caplog):
+    client, store, _ = admin()
+    fake = llm()
+    with client, caplog.at_level("INFO"):
+        first = client.get(review.SETTINGS_PATH).json()
+        assert first["source"] == "off" and first["settings"] is None
+        assert [p["id"] for p in first["providers"]] == ["anthropic", "openai", "zai"]
+        assert client.post(review.SETTINGS_PATH, json=_form(fake)).json() == {"ok": True}
+        shown = client.get(review.SETTINGS_PATH)
+        assert shown.json()["source"] == "commonbook" and shown.json()["settings"]["key"] == "saved"
+        assert shown.json()["settings"]["model"] == "judge-1" and shown.headers["cache-control"] == "no-store"
+        # the saved settings work, with the key as typed
+        assert client.post(review.SETTINGS_PATH + "/test", json={}).json() == {"ok": True, "verdict": "ok"}
+        assert fake.calls[-1]["auth"] == f"Bearer {SETTINGS_KEY}"
+        # an empty key keeps the saved one for the same address
+        assert client.post(review.SETTINGS_PATH, json=_form(fake, model="judge-2", key="")).status_code == 200
+        client.post(review.SETTINGS_PATH + "/test", json={})
+        assert fake.calls[-1]["auth"] == f"Bearer {SETTINGS_KEY}" and fake.calls[-1]["body"]["model"] == "judge-2"
+        assert client.post(review.SETTINGS_PATH + "/off", json={}).json() == {"ok": True, "changed": True}
+        assert client.get(review.SETTINGS_PATH).json()["source"] == "off" and store.row is None
+        assert client.post(review.SETTINGS_PATH + "/test", json={}).status_code == 400  # off: nothing to test
+    everything = shown.text + caplog.text + repr(store.entries)
+    assert SETTINGS_KEY not in everything
+    assert [e["action"] for e in store.entries] == ["review_set", "review_set", "review_off"]
+
+
+def test_the_key_is_stored_sealed_and_another_share_token_cannot_open_it(admin, llm):
+    client, store, _ = admin()
+    with client:
+        client.post(review.SETTINGS_PATH, json=_form(llm()))
+    assert SETTINGS_KEY.encode() not in store.row["key_box"]
+    other = review.ReviewSettings(lambda: store, "another-share-token", allow_http=True)
+    assert other.key_state(store.row) == "unreadable"
+    with pytest.raises(review.ReviewError, match="enter it again"):
+        other.current()
+    with pytest.raises(ValueError, match="enter it again"):
+        other.chosen({**_form(key=""), "base_url": store.row["base_url"]})
+
+
+def test_a_saved_key_never_goes_to_another_address(admin, llm):
+    client, store, _ = admin()
+    mine, elsewhere = llm(), llm()
+    with client:
+        client.post(review.SETTINGS_PATH, json=_form(mine))
+        for path in ("", "/test", "/models"):
+            client.post(review.SETTINGS_PATH + path, json=_form(elsewhere, key=""))
+        assert elsewhere.calls and all(c["auth"] is None for c in elsewhere.calls)
+        assert store.row["key_box"] is None  # saved for the other address, without a key
+        r = client.post(review.SETTINGS_PATH, json=_form(provider="openai", key=""))
+        assert r.status_code == 400 and r.json()["error"] == "enter the API key of this provider"
+
+
+@pytest.mark.parametrize(("changes", "status", "text"), [
+    ({"provider": "nope"}, 400, "choose a provider"), ({"model": " "}, 400, "enter the name of a model"),
+    ({"base_url": ""}, 400, "enter the base URL"), ({"base_url": "file:///etc/passwd"}, 400, "plain base URL"),
+    ({"base_url": "https://u:p@llm.example"}, 400, "without credentials"), ({"base_url": "ftp://llm.example"}, 400, "not https"),
+    ({"base_url": "https://[::1"}, 400, "not a valid address"), ({"base_url": "https://llm.example/v1?x=1"}, 400, "query"),
+    ({"base_url": "https://llm.example/v\u00e9"}, 400, "plain ASCII"),
+    ({"key": "sk with space"}, 400, "plain ASCII"), ({"key": "sk-\u00E9"}, 400, "plain ASCII"), ({"api": "smtp"}, 400, "must be one of"),
+    ({"model": "m" * 201}, 400, "too long"), ({"model": 7}, 400, "must be text"), ({"extra": "x"}, 400, "exactly"),
+])
+def test_a_form_that_cannot_work_is_refused_and_not_saved(admin, changes, status, text):
+    client, store, _ = admin()
+    with client:
+        r = client.post(review.SETTINGS_PATH, json=_form() | {"base_url": "https://llm.example/v1"} | changes)
+    assert r.status_code == status and text in r.json()["error"] and store.row is None
+
+
+def test_plain_http_needs_the_environment(admin, monkeypatch):
+    monkeypatch.setenv(review.ALLOW_HTTP_ENV, "")
+    settings = review.ReviewSettings(lambda: None, "t")
+    with pytest.raises(ValueError, match="COMMONBOOK_REVIEW_ALLOW_HTTP=true"):
+        settings.chosen(_form(base_url="http://llm.example/v1"))
+
+
+def test_only_an_administrator_reaches_the_settings(admin):
+    from test_accounts import BOB
+
+    from commonbook.mcp import server as srv
+
+    client, store, _ = admin()
+    with client:
+        for method, path in (("GET", ""), ("POST", ""), ("POST", "/test"), ("POST", "/models"), ("POST", "/off")):
+            url = review.SETTINGS_PATH + path
+            assert client.request(method, url, headers={"Authorization": f"Bearer {BOB}"}, json=_form()).status_code == 403
+            assert client.request(method, url, headers={"Authorization": ""}, json=_form()).status_code == 401
+            assert srv.ADMIN_SESSION_PATHS.fullmatch(url)
+        store.down = True
+        for method, path, body in (("GET", "", None), ("POST", "", _form(base_url="https://llm.example/v1")),
+                                   ("POST", "/off", {}), ("POST", "/test", {})):
+            assert client.request(method, review.SETTINGS_PATH + path, json=body).status_code == 503
+    assert not srv.ADMIN_SESSION_PATHS.fullmatch(review.SETTINGS_PATH + "/other")
+
+
+def test_what_the_provider_refused_is_explained_without_its_answer(admin, llm):
+    client, _, _ = admin()
+    with client:
+        for code, text in ((401, "did not accept the API key"), (404, "model name is unknown"), (429, "out of credit"),
+                           (500, "HTTP 500")):
+            fake = llm((code, {"error": "SECRET-DETAIL"}, 0))
+            r = client.post(review.SETTINGS_PATH + "/test", json=_form(fake))
+            assert r.status_code == 200 and r.json()["ok"] is False and text in r.json()["error"]
+            assert "SECRET-DETAIL" not in r.text
+
+
+def test_the_models_come_from_the_providers_own_list(admin, llm):
+    client, _, _ = admin()
+    listed = {"data": [{"id": "b-model"}, {"id": "a-model"}, {"id": 7}]}
+    openai, anthropic, none = llm((200, listed, 0)), llm((200, listed, 0)), llm((200, {"models": []}, 0))
+    with client:
+        r = client.post(review.SETTINGS_PATH + "/models", json=_form(openai, model=""))
+        assert r.json() == {"ok": True, "models": ["a-model", "b-model"]} and openai.calls[0]["path"] == "/v1/models"
+        client.post(review.SETTINGS_PATH + "/models", json=_form(anthropic, api="anthropic"))
+        assert anthropic.calls[0]["path"] == "/v1/models?limit=1000" and anthropic.calls[0]["api_key"] == SETTINGS_KEY
+        assert client.post(review.SETTINGS_PATH + "/models", json=_form(none)).json() == {
+            "ok": False, "error": "the endpoint gave no list of models"}
+
+
+def test_a_reviewer_from_the_environment_wins_and_is_read_only(admin, llm):
+    fake = llm()
+    client, store, _ = admin(fake.reviewer())
+    with client:
+        shown = client.get(review.SETTINGS_PATH).json()
+        assert shown["source"] == "environment" and shown["settings"]["model"] == "judge-1" and KEY not in str(shown)
+        assert client.post(review.SETTINGS_PATH, json=_form(fake)).status_code == 409
+        assert client.post(review.SETTINGS_PATH + "/test", json={}).json()["ok"] is True
+        # a key saved before the environment was set is not used, is shown to exist, and can be deleted
+        assert store.row is None and shown["unused_key"] is False
+        store.row = {"provider": "openai", "api": "openai", "base_url": "https://api.openai.com/v1", "model": "m",
+                     "key_box": b"sealed"}
+        assert client.get(review.SETTINGS_PATH).json()["unused_key"] is True
+        assert client.post(review.SETTINGS_PATH + "/off", json={}).json() == {"ok": True, "changed": True}
+    assert store.row is None
+
+
+@pytest.mark.anyio
+async def test_a_new_proposal_is_judged_by_the_provider_chosen_last(llm, monkeypatch):
+    from mcp import Client
+    from test_accounts import FakeAccountStore
+    from test_share import SKILL as SHARED
+    from test_share import FakeGitea, _wait_for
+
+    from commonbook.mcp import accounts as acc
+    from commonbook.mcp import server as srv
+
+    class Store(SettingsStoreMixin, FakeAccountStore):
+        pass
+
+    monkeypatch.setenv(review.ALLOW_HTTP_ENV, "true")
+    gitea, store, fake = FakeGitea(), Store(), llm()
+    try:
+        accounts = acc.Accounts(lambda: store, {}, frozenset())
+        server = srv.build_server(lambda: store, share_target=gitea.target, reviewer=None, oidc=None, accounts=accounts,
+                                  portal=None)
+        # chosen after the server started: no restart is needed
+        box = review.ReviewSettings(lambda: store, gitea.target.token).seal(SETTINGS_KEY)
+        store.row = {"provider": "custom", "api": "openai", "model": "judge-1", "key_box": box,
+                     "base_url": f"http://127.0.0.1:{fake.server.server_port}/v1"}
+        async with Client(server) as client:
+            r = await client.call_tool("share_skill", {"skill_md": SHARED})
+        assert not r.is_error
+        assert _wait_for(lambda: "commonbook-review" in gitea.pulls[7]["body"])
+        assert fake.calls[0]["auth"] == f"Bearer {SETTINGS_KEY}"
+    finally:
+        gitea.close()
+
+
+@pytest.mark.parametrize("other", ["off", "new key"])
+def test_a_save_that_keeps_the_key_never_undoes_what_another_administrator_did(admin, monkeypatch, other):
+    client, store, gitea = admin()
+    address = {"base_url": "https://llm.example/v1"}
+    with client:
+        client.post(review.SETTINGS_PATH, json=_form() | address)
+        chosen = review.ReviewSettings.chosen
+
+        def interleaved(self, body, need_model=True):
+            got = chosen(self, body, need_model)  # the key is read; now the other administrator's change lands
+            store.row = None if other == "off" else store.row | {"key_box": self.seal("sk-the-new-one")}
+            return got
+        monkeypatch.setattr(review.ReviewSettings, "chosen", interleaved)
+        r = client.post(review.SETTINGS_PATH, json=_form(key="", model="judge-2") | address)
+    if other == "off":
+        assert r.status_code == 400 and "removed or changed meanwhile" in r.json()["error"] and store.row is None
+    else:
+        now = review.ReviewSettings(lambda: store, gitea.target.token, allow_http=True).current()
+        assert r.status_code == 200 and (now.model, now.key) == ("judge-2", "sk-the-new-one")
+
+
+def test_the_plainer_requests_share_one_time_limit(llm, monkeypatch):
+    fake = llm((400, {}, 0))
+    limits = []
+    opened = review._OPENER.open
+    now = [100.0]
+
+    def slow(req, timeout):
+        limits.append(timeout)
+        now[0] += 20
+        return opened(req, timeout=5)
+    monkeypatch.setattr(review._OPENER, "open", slow)
+    monkeypatch.setattr(review.time, "monotonic", lambda: now[0])
+    made = review.Reviewer(f"http://127.0.0.1:{fake.server.server_port}/v1", "m", timeout=45)
+    with pytest.raises(review.ReviewError, match="HTTP 400"):
+        made.review("text")
+    assert limits == [45, 25, 5]

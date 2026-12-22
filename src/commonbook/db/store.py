@@ -210,7 +210,8 @@ def _create_signal_tables(c) -> None:
 # Roles a person can be given on the admin page; checked here, not by a CHECK, so a role is easy to add. "member" lets
 # a person into the portal (commonbook.portal) when its member groups would not.
 ROLES = ("admin", "member")
-AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget")
+AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget", "review_set",
+                 "review_off")
 AUDIT_MAX = 500  # entries one audit() call returns at most
 
 
@@ -259,7 +260,20 @@ def _create_account_tables(c) -> None:
     c.execute("""CREATE TABLE IF NOT EXISTS env_token_usage (
         name         text PRIMARY KEY,
         last_used_at timestamptz NOT NULL)""")
-    # Every change made on the admin page to tokens and roles: who (a token name or a person), what, and to whom.
+    # The AI review chosen on the admin page (review.ReviewSettings): one row, or none when it is off. key_box is the
+    # API key, encrypted by the server before it gets here.
+    c.execute("""CREATE TABLE IF NOT EXISTS review_settings (
+        one               boolean PRIMARY KEY DEFAULT true CHECK (one),
+        provider          text NOT NULL,
+        api               text NOT NULL,
+        base_url          text NOT NULL,
+        model             text NOT NULL,
+        key_box           bytea,
+        updated_at        timestamptz NOT NULL DEFAULT now(),
+        updated_by_token  text,
+        updated_by_person bigint REFERENCES people (id) ON DELETE SET NULL)""")
+    # Every change made on the admin page to tokens, roles and the AI review: who (a token name or a person), what, and
+    # to whom. For the AI review target_token holds the model's name, never the key.
     c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
         id            bigserial PRIMARY KEY,
         at            timestamptz NOT NULL DEFAULT now(),
@@ -624,6 +638,57 @@ class Store:
             _audit(c, "person_forget", who)
         return True
 
+    # ---------- the AI review (review.ReviewSettings) ----------
+    def review_settings(self) -> dict | None:
+        """What the admin page saved, or None when nothing is. `key_box` is the encrypted key, None without one."""
+        with self.pool.connection() as c:
+            row = c.execute(
+                f"""SELECT s.provider, s.api, s.base_url, s.model, s.key_box, s.updated_at,
+                           {_WHO.format(t='s.updated_by_token', p='s.updated_by_person', alias='up')}
+                    FROM review_settings s LEFT JOIN people up ON up.id = s.updated_by_person""").fetchone()
+        if row is None:
+            return None
+        return {"provider": row[0], "api": row[1], "base_url": row[2], "model": row[3],
+                "key_box": bytes(row[4]) if row[4] is not None else None, "updated_at": _iso(row[5]), "updated_by": row[6]}
+
+    def set_review_settings(self, provider: str, api: str, base_url: str, model: str, key_box: bytes | None,
+                            actor: dict) -> None:
+        """Save the one row and audit it with the model's name."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            c.execute("""INSERT INTO review_settings (provider, api, base_url, model, key_box, updated_by_token,
+                                                      updated_by_person) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                         ON CONFLICT (one) DO UPDATE SET provider = EXCLUDED.provider, api = EXCLUDED.api,
+                             base_url = EXCLUDED.base_url, model = EXCLUDED.model, key_box = EXCLUDED.key_box,
+                             updated_at = now(), updated_by_token = EXCLUDED.updated_by_token,
+                             updated_by_person = EXCLUDED.updated_by_person""",
+                      (provider, api, base_url, _text(model), key_box, who[0], who[1]))
+            _audit(c, "review_set", who, target_token=_text(model))
+
+    def update_review_model(self, provider: str, api: str, base_url: str, model: str, actor: dict) -> bool:
+        """Change the model and keep the saved key, in one statement. False when no key is saved for this address and
+        API any more."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            row = c.execute("""UPDATE review_settings SET provider = %s, model = %s, updated_at = now(),
+                                   updated_by_token = %s, updated_by_person = %s
+                               WHERE base_url = %s AND api = %s AND key_box IS NOT NULL RETURNING model""",
+                            (provider, _text(model), who[0], who[1], base_url, api)).fetchone()
+            if row is None:
+                return False
+            _audit(c, "review_set", who, target_token=row[0])
+        return True
+
+    def clear_review_settings(self, actor: dict) -> bool:
+        """Delete the row and the key in it, and audit it. False when there was none."""
+        with self.pool.connection() as c, c.transaction():
+            who = _actor(c, actor)
+            row = c.execute("DELETE FROM review_settings RETURNING model").fetchone()
+            if row is None:
+                return False
+            _audit(c, "review_off", who, target_token=row[0])
+        return True
+
     def audit(self, limit: int = 100) -> list[dict]:
         """The newest `limit` audit entries (at most AUDIT_MAX)."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= AUDIT_MAX:
@@ -640,7 +705,10 @@ class Store:
         out = []
         for i, at, action, actor, actor_gone, target_token, target_person, role in rows:
             # A person target is gone once the person is removed: ON DELETE SET NULL leaves neither id nor name.
-            target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
+            if action in ("review_set", "review_off"):
+                target = f"model {target_token}"
+            else:
+                target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
             out.append({"id": int(i), "at": _iso(at), "action": action,
                         "actor": "a removed person" if actor_gone else actor, "target": target, "role": role})
         return out

@@ -236,7 +236,7 @@ people who have not confirmed the current version (or any other group) on reques
 with the same code (`src/commonbook/confirmations.py`), so their numbers are always the same: only people who signed
 in at least once through this server's identity provider, from the newest 10000 confirmations (with a warning, and no
 CSV, when there are more). With skill sharing on, this page and `/portal/admin` link to the admin page, and the admin
-page's **Portal administration** link comes back here.
+page keeps the portal's menu and light or dark choice.
 
 ## Search, browse and news
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The admin page's sections for tokens, people, guideline confirmations, administrators and the audit (accounts.py,
-confirmations.py).
+"""The admin page's sections for the AI review, tokens, people, guideline confirmations, administrators and the audit
+(review.py, accounts.py, confirmations.py).
 
 admin_page.py puts these three parts into its one style element, its main element and its one script, so the page
 keeps exactly one inline style and one inline script, both hashed in the Content-Security-Policy. The script part runs
@@ -33,11 +33,57 @@ STYLE: str = r"""
 .filter select{inline-size:100%}
 .filter>div.narrow{flex:0 1 auto}
 .counts{font-weight:700}
+.review-form{display:grid;gap:var(--s4);max-inline-size:40rem;margin-block-start:var(--s4)}
+.review-form select,.review-form input{inline-size:100%}
+.review-form .addr input{inline-size:auto}
+.review-form .hint{margin-block:var(--s1) 0}
+#review-custom:not([hidden]){display:grid;gap:var(--s4)}
 """
 
-_KEY, _USERS, _BOOK, _SHIELD, _LIST = (icon(name) for name in ("key", "users", "book", "shield", "list"))
+_KEY, _USERS, _BOOK, _SHIELD, _LIST, _CHECK = (icon(name) for name in ("key", "users", "book", "shield", "list", "check"))
 
 SECTIONS: str = r"""
+  <section id="review-view" class="section" aria-labelledby="review-title" hidden>
+    <h2 id="review-title">""" + _CHECK + r"""AI review</h2>
+    <p class="hint">An AI model reads each new proposal and gives a first judgement next to it. It is advice: an
+      administrator still approves or rejects. The full text of every new proposal goes to the provider you choose here,
+      which may charge for it.</p>
+    <div id="review-now"></div>
+    <form id="review-form" class="review-form" autocomplete="off" hidden>
+      <div><label class="lab" for="review-provider">Provider</label>
+        <select id="review-provider" name="review-provider"></select></div>
+      <div id="review-custom" hidden>
+        <div><label class="lab" for="review-url">Base URL</label>
+          <input type="text" id="review-url" name="review-url" autocomplete="off" spellcheck="false" maxlength="500"
+            aria-describedby="review-url-hint">
+          <p class="hint" id="review-url-hint">The address before /chat/completions or /messages, often ending in /v1.</p></div>
+        <div><label class="lab" for="review-api">API</label>
+          <select id="review-api" name="review-api">
+            <option value="openai">OpenAI-compatible (Chat Completions)</option>
+            <option value="anthropic">Anthropic-compatible (Messages)</option>
+          </select></div>
+      </div>
+      <div><label class="lab" for="review-key">API key</label>
+        <input type="password" id="review-key" name="review-key" autocomplete="off" spellcheck="false" maxlength="2000"
+          aria-describedby="review-key-hint">
+        <p class="hint" id="review-key-hint"></p></div>
+      <div><label class="lab" for="review-model">Model</label>
+        <div class="addr">
+          <input type="text" id="review-model" name="review-model" autocomplete="off" spellcheck="false" maxlength="200"
+            list="review-models" aria-describedby="review-model-hint">
+          <button type="button" class="btn soft" id="review-list">List models</button>
+        </div>
+        <datalist id="review-models"></datalist>
+        <p class="hint" id="review-model-hint">The provider's own name for the model. "List models" fills in the choices
+          when the provider has a list.</p></div>
+      <div class="actions">
+        <button type="submit" class="btn" id="review-save">Save and test</button>
+        <button type="button" class="btn soft" id="review-test">Test only</button>
+        <button type="button" class="btn danger" id="review-off" hidden>Turn off</button>
+      </div>
+    </form>
+    <p class="status" id="review-status" role="status" aria-live="polite" tabindex="-1"></p>
+  </section>
   <section id="tokens-view" class="section" aria-labelledby="tokens-title" hidden>
     <h2 id="tokens-title">""" + _KEY + r"""Agent tokens</h2>
     <p class="hint">Agents connect with a token. Members do not make their own: create one here for each agent and
@@ -97,7 +143,8 @@ SECTIONS: str = r"""
   </section>
   <section id="audit-view" class="section" aria-labelledby="audit-title" hidden>
     <h2 id="audit-title">""" + _LIST + r"""Audit trail</h2>
-    <p class="hint">Every token created or revoked and every role given or taken away, newest first.</p>
+    <p class="hint">Every token created or revoked, every role given or taken away and every change of the AI review,
+      newest first.</p>
     <div class="filter" id="audit-filter-box" hidden>
       <div><label class="lab" for="audit-filter">Show</label>
         <select id="audit-filter" name="audit-filter">
@@ -107,6 +154,8 @@ SECTIONS: str = r"""
           <option value="role_grant">Gave role</option>
           <option value="role_revoke">Took away role</option>
           <option value="person_forget">Removed person</option>
+          <option value="review_set">Set AI review</option>
+          <option value="review_off">Turned off AI review</option>
         </select></div>
     </div>
     <p class="hint" id="audit-shown" role="status"></p>
@@ -127,10 +176,10 @@ SCRIPT: str = r"""
   var tableSerial = 0;
 
   var acc = {
-    views: ["tokens-view", "people-view", "admins-view", "audit-view"].map(function (id) {
+    views: ["review-view", "tokens-view", "people-view", "admins-view", "audit-view"].map(function (id) {
       return document.getElementById(id);
     }),
-    navItems: ["nav-tokens", "nav-people", "nav-admins", "nav-audit"].map(function (id) {
+    navItems: ["nav-review", "nav-tokens", "nav-people", "nav-admins", "nav-audit"].map(function (id) {
       return document.getElementById(id);
     }),
     form: document.getElementById("token-form"),
@@ -189,6 +238,7 @@ SCRIPT: str = r"""
     acc.views.concat([acc.confView]).forEach(function (view) { view.hidden = true; });
     acc.navItems.concat([acc.confNav]).forEach(function (item) { item.hidden = true; });
     clearNewToken();
+    clearReview();
     [acc.tokens, acc.people, acc.conf, acc.confPeople, acc.admins, acc.audit].forEach(function (node) {
       node.textContent = "";
     });
@@ -211,6 +261,7 @@ SCRIPT: str = r"""
     acc.navItems.forEach(function (item) { item.hidden = false; });
     acc.confView.hidden = !config.portal;
     acc.confNav.hidden = !config.portal;
+    loadReview();
     loadTokens();
     loadPeople();
     if (config.portal) { loadConfirmations(); }
@@ -318,6 +369,206 @@ SCRIPT: str = r"""
       target.appendChild(make("p", "error", err.message));
     });
   }
+
+  // ----- the AI review: provider, model and key (review.py). The key field is write-only: no key ever comes back. -----
+  var REVIEW = "/admin/api/review";
+  var REVIEW_WAIT_MS = 55000;  // a model may take a while; the server gives up after 45 seconds
+  var rev = {
+    now: document.getElementById("review-now"),
+    form: document.getElementById("review-form"),
+    provider: document.getElementById("review-provider"),
+    custom: document.getElementById("review-custom"),
+    url: document.getElementById("review-url"),
+    api: document.getElementById("review-api"),
+    key: document.getElementById("review-key"),
+    keyHint: document.getElementById("review-key-hint"),
+    model: document.getElementById("review-model"),
+    models: document.getElementById("review-models"),
+    list: document.getElementById("review-list"),
+    save: document.getElementById("review-save"),
+    test: document.getElementById("review-test"),
+    off: document.getElementById("review-off"),
+    status: document.getElementById("review-status"),
+    saved: null,
+    dirty: false,  // what was typed and not saved yet: a refresh leaves it alone
+    serial: 0  // goes up when the section is cleared, not on a refresh: a running test still ends
+  };
+
+  function clearReview() {
+    rev.serial++;
+    rev.dirty = false;
+    [rev.save, rev.test, rev.list, rev.off].forEach(function (b) { setBusy(b, false); });
+    rev.now.textContent = "";
+    rev.form.hidden = true;
+    rev.key.value = "";
+    rev.models.textContent = "";
+    rev.saved = null;
+    note(rev.status, "", "");
+  }
+
+  function loadReview() { fetchInto(REVIEW, rev.now, renderReviewSettings); }
+
+  function renderReviewSettings(body, target) {
+    var providers = Array.isArray(body.providers) ? body.providers : [];
+    var set = body.settings && typeof body.settings === "object" ? body.settings : null;
+    var where = set ? String(set.base_url) : "";
+    if (!rev.dirty) { rev.provider.textContent = ""; }
+    providers.concat([{ id: "custom", name: "Another provider or your own server" }]).forEach(function (p) {
+      if (!rev.dirty) {
+        var option = make("option", "", p.name);
+        option.value = String(p.id);
+        rev.provider.appendChild(option);
+      }
+      if (set && set.provider === p.id && p.id !== "custom") { where = String(p.name); }
+    });
+    var line = make("p", "");
+    if (set) {
+      var broken = set.key === "unreadable";
+      line.appendChild(make("span", broken ? "chip sun" : "chip ok", broken ? "Needs its key again" : "On"));
+      line.appendChild(document.createTextNode(" " + String(set.model) + " at " + where));
+    } else {
+      line.appendChild(make("span", "chip line", "Off"));
+      line.appendChild(document.createTextNode(" New proposals get no AI review."));
+    }
+    target.appendChild(line);
+    if (set && set.updated_at) {
+      var when = make("p", "hint", "Set ");
+      when.appendChild(timeNode(set.updated_at, "-"));
+      when.appendChild(document.createTextNode(" by " +
+        (set.updated_by ? String(set.updated_by) : "someone who was removed since")));
+      target.appendChild(when);
+    }
+    if (body.source === "environment") {
+      target.appendChild(make("p", "ro", "Read-only: change it in COMMONBOOK_REVIEW_URL and COMMONBOOK_REVIEW_MODEL, " +
+        "or unset them to choose here."));
+      if (body.unused_key === true) {
+        target.appendChild(make("p", "hint", "An API key saved here earlier is still stored, and not used."));
+        var remove = make("button", "btn danger", "Delete the saved key");
+        remove.type = "button";
+        remove.addEventListener("click", function () {
+          askReviewOff(remove, "Delete the saved API key?", "The AI review from the environment stays on.", "Yes, delete",
+            "The saved key is deleted.");
+        });
+        target.appendChild(remove);
+      }
+      rev.form.hidden = true;
+      return;
+    }
+    var own = !!set && set.provider === "custom";
+    rev.saved = set;
+    rev.off.hidden = !set;
+    rev.form.hidden = false;
+    if (rev.dirty) { showReviewFields(); return; }
+    rev.provider.value = set ? String(set.provider) : rev.provider.options[0].value;
+    rev.url.value = own ? String(set.base_url) : "";
+    rev.api.value = own ? String(set.api) : "openai";
+    rev.model.value = set ? String(set.model) : "";
+    rev.key.value = "";
+    showReviewFields();
+  }
+
+  // The saved key goes with its own address only: for any other the server asks for a key, and this hint says so.
+  function showReviewFields() {
+    var custom = rev.provider.value === "custom";
+    var same = !!rev.saved && rev.saved.provider === rev.provider.value &&
+      (!custom || (rev.saved.base_url === rev.url.value.trim().replace(/\/+$/, "") && rev.saved.api === rev.api.value));
+    rev.custom.hidden = !custom;
+    if (same && rev.saved.key === "saved") {
+      rev.keyHint.textContent = "A key is saved. Leave this empty to keep it.";
+    } else if (same && rev.saved.key === "unreadable") {
+      rev.keyHint.textContent = "The saved key can no longer be read. Enter it again.";
+    } else if (custom) {
+      rev.keyHint.textContent = "Leave this empty if your server needs no key. A key is stored encrypted and never shown again.";
+    } else {
+      rev.keyHint.textContent = "An API key from the provider's developer console; a chat or coding subscription is not " +
+        "one. It is stored encrypted and never shown again.";
+    }
+  }
+
+  ["input", "change"].forEach(function (type) {
+    rev.form.addEventListener(type, function () { rev.dirty = true; });
+  });
+  rev.provider.addEventListener("change", function () {
+    rev.model.value = rev.saved && rev.saved.provider === rev.provider.value ? String(rev.saved.model) : "";
+    rev.key.value = "";  // a key belongs to one provider
+    rev.models.textContent = "";
+    note(rev.status, "", "");
+    showReviewFields();
+  });
+  rev.url.addEventListener("input", showReviewFields);
+  rev.api.addEventListener("change", showReviewFields);
+
+  function reviewForm() {
+    return { provider: rev.provider.value, api: rev.api.value, base_url: rev.url.value, model: rev.model.value,
+             key: rev.key.value };
+  }
+
+  // One request of this section at a time. done(body) runs when the answer says ok; anything else becomes the status
+  // text, after "before" (what already worked).
+  function reviewCall(trigger, path, payload, before, working, done) {
+    if (isBusy(trigger)) { return; }
+    var serial = rev.serial;
+    function busy(on) { [rev.save, rev.test, rev.list, rev.off].forEach(function (b) { setBusy(b, on); }); }
+    busy(true);
+    note(rev.status, before + working, "");
+    request("POST", REVIEW + path, payload, REVIEW_WAIT_MS).then(function (result) {
+      if (serial !== rev.serial) { return; }
+      busy(false);
+      if (handleAuth(result.status, result.body)) { return; }
+      if (result.status === 200 && result.body && result.body.ok === true) { done(result.body); return; }
+      note(rev.status, before + errorText(result.status, result.body), "bad");
+    }, function (err) {
+      if (serial !== rev.serial) { return; }
+      busy(false);
+      note(rev.status, before + err.message, "bad");
+    });
+  }
+
+  function testReview(trigger, payload, before) {
+    reviewCall(trigger, "/test", payload, before, "Testing with a sample skill...", function (body) {
+      note(rev.status, before + "The connection works: the model judged a sample skill as \"" + String(body.verdict) + "\".", "ok");
+    });
+  }
+
+  rev.form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    reviewCall(rev.save, "", reviewForm(), "", "Saving...", function () {
+      rev.dirty = false;
+      rev.key.value = "";
+      loadReview();
+      loadAudit();
+      testReview(rev.save, {}, "Saved. ");
+    });
+  });
+  rev.test.addEventListener("click", function () { testReview(rev.test, reviewForm(), ""); });
+  rev.list.addEventListener("click", function () {
+    reviewCall(rev.list, "/models", reviewForm(), "", "Asking the provider for its models...", function (body) {
+      var names = stringList(body.models);
+      rev.models.textContent = "";
+      names.forEach(function (name) {
+        var option = make("option", "");
+        option.value = name;
+        rev.models.appendChild(option);
+      });
+      note(rev.status, names.length + (names.length === 1 ? " model" : " models") + " found. Choose one in the Model field.", "ok");
+      rev.model.focus();
+    });
+  });
+  function askReviewOff(trigger, title, text, yes, done) {
+    askConfirm(trigger, title, text, yes, true, function () {
+      reviewCall(rev.off, "/off", {}, "", "Deleting...", function () {
+        rev.dirty = false;
+        loadReview();
+        loadAudit();
+        note(rev.status, done, "ok");
+        rev.status.focus();
+      });
+    });
+  }
+  rev.off.addEventListener("click", function () {
+    askReviewOff(rev.off, "Turn off the AI review?", "New proposals get no AI review, and the saved API key is deleted.",
+      "Yes, turn off", "The AI review is off and the saved key is deleted.");
+  });
 
   // ----- tokens -----
   function loadTokens() { fetchInto(TOKENS, acc.tokens, renderTokens); }
@@ -725,7 +976,9 @@ SCRIPT: str = r"""
     token_revoke: "Revoked token",
     role_grant: "Gave role",
     role_revoke: "Took away role",
-    person_forget: "Removed person"
+    person_forget: "Removed person",
+    review_set: "Set AI review",
+    review_off: "Turned off AI review"
   };
 
   function renderAudit(body, target) {

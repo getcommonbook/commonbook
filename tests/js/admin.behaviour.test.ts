@@ -12,15 +12,16 @@ const NOT_ADMIN = "this token is not an administrator";
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
 type Answer = { status: number; body?: unknown; text?: string };
-type Route = (init: { method: string; body?: string; headers: Record<string, string> }) => Answer;
+type Route = (init: { method: string; body?: string; headers: Record<string, string> }) => Answer | Promise<Answer>;
 
-function page(routes: Record<string, Route>, storedToken = "") {
+function page(routes: Record<string, Route>, storedToken = "", theme = "") {
   const calls: { method: string; path: string; body?: string; headers: Record<string, string>; credentials: string }[] = [];
   const dom = new JSDOM(HTML, {
     url: "https://commonbook.example/admin",
     runScripts: "dangerously",
     pretendToBeVisual: true,
     beforeParse(window: any) {
+      if (theme) { window.localStorage.setItem("commonbook-theme", theme); }
       if (storedToken) { window.sessionStorage.setItem("commonbook-admin-token", storedToken); }
       const proto = window.HTMLDialogElement && window.HTMLDialogElement.prototype;
       if (proto && typeof proto.showModal !== "function") {
@@ -39,7 +40,7 @@ function page(routes: Record<string, Route>, storedToken = "") {
         calls.push({ method: init.method, path, body: init.body, headers: init.headers, credentials: init.credentials });
         const key = `${init.method} ${path}`;
         const route = routes[key];
-        const answer: Answer = route ? route(init) : { status: 404, body: { error: "no route " + key } };
+        const answer: Answer = route ? await route(init) : { status: 404, body: { error: "no route " + key } };
         const text = answer.text ?? (answer.body === undefined ? "" : JSON.stringify(answer.body));
         return { status: answer.status, text: async () => text };
       };
@@ -59,6 +60,11 @@ const PROPOSAL = {
   review: { verdict: "doubt", summary: "Check the sudo call.", points: ["one point"] },
 };
 
+const PROVIDERS = [
+  { id: "anthropic", name: "Anthropic (Claude)", api: "anthropic", base_url: "https://api.anthropic.com/v1" },
+  { id: "openai", name: "OpenAI", api: "openai", base_url: "https://api.openai.com/v1" },
+];
+
 function adminRoutes(extra: Record<string, Route> = {}, config: Record<string, boolean> = { oidc: false, tokens: true, accounts: true, portal: true }): Record<string, Route> {
   return {
     "GET /admin/api/config": () => ({ status: 200, body: config }),
@@ -72,6 +78,7 @@ function adminRoutes(extra: Record<string, Route> = {}, config: Record<string, b
       { id: 3, name: "Cy", email: "cy@example.org", email_verified: false, roles: ["admin"],
         granted: { admin: { by: "Ada", at: "2026-12-02T08:00:00+00:00" } } },
     ] } }),
+    "GET /admin/api/review": () => ({ status: 200, body: { source: "off", settings: null, providers: PROVIDERS } }),
     "GET /admin/api/administrators": () => ({ status: 200, body: { tokens: [], people: [] } }),
     "GET /admin/api/audit": () => ({ status: 200, body: { entries: [
       { at: "2026-12-18T09:00:00+00:00", actor: "alice", action: "token_create", target: "ci-bot" },
@@ -145,9 +152,7 @@ describe("sign-in", () => {
     expect(p.$("#who").textContent).toBe("Signed in as Ada");
     expect(p.$("#who-line").textContent).toBe("Signed in as Ada");  // CSS shows one of the two
     expect(p.$("#session-note").textContent).toContain("Your session ends at ");
-    // the portal's administrators' hub (which links back to /admin) and its confirmations page
-    expect(p.$("#portal-slot a")!.getAttribute("href")).toBe("/portal/admin");
-    expect(p.$("#portal-slot a")!.textContent).toBe("Portal administration");
+    // the portal's confirmations page; the way back to the portal is its menu, which the server puts in the header
     expect(p.$("#confirm-portal a")!.getAttribute("href")).toBe("/portal/admin/confirmations");
     p.$("#signout").click();  // POST /admin/logout has no fixture: the failure keeps the page and says so
     await settle();
@@ -380,5 +385,125 @@ describe("audit", () => {
     select.value = "role_grant";
     select.dispatchEvent(new w.Event("change"));
     expect($("#audit-shown").textContent).toBe("Showing 1 of 2 changes.");
+  });
+});
+
+describe("theme", () => {
+  test("the choice made in the portal holds here, and a choice made here is kept for the portal", async () => {
+    const { d, w, $ } = page(adminRoutes(), "t", "dark");
+    await settle();
+    expect(d.documentElement.dataset.theme).toBe("dark");
+    expect($(".theme").hidden).toBe(false);
+    expect($("[data-theme-set=dark]").getAttribute("aria-pressed")).toBe("true");
+    $("[data-theme-set=light]").click();
+    expect(d.documentElement.dataset.theme).toBe("light");
+    expect(w.localStorage.getItem("commonbook-theme")).toBe("light");
+    $("[data-theme-set=system]").click();
+    expect(d.documentElement.dataset.theme).toBeUndefined();
+    expect(w.localStorage.length).toBe(0);
+  });
+});
+
+describe("AI review", () => {
+  const SET = { provider: "openai", api: "openai", base_url: "https://api.openai.com/v1", model: "m-1", key: "saved",
+    updated_at: "2026-12-22T10:00:00+00:00", updated_by: "Ada" };
+  const choose = (w: any, select: HTMLElement, value: string) => {
+    (select as HTMLSelectElement).value = value;
+    select.dispatchEvent(new w.Event("change"));
+  };
+
+  test("off: a provider, a key and a model are saved, tested, and the key leaves the page", async () => {
+    let settings: unknown = null;
+    const { $, w, calls } = page(adminRoutes({
+      "GET /admin/api/review": () => ({ status: 200, body: { source: settings ? "commonbook" : "off", settings, providers: PROVIDERS } }),
+      "POST /admin/api/review": () => { settings = SET; return { status: 200, body: { ok: true } }; },
+      "POST /admin/api/review/test": () => ({ status: 200, body: { ok: true, verdict: "ok" } }),
+    }), "t");
+    await settle();
+    expect($("#review-now").textContent).toContain("Off");
+    expect($("#review-off").hidden).toBe(true);
+    choose(w, $("#review-provider"), "openai");
+    expect($("#review-custom").hidden).toBe(true);
+    ($("#review-key") as HTMLInputElement).value = "sk-1";
+    ($("#review-model") as HTMLInputElement).value = "m-1";
+    $("#review-form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await settle(40);
+    const saved = calls.find((c) => c.method === "POST" && c.path === "/admin/api/review")!;
+    expect(JSON.parse(saved.body!)).toEqual({ provider: "openai", api: "openai", base_url: "", model: "m-1", key: "sk-1" });
+    expect(calls.find((c) => c.path === "/admin/api/review/test")!.body).toBe("{}");
+    expect($("#review-status").textContent).toBe('Saved. The connection works: the model judged a sample skill as "ok".');
+    expect(($("#review-key") as HTMLInputElement).value).toBe("");
+    expect($("#review-now").textContent).toContain("m-1 at OpenAI");
+    expect($("#review-off").hidden).toBe(false);
+  });
+
+  test("the hint asks for a key again as soon as the address is another one", async () => {
+    const { $, w } = page(adminRoutes({ "GET /admin/api/review": () => ({ status: 200, body: { source: "commonbook", settings: SET, providers: PROVIDERS } }) }), "t");
+    await settle();
+    expect($("#review-key-hint").textContent).toContain("Leave this empty to keep it");
+    choose(w, $("#review-provider"), "anthropic");
+    expect($("#review-key-hint").textContent).toContain("developer console");
+    expect(($("#review-model") as HTMLInputElement).value).toBe("");
+    choose(w, $("#review-provider"), "custom");
+    expect($("#review-custom").hidden).toBe(false);
+  });
+
+  test("a refusal of the provider is shown and does not sign out; models fill the choices; off asks first", async () => {
+    const { $, d, calls } = page(adminRoutes({
+      "GET /admin/api/review": () => ({ status: 200, body: { source: "commonbook", settings: SET, providers: PROVIDERS } }),
+      "POST /admin/api/review/test": () => ({ status: 200, body: { ok: false, error: "the review endpoint answered with HTTP 401" } }),
+      "POST /admin/api/review/models": () => ({ status: 200, body: { ok: true, models: ["m-1", "m-2"] } }),
+      "POST /admin/api/review/off": () => ({ status: 200, body: { ok: true, changed: true } }),
+    }), "t");
+    await settle();
+    $("#review-test").click();
+    await settle();
+    expect($("#review-status").textContent).toBe("the review endpoint answered with HTTP 401");
+    expect($("#signin-view").hidden).toBe(true);
+    $("#review-list").click();
+    await settle();
+    expect([...d.querySelectorAll("#review-models option")].map((o) => (o as HTMLOptionElement).value)).toEqual(["m-1", "m-2"]);
+    $("#review-off").click();
+    expect(calls.some((c) => c.path.endsWith("/off"))).toBe(false);
+    $("#confirm-yes").click();
+    await settle(40);
+    expect(calls.some((c) => c.path.endsWith("/off"))).toBe(true);
+    expect($("#review-status").textContent).toContain("is off");
+  });
+
+  test("Refresh keeps what was typed, and a running test still ends", async () => {
+    let finish: (() => void) | null = null;
+    const { $, w } = page(adminRoutes({
+      "GET /admin/api/review": () => ({ status: 200, body: { source: "commonbook", settings: SET, providers: PROVIDERS } }),
+      "POST /admin/api/review/test": () => new Promise((r) => { finish = () => r({ status: 200, body: { ok: true, verdict: "ok" } }); }),
+    }), "t");
+    await settle();
+    const key = $("#review-key") as HTMLInputElement;
+    key.value = "sk-new";
+    key.dispatchEvent(new w.Event("input", { bubbles: true }));
+    $("#review-test").click();
+    await settle();
+    $("#refresh").click();
+    await settle();
+    expect(key.value).toBe("sk-new");
+    expect($("#review-now").textContent).toContain("m-1 at OpenAI");
+    finish!();
+    await settle();
+    expect($("#review-status").textContent).toContain("The connection works");
+    expect($("#review-test").getAttribute("aria-disabled")).toBeNull();
+  });
+
+  test("set in the environment: shown, no form, and a key left behind can be deleted", async () => {
+    const { $, calls } = page(adminRoutes({ "GET /admin/api/review": () => ({ status: 200, body: { source: "environment", unused_key: true,
+      settings: { ...SET, provider: "custom", updated_at: undefined }, providers: PROVIDERS } }),
+      "POST /admin/api/review/off": () => ({ status: 200, body: { ok: true, changed: true } }) }), "t");
+    await settle();
+    expect($("#review-form").hidden).toBe(true);
+    expect($("#review-now").textContent).toContain("Read-only");
+    $("#review-now button").click();
+    $("#confirm-yes").click();
+    await settle(40);
+    expect(calls.some((c) => c.path.endsWith("/off"))).toBe(true);
+    expect($("#review-status").textContent).toBe("The saved key is deleted.");
   });
 });
