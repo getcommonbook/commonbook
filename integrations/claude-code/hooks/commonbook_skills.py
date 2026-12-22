@@ -29,10 +29,12 @@ at most MAX_SKILL_MD_BYTES of it, and only its frontmatter is looked at. A skill
 reason, never guessed. The skills Commonbook's own installer places are left out.
 
 Whether share_skill can take a skill is checked on this machine with the hook's skill_bundle, which reads the skill's
-other files too (never following a symlink, leaving out hidden entries, ``__pycache__`` and ``node_modules``, within
-the server's limits); a skill it cannot take is marked ``[cannot be shared: reason]`` (``share_problem`` in --json).
-Those files are only read, never sent by the scan. ``--bundle NAME`` prints one skill as share_skill takes it,
-``{"skill_md": ..., "files": {path: text}}``, so an agent passes the files exactly; it sends nothing either.
+other files too (never following a symlink, leaving out hidden entries, ``__pycache__``, ``node_modules`` and files
+that are not text, within the server's limits, and checking the SKILL.md frontmatter as share_skill does); a skill it
+cannot take is marked ``[cannot be shared: reason]`` (``share_problem`` in --json). A binary file is left out, not a
+reason. Those files are only read, never sent by the scan. ``--bundle NAME`` prints one skill as share_skill takes
+it, ``{"skill_md": ..., "files": {path: text}, "left_out": [{"path": ..., "reason": ...}]}``, so an agent passes the
+files exactly and tells the user what was left out; it sends nothing either.
 
 Exit codes: 0 done; 2 usage; 3 no usable config; 4 server unreachable or too slow; 5 token refused (401); 6 request
 refused (400); 7 server store down (503); 8 malformed answer; 9 any other HTTP answer; 10 server busy with another
@@ -875,8 +877,9 @@ def change_skip(args: argparse.Namespace, skills: List[Dict[str, Any]]) -> int:
 
 def print_bundle(name: str, skills: List[Dict[str, Any]], skipped: List[Dict[str, str]], left_out: List[str]) -> int:
     """--bundle NAME: the skill whose frontmatter name or folder name is NAME (case ignored) as one JSON object,
-    ``{"skill_md": ..., "files": {path: text}}``, exactly what share_skill takes, read by the hook's skill_bundle
-    (the same walk and limits as the Stop hook). Printed as UTF-8, characters as they are, so nothing changes on
+    ``{"skill_md": ..., "files": {path: text}, "left_out": [{"path": ..., "reason": ...}]}``: skill_md and files
+    exactly what share_skill takes, left_out what the agent tells the user is not shared (hidden, generated, binary,
+    not UTF-8 text), read by the hook's skill_bundle (the same walk and limits as the Stop hook). Printed as UTF-8, characters as they are, so nothing changes on
     the way. Refused with a reason on stderr when there is no such skill or share_skill cannot take it."""
     wanted = _collapse(name).casefold()
     skill = next((s for s in skills if wanted in (s["name"].casefold(), s["dir_name"].casefold())), None)
@@ -894,7 +897,8 @@ def print_bundle(name: str, skills: List[Dict[str, Any]], skipped: List[Dict[str
         bundle = _hook().skill_bundle(skill["real_dir"])
     except _hook().NotShareable as exc:
         return _fail(EXIT_NOT_SHAREABLE, "{} cannot be shared: {}".format(_local(skill["name"], 120), _local(exc, 400)))
-    out = json.dumps({"skill_md": bundle["skill_md"], "files": bundle["files"]}, ensure_ascii=False, indent=2) + "\n"
+    out = json.dumps({"skill_md": bundle["skill_md"], "files": bundle["files"], "left_out": bundle["left_out"]},
+                     ensure_ascii=False, indent=2) + "\n"
     stream = getattr(sys.stdout, "buffer", None)
     if stream is None:
         sys.stdout.write(out)

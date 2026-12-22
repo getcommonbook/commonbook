@@ -895,15 +895,21 @@ def test_a_completed_scan_is_recorded_for_the_hook_and_a_failed_one_is_not(serve
 
 
 def test_only_a_skill_share_skill_cannot_take_is_marked_with_its_reason(server):
-    add_skills(server, ["alpha", "beta", "gamma"])
+    for name in ("alpha", "beta", "gamma", "delta"):
+        make_skill(server["skills"], name, name, "does {} for the whole team".format(name))
+    make_skill(server["skills"], "short", "short", "does short")  # under share_skill's 20 characters
     (server["skills"] / "alpha" / "run.sh").write_text("echo hi")  # more files: fine now
-    (server["skills"] / "beta" / "logo.png").write_bytes(b"\x89PNG\x00")
+    (server["skills"] / "beta" / "my notes.md").write_text("x")
+    (server["skills"] / "gamma" / "logo.png").write_bytes(b"\x89PNG\x00")  # a binary file is left out, not a reason
     out = run_scan(server).stdout
-    assert out.count("[cannot be shared:") == 1
-    assert "  - beta [cannot be shared: logo.png is not UTF-8 text (binary files cannot be shared)]" in out
+    assert out.count("[cannot be shared:") == 2
+    assert "  - beta [cannot be shared: my?notes.md: a file or folder name may only hold" in out
+    assert ("  - short [cannot be shared: the frontmatter of SKILL.md needs a description of at least 20 characters]"
+            in out)
     data = json.loads(run_scan(server, "--json").stdout)
-    assert {s["name"]: s["share_problem"] for s in data["skills"]} == {
-        "alpha": None, "beta": "logo.png is not UTF-8 text (binary files cannot be shared)", "gamma": None}
+    problems = {s["name"]: s["share_problem"] for s in data["skills"]}
+    assert problems["alpha"] is None and problems["gamma"] is None and problems["delta"] is None
+    assert problems["beta"].startswith("my?notes.md: a file or folder name")
     assert all(set(e) == {"name", "description"} for r in data["requests"] for e in r["skills"])  # never sent
 
 
@@ -916,7 +922,7 @@ def test_share_limits_match_the_server():
     hook = scan_mod._hook()
     mirrored = {"SKILL_MD_MAX": hook.SHARE_SKILL_MD_MAX, "FILES_MAX": hook.SHARE_FILES_MAX,
                 "FILE_MAX": hook.SHARE_FILE_MAX, "TOTAL_MAX": hook.SHARE_TOTAL_MAX, "PATH_MAX": hook.SHARE_PATH_MAX,
-                "DEPTH_MAX": hook.SHARE_DEPTH_MAX}
+                "DEPTH_MAX": hook.SHARE_DEPTH_MAX, "DESCRIPTION_MIN": hook.SHARE_DESCRIPTION_MIN}
     found = {}
     for name in mirrored:
         m = re.search(r"^{} = ([0-9* ]+?)\s*(?:#.*)?$".format(name), source, re.M)
@@ -926,7 +932,55 @@ def test_share_limits_match_the_server():
     segment = re.search(r'^_SEGMENT = re\.compile\(r"([^"]+)"\)', source, re.M)
     assert segment and segment.group(1) == hook._SHARE_SEGMENT.pattern
     assert (hook.SHARE_FILES_MAX, hook.SHARE_FILE_MAX, hook.SHARE_TOTAL_MAX, hook.SHARE_PATH_MAX,
-            hook.SHARE_DEPTH_MAX) == (50, 64 * 1024, 512 * 1024, 200, 5)
+            hook.SHARE_DEPTH_MAX, hook.SHARE_DESCRIPTION_MIN) == (50, 64 * 1024, 512 * 1024, 200, 5, 20)
+
+
+FRONTMATTER_CASES = [
+    "---\nname: odd\ndescription: twenty characters ok\n---\nbody\n",
+    "---\nname: odd\ndescription: nineteen characters\n---\n",
+    "---\nname: odd\ndescription: exactly twenty chars\n---\n",
+    "---\nname: odd\ndescription: 'quoted, long enough here' # comment\n---\n",
+    "---\nname: odd\ndescription: short # with a comment that is long\n---\n",
+    "---\nname: odd\ndescription: >\n  folded over\n  two lines of text\n---\n",
+    "---\nname: odd\ndescription: |\n  short\n---\n",
+    "---\nname: odd\n---\nNo description, but a long body paragraph.\n",
+    "---\ndescription: a description without any name\n---\n",
+    "---\nname: ''\ndescription: a description with an empty name\n---\n",
+    "---\nname: odd\ndescription: long enough to pass the gate\n",
+    "# no frontmatter\n\nA long first paragraph that would do.\n",
+    "\n---\nname: odd\ndescription: frontmatter not on line one\n---\n",
+    "  ---  \nname: odd\ndescription: spaces around the dashes\n  ---\n",
+    "---\r\nname: odd\r\ndescription: windows line ends are fine\r\n---\r\n",
+    "",
+]
+
+
+@pytest.mark.parametrize("text", FRONTMATTER_CASES)
+def test_the_hook_reads_the_frontmatter_exactly_as_share_skill_does(text):
+    from commonbook.sources import share
+    hook = scan_mod._hook()
+    try:
+        share.frontmatter(text)
+        server = None
+    except share.ShareError as exc:
+        server = str(exc)
+    try:
+        hook._share_frontmatter(text)
+        local = None
+    except hook.NotShareable as exc:
+        local = str(exc)
+    assert local == server
+
+
+def test_the_frontmatter_cases_hold_both_outcomes():
+    from commonbook.sources import share
+    refused = 0
+    for text in FRONTMATTER_CASES:
+        try:
+            share.frontmatter(text)
+        except share.ShareError:
+            refused += 1
+    assert 4 <= refused <= len(FRONTMATTER_CASES) - 4
 
 
 def test_share_names_and_characters_match_the_server():
@@ -937,7 +991,7 @@ def test_share_names_and_characters_match_the_server():
     assert hook._SHARE_HIDDEN.pattern == share._HIDDEN.pattern
 
 
-SKILL_TEXT = "---\nname: odd\ndescription: d\n---\nbody\n"
+SKILL_TEXT = "---\nname: odd\ndescription: does odd things for the tests\n---\nbody\n"
 # (path inside the skill folder, text): each one alone is fine or not; together they can clash.
 ROUND_TRIP_POOL = [
     ("a.md", "plain\n"), ("Ref.md", "r\n"), ("ref.md", "r\n"), ("skill.md", "main in another case\n"),
@@ -951,6 +1005,10 @@ ROUND_TRIP_POOL = [
     ("esc.md", "colour \x1b[31m\n"), ("c1.md", "next line \x85\n"), ("ls.md", "a\u2028b\n"),
     ("tabs.md", "a\tb\r\nc\n"), ("nul.md", "a\x00b"), ("big.md", "x" * (64 * 1024 + 1)),
     ("scripts/run.sh", "#!/bin/sh\necho hi\n"), ("caf\u00e9.md", "x"), ("e.md", "caf\u00e9 \u2713\n"),
+    # Not text (bytes, not a str): left out by the hook and never sent, whatever the name, depth or size.
+    ("img/logo.png", b"\x89PNG\r\n\x1a\n\x00\x00"), ("latin.txt", b"caf\xe9\n"), ("bad name.png", b"\x00\x01"),
+    ("a/b/c/d/e/deep.bin", b"\x00"), ("huge.bin", b"\x00" * (600 * 1024)), ("x/SKILL.md", b"\xff\xfe"),
+    ("late.txt", b"x" * 9000 + b"\xff"),  # past the first bytes the hook looks at
 ]
 
 
@@ -991,8 +1049,11 @@ def test_skill_bundle_takes_a_folder_exactly_when_share_check_files_does(tmp_pat
     (folder / "SKILL.md").write_bytes(SKILL_TEXT.encode("utf-8"))
     for path, text in entries:
         (folder / path).parent.mkdir(parents=True, exist_ok=True)
-        (folder / path).write_bytes(text.encode("utf-8"))
-    files = dict(entries)
+        (folder / path).write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    # What the agent sends: every text file. A file that is not UTF-8 or holds a NUL is binary to share_skill
+    # (check_text refuses a NUL; a str cannot hold the rest), so the hook leaves it out and names it.
+    binary = {p for p, t in entries if isinstance(t, bytes) or "\x00" in t}
+    files = {p: t for p, t in entries if p not in binary}
     try:
         server = share.check_files(SKILL_TEXT, files)
     except share.ShareError as exc:
@@ -1005,8 +1066,10 @@ def test_skill_bundle_takes_a_folder_exactly_when_share_check_files_does(tmp_pat
         assert bundle is None, "the hook takes what the server refuses: " + server_reason
     else:
         assert bundle is not None, "the hook refuses what the server takes: " + hook_reason
-        assert bundle == {"skill_md": SKILL_TEXT, "files": files}
+        assert bundle["skill_md"] == SKILL_TEXT and bundle["files"] == files
         assert sorted(bundle["files"].items()) == server
+        assert sorted(e["path"] for e in bundle["left_out"]) == sorted(hook._shown_path(p) for p in binary)
+        assert {e["reason"] for e in bundle["left_out"]} <= {"binary", "not UTF-8 text"}
 
 
 def bundle(server, name, env_extra=None):
@@ -1016,7 +1079,7 @@ def bundle(server, name, env_extra=None):
 
 
 def test_bundle_prints_skill_md_and_every_file_exactly(server):
-    folder = make_skill(server["skills"], "pdf-tools", "pdf-invoices", "makes invoices")
+    folder = make_skill(server["skills"], "pdf-tools", "pdf-invoices", "makes invoices from PDF files")
     (folder / "run.sh").write_bytes("#!/bin/sh\r\necho café ✓\r\n".encode("utf-8"))
     (folder / "lib" / "sub").mkdir(parents=True)
     (folder / "lib" / "sub" / "helper.py").write_text("x = 1\n", encoding="utf-8")
@@ -1033,37 +1096,62 @@ def test_bundle_prints_skill_md_and_every_file_exactly(server):
         r = bundle(server, name)
         assert r.returncode == 0, r.stderr
         data = json.loads(r.stdout.decode("utf-8"))
-        assert list(data) == ["skill_md", "files"]
+        assert list(data) == ["skill_md", "files", "left_out"]
         assert data["skill_md"] == (folder / "SKILL.md").read_text(encoding="utf-8")
         assert data["files"] == {"README.md": "# At the top", "empty.txt": "", "lib/notes.md": "a note",
                                  "lib/sub/helper.py": "x = 1\n", "run.sh": "#!/bin/sh\r\necho café ✓\r\n"}
+        assert data["left_out"] == [{"path": ".env", "reason": "hidden"},
+                                    {"path": "__pycache__", "reason": "generated"},
+                                    {"path": "node_modules", "reason": "generated"}]
         assert "café ✓".encode("utf-8") in r.stdout  # characters as they are, not \u escapes
     assert SECRET.encode() not in r.stdout
     assert server["state"].seen == []  # sends nothing
 
 
 def test_bundle_of_a_single_file_skill_has_no_files(server):
-    make_skill(server["skills"], "solo", "solo", "one file")
+    make_skill(server["skills"], "solo", "solo", "one file and nothing else")
     data = json.loads(bundle(server, "solo").stdout)
-    assert data["files"] == {} and data["skill_md"].startswith("---\nname: solo")
+    assert data["files"] == {} and data["left_out"] == [] and data["skill_md"].startswith("---\nname: solo")
+
+
+def test_bundle_leaves_out_binary_and_non_utf8_files_and_names_them(server):
+    folder = make_skill(server["skills"], "pics", "pics", "a skill with pictures in it")
+    (folder / "notes.md").write_text("n", encoding="utf-8")
+    (folder / "img").mkdir()
+    (folder / "img" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+    (folder / "img" / "photo.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x01" * (2 * 1024 * 1024))  # over every limit
+    (folder / "latin.txt").write_bytes(b"caf\xe9\n")
+    (folder / "my logo\u202e.gif").write_bytes(b"GIF89a\x00")  # a name share_skill refuses: left out all the same
+    r = bundle(server, "pics")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout.decode("utf-8"))
+    assert data["files"] == {"notes.md": "n"}
+    assert data["left_out"] == [{"path": "latin.txt", "reason": "not UTF-8 text"},  # the top first, then each folder
+                                {"path": "my?logo?.gif", "reason": "binary"},
+                                {"path": "img/logo.png", "reason": "binary"},
+                                {"path": "img/photo.jpg", "reason": "not UTF-8 text"}]
+    assert "[cannot be shared" not in run_scan(server, "--dry-run").stdout
 
 
 def test_bundle_follows_a_symlinked_skill_folder_like_the_scan(server, tmp_path):
-    make_skill(tmp_path / "shared", "kb", "kb", "shared skill")
+    make_skill(tmp_path / "shared", "kb", "kb", "a shared skill for the team")
     (tmp_path / "shared" / "kb" / "notes.md").write_text("n", encoding="utf-8")
     (server["skills"] / "kb").symlink_to(tmp_path / "shared" / "kb")
     assert json.loads(bundle(server, "kb").stdout)["files"] == {"notes.md": "n"}
 
 
 @pytest.mark.parametrize("make, reason", [
-    (lambda f: (f / "logo.png").write_bytes(b"\x89PNG\x00"), "logo.png is not UTF-8 text"),
+    (lambda f: (f / "SKILL.md").write_bytes(b"---\nname: odd\ndescription: does odd things\xff\n---\n"),
+     "SKILL.md is not"),
+    (lambda f: (f / "SKILL.md").write_text("---\nname: odd\ndescription: d\n---\n"),
+     "the frontmatter of SKILL.md needs a description of at least 20 characters"),
     (lambda f: (f / "big.md").write_text("é" * (64 * 1024 + 1), encoding="utf-8"), "big.md is longer than 65536"),
     (lambda f: (f / "link").symlink_to(f / "SKILL.md"), "link is a symlink"),
     (lambda f: (f / "Ünïcode.md").write_text("x", encoding="utf-8"), "?n?code.md: a file or folder name"),
     (lambda f: os.mkfifo(f / "fifo"), "fifo is not a regular file"),
 ])
 def test_bundle_refuses_what_share_skill_cannot_take(server, make, reason):
-    folder = make_skill(server["skills"], "odd", "odd", "d")
+    folder = make_skill(server["skills"], "odd", "odd", "does odd things for the tests")
     make(folder)
     r = bundle(server, "odd")
     assert r.returncode == 11 and r.stdout == b""

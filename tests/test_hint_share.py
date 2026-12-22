@@ -36,7 +36,7 @@ def box(tmp_path):
         def add(self, name, age=0, extra=False):
             folder = self.skills / name
             folder.mkdir()
-            (folder / "SKILL.md").write_text("---\nname: x\ndescription: y\n---\n")
+            (folder / "SKILL.md").write_text("---\nname: x\ndescription: Does x for the tests here.\n---\n")
             if extra:
                 (folder / "run.sh").write_text("echo hi")
             when = time.time() - age
@@ -239,14 +239,29 @@ def _main_in_other_case(folder):
     (folder / "skill.md").write_text("x")
 
 
+def _rewrite_skill_md(folder, text):
+    """A new SKILL.md with the age of the old one (a fresh one belongs to another session that is still at work)."""
+    before = os.stat(folder / "SKILL.md")
+    (folder / "SKILL.md").write_text(text)
+    os.utime(folder / "SKILL.md", (before.st_atime, before.st_mtime))
+
+
+def _short_description(folder):
+    _rewrite_skill_md(folder, "---\nname: odd\ndescription: Too short.\n---\n")
+
+
+def _no_frontmatter(folder):
+    _rewrite_skill_md(folder, "# Odd\n\nNo frontmatter at all.\n")
+
+
 @pytest.mark.parametrize("make, reason", [
     (_nested_skill, "lib/SKILL.md: a file or folder named SKILL.md would be a separate entry in the index"),
     (_package_json, "package.json: a file or folder named package.json would be a separate entry"),
     (_bidi, "notes.md line 2 holds an invisible, bidi or control character"),
     (_case_clash, "differs from it only in upper and lower case"),
     (_main_in_other_case, "skill.md: a file or folder named skill.md"),
-    (_binary, "logo.png is not UTF-8 text"),
-    (_not_utf8, "notes.txt is not UTF-8 text"),
+    (_short_description, "the frontmatter of SKILL.md needs a description of at least 20 characters"),
+    (_no_frontmatter, "SKILL.md must start with a frontmatter block"),
     (_too_long, "big.md is longer than 65536 characters"),
     (_together_too_long, "more than 524288 characters together"),
     (_symlink, "link.sh is a symlink"),
@@ -266,14 +281,25 @@ def test_a_skill_share_skill_cannot_take_is_recorded_and_the_reason_said_once(bo
     assert box.run() is None
 
 
+def test_a_binary_or_non_utf8_file_is_left_out_and_does_not_stop_the_question(box):
+    box.run()
+    box.add("pictures", age=3600, extra=True)
+    _binary(box.skills / "pictures")
+    _not_utf8(box.skills / "pictures")
+    (box.skills / "pictures" / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00" + b"\x01" * (1024 * 1024))
+    text = box.run()
+    assert "New in the user's skills folder: pictures." in text and "cannot share" not in text
+    assert "left_out" in text  # the hint tells the agent to name what --bundle leaves out
+
+
 def test_one_shareable_and_one_not_in_the_same_turn(box):
     box.run()
     box.add("good", age=3600, extra=True)
     box.add("bad", age=3600)
-    _binary(box.skills / "bad")
+    _bad_name(box.skills / "bad")
     text = box.run()
     assert "New in the user's skills folder: good." in text
-    assert "cannot share it as it is: bad (logo.png is not UTF-8 text" in text
+    assert "cannot share it as it is: bad (my?notes.md: a file or folder name" in text
 
 
 def test_a_strange_file_name_in_the_reason_is_cleaned(box):

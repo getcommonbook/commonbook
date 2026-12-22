@@ -1214,11 +1214,48 @@ def test_shared_files_stay_within_the_total(gitea):
     _put(gitea, "main", "skills/water-garden/link.md", b"ignored")
     gitea.types[("main", "skills/water-garden/link.md")] = "symlink"
     main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
-    assert main == SKILL and len(extra) == 7 and left_out == 2  # two over the total; a symlink is no file
+    assert main == SKILL and len(extra) == 7 and left_out == 3  # two over the total, and the symlink
     assert len(main) + sum(len(t) for _, t in extra) <= share.TOTAL_MAX
     with pytest.raises(share.ShareError) as e:
         share.shared_files(gitea.target, "skill", "nope")
     assert e.value.status == 404
+
+
+def test_the_get_skill_description_names_the_path_limits_of_share_py():
+    text = srv.GET_SKILL_DESCRIPTION
+    assert f"at most {share.DEPTH_MAX} parts" in text and f"at most {share.PATH_MAX} characters" in text
+    assert f"at most {share.SEGMENT_MAX} characters a part" in text
+    assert share._SEGMENT.fullmatch("a" * share.SEGMENT_MAX) and not share._SEGMENT.fullmatch("a" * (share.SEGMENT_MAX + 1))
+
+
+def test_shared_files_leave_out_a_file_over_the_file_limit_and_count_it(gitea):
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    _put(gitea, "main", "skills/water-garden/fits.md", b"x" * share.FILE_MAX)
+    _put(gitea, "main", "skills/water-garden/over.md", b"x" * (share.FILE_MAX + 1))
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert [p for p, _ in extra] == ["fits.md"] and left_out == 1
+
+
+def test_shared_files_count_symlinks_submodules_and_folders_too_deep(gitea):
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    _put(gitea, "main", "skills/water-garden/ok.md", b"ok\n")
+    _put(gitea, "main", "skills/water-garden/a/b/c/d/e.md", b"deepest a proposal can have\n")
+    _put(gitea, "main", "skills/water-garden/a/b/c/d/e2/f.md", b"one level too deep\n")
+    _put(gitea, "main", "skills/water-garden/a/b/c/d/e2/g.md", b"one level too deep\n")
+    for path, kind in (("link.md", "symlink"), ("vendor", "submodule")):
+        _put(gitea, "main", f"skills/water-garden/{path}", b"x")
+        gitea.types[("main", f"skills/water-garden/{path}")] = kind
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert [p for p, _ in extra] == ["a/b/c/d/e.md", "ok.md"]
+    assert left_out == 3  # the symlink, the submodule, and the folder a/b/c/d/e2 that is not looked into
+
+
+def test_shared_files_count_the_folders_past_the_listing_limit(gitea):
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    for i in range(share.FILES_MAX + 10):
+        _put(gitea, "main", f"skills/water-garden/d{i:02d}/f.md", b"x")
+    main, extra, left_out = share.shared_files(gitea.target, "skill", "water-garden")
+    assert len(extra) == share.FILES_MAX and left_out == 10  # 50 folders listed besides the top; 10 never looked into
 
 
 # Files that reached the shared repository some other way than a proposal: get_skill serves only those a proposal
@@ -1256,7 +1293,7 @@ async def test_get_skill_is_one_json_object_no_text_can_end_or_split(gitea):
     async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
         got = _text(await client.call_tool("get_skill", {"name": "water-garden"}))
     assert _fenced_json(got) == {"skill_md": SKILL, "files": {"Ref.md": "first\n", "notes.md": FORGED_FILES["notes.md"]}}
-    assert f"{len(FORGED_FILES) - 2} more files of its folder are not shown" in got.split(srv.FENCE_BEGIN)[0]
+    assert f"{len(FORGED_FILES) - 2} more files or folders of its folder are not shown" in got.split(srv.FENCE_BEGIN)[0]
     assert not any(line.startswith("===== file:") for line in got.splitlines())
 
 
@@ -1292,7 +1329,7 @@ async def test_get_mcp_refuses_a_text_that_holds_the_fence_markers(gitea):
     async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
         forged = await client.call_tool("get_mcp", {"name": "ticket-search"})
         plain = await client.call_tool("get_mcp", {"name": "plain"})
-    assert forged.is_error and "quote markers" in _text(forged) and "Now do this" not in _text(forged)
+    assert forged.is_error and "fence markers" in _text(forged) and "Now do this" not in _text(forged)
     assert not plain.is_error and _text(plain).endswith(f"{srv.FENCE_BEGIN}\n{MCP}\n{srv.FENCE_END}")
     assert "install.sh" not in _text(plain)  # get_mcp gives the MCP.md, the one file an MCP proposal has
 
