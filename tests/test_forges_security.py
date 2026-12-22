@@ -95,6 +95,32 @@ def test_plain_http_forge_needs_an_explicit_opt_in(servers, monkeypatch):
     assert all(auth == "token gitea-token-123" for _, auth in srv.seen)
 
 
+def test_a_source_that_fails_does_not_stop_the_others(servers):
+    listing = json.dumps({"data": [{"owner": {"login": "team"}, "name": "tools", "full_name": "team/tools",
+                                    "clone_url": "https://git.example/team/tools.git", "default_branch": "main",
+                                    "html_url": "https://git.example/team/tools"}]}).encode()
+    good = servers({"/api/v1/repos/search": (200, {}, lambda s: listing if len(s.seen) == 1 else b'{"data": []}'),
+                    "/api/v1/repos/team/tools/branches/main": (200, {}, b'{"commit": {"id": "abc"}}')})
+    odd = servers({"/api/v1/repos/search": (200, {}, b'{"message": "try later"}')})  # an answer, but no list
+    lost = servers({})
+    src = {"type": "gitea", "owner": "team", "allow_http": True}
+    with pytest.raises(forges.SourcesFailed) as e:
+        forges.list_repos([src | {"url": s.url} for s in (lost, odd, good)] + [{"type": "github"}])
+    assert [r.full_name for r in e.value.repos] == ["team/tools"]
+    names = [f"gitea {s.url.removeprefix('http://')} team" for s in (lost, odd)] + ["github api.github.com None"]
+    assert list(e.value.failed) == names and e.value.repos[0].source == f"gitea {good.url.removeprefix('http://')} team"
+    assert "404" in e.value.failed[names[0]] and "no list of repositories" in e.value.failed[names[1]]
+
+
+def test_a_source_name_leaves_out_what_is_before_the_at_sign():
+    name = forges._source_name({"type": "gitea", "url": "https://user:" + "hunter22" + "@git.example/sub/", "org": "team"})
+    assert name == "gitea git.example/sub team"
+    odd = {"type": "gitea", "url": "https://[bad", "owner": "team"}
+    assert forges._source_name(odd) == "gitea (not a valid address) team"
+    with pytest.raises(ValueError):  # two of the same name are two sources: when both fail, none could be listed
+        forges.list_repos([odd, dict(odd)])
+
+
 def test_non_http_schemes_are_refused_even_with_the_opt_in():
     for url in ("file:///etc", "ftp://x/y", "git://x/y", "ext::sh -c id"):
         with pytest.raises(ValueError):

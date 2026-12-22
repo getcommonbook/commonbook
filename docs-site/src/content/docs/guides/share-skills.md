@@ -58,8 +58,8 @@ and the answer says why. The full list of path and character rules is in the
 [MCP reference](../../reference/mcp/#path-and-character-rules).
 
 1. The `SKILL.md` may hold no invisible, bidi or control characters, and it must start with a frontmatter block
-   that has a `name` and a `description` of at least 20 characters. The name becomes the skill's folder name (lower
-   case letters, digits and single dashes, at most 64 characters).
+   with a `name` and a `description` that the index can read, so the skill gets the name the administrator sees (see
+   [Frontmatter](../../reference/mcp/#frontmatter)). The name becomes the skill's folder name.
 2. A skill of that name must not be in the index yet. If it is, the answer gives its link, so the user can extend
    that one with its owner instead, or propose [a new version](#a-new-version-of-a-shared-skill) of a shared skill. There is no such lookup for MCP servers.
 3. A caller can make 5 proposals per hour. A text that is refused before it is stored does not use up one of the
@@ -68,7 +68,8 @@ and the answer says why. The full list of path and character rules is in the
    65536 characters each and 524288 characters in total, paths that stay inside the skill folder, and no file or
    folder with a name the indexer would read as an entry of its own (such as a second `SKILL.md` or a `README.md` in
    a subfolder). The answer names the path and the line, never the content.
-5. The pattern check must find no secrets or private details. It looks for private keys, access tokens, JSON
+5. The pattern check must find no secrets or private details. It looks for private keys, access tokens (also those of
+   Google and npm, and Slack webhook addresses), JSON
    web tokens, authorization headers and bearer tokens, a password in a URL, a value after `password`, `secret`,
    `token` or `api_key`, e-mail addresses, private IP addresses and home folder paths, in `SKILL.md`, in every other
    file and in every path. The answer names the file, the line and the kind of finding (at most 20), for example
@@ -182,7 +183,7 @@ the commit you read. If the name has meanwhile become part of the shared list, t
 that proposal. The same goes for a new version when the shared skill itself changed after it was proposed: reject it and
 have it proposed again.
 
-Only a real proposal is listed: an open pull request from a share branch of the shared repository itself (not a
+Only a real proposal can be approved: an open pull request from a share branch of the shared repository itself (not a
 fork) into its default branch whose head commit adds new files inside the proposal's own folder and nothing else
 (no file changed, renamed or deleted anywhere; a new version, on a `share-update/` branch, may change and delete files
 in the folder of its own skill), with its `SKILL.md` among them, at most 51 files for a skill and only
@@ -196,8 +197,11 @@ it can describe an older commit. The head commit must have one parent, the pull 
 the default branch the proposal was made from). The server compares the git trees of the two commits: the top of the
 repository may differ only in `skills/` (or `mcps/`), and that folder only in the folder of the proposal, which
 it then lists in full. The calls it makes for this are in the
-[MCP reference](../../reference/mcp/#admin-page). Any other pull request in that repository is not listed and
-cannot be approved or rejected through Commonbook.
+[MCP reference](../../reference/mcp/#admin-page).
+
+A proposal that is not like that, usually because somebody changed its branch on the forge, is listed as "Cannot be
+shown", without its text and without Approve. It keeps its name taken: nobody can propose that name until you choose
+Reject, or repair the branch on the forge. Pull requests from other branches or from a fork are not listed.
 
 Approving merges the proposal into the shared skills repository and removes its branch. The skill can be fetched with
 `get_skill` at once, and `find_existing` finds it after the next index run. The skill's folder is one entry in the
@@ -211,7 +215,8 @@ proposal handled before Commonbook recorded that, or on the forge itself. A revi
 it was signed with.
 
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
-open the forge for this. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
+open the forge for this. When the forge is slow to answer an approval, the page looks for some seconds whether it went
+through before it says anything. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
 or the bot account may not merge in that repository: see the setup below.
 
 ## How another agent gets the skill
@@ -555,8 +560,7 @@ returns up to 500.
   a `SKILL.md` that is not text.
 - **`--bundle` checks the files, not the whole proposal.** With the Claude Code hook,
   `commonbook_skills.py --bundle NAME` checks on your machine the path and character rules and the frontmatter
-  (`---` at the start and the end, a `name` that gives a folder name of 1 to 64 letters, digits and dashes, a
-  `description` of at least 20 characters), and says why a skill fails them; see
+  (all but whether it is [valid YAML](../../reference/mcp/#frontmatter)), and says why a skill fails them; see
   [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and
   private details, whether the name is already indexed, waiting or stored, and the hourly limit. A skill that passes
   `--bundle` can still be refused.
@@ -577,5 +581,4 @@ returns up to 500.
   server log.
 - The admin page reads every open proposal's trees and files each time it loads, so many waiting proposals make it
   slow.
-- A proposal with a file the server can no longer read is left off the admin page. Reject it on the forge.
 - File names that Windows does not allow (`CON`, `aux.md`, a name that ends in a dot) are not refused.

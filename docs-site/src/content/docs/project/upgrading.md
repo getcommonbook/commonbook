@@ -2,6 +2,21 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## To index format 5
+
+The index format changes to version 5. Nothing to do by hand: the first sync after you pull and rebuild reads every
+repository again, once, as the [change to index format 3](#from-a-version-before-index-format-3) did. Afterwards:
+
+- Owners can change. On Gitea, `CODEOWNERS` is now read as Gitea reads it: regular expressions, and the file at the top
+  before the one in `docs/`. On GitHub, `docs/*` no longer covers deeper folders. A rule for a skill's folder now owns
+  the skill. Check the owners of a few skills after the first sync; the rules are in
+  [CODEOWNERS](../../guides/configure/#codeowners).
+- Skills and MCP servers can appear that were missed before: those named `build`, `dist`, `vendor` or `venv`, and MCP
+  servers on `@modelcontextprotocol/server` or with a dependency such as `mcp (>=1.2,<2)`.
+
+Run `integrations/claude-code/install.sh` again on every machine with the hook. The old hook keeps working, but its
+`--bundle` check does not know the new [character rules](../../reference/mcp/#path-and-character-rules).
+
 ## From 0.1.0 to 0.2.0
 
 1. Back up the database. For example:

@@ -42,6 +42,54 @@ def test_codeowners_location_order(tmp_path):
     assert codeowners.owners_for(codeowners.load(tmp_path), "x") == ["@first"]
 
 
+def test_codeowners_star_after_a_slash_is_one_level():
+    o = lambda text, p: codeowners.owners_for(codeowners.parse(text), p)
+    assert o("docs/* @a", "docs/getting-started.md") == ["@a"]
+    assert o("docs/* @a", "docs/build-app/troubleshooting.md") == []  # both as GitHub documents them
+    assert o("/skills/* @a", "skills/foo/") == [] and o("docs/** @a", "docs/x/y.md") == ["@a"]
+    assert o("* @a", "docs/x/y.md") == ["@a"] and o("docs/*/ @a", "docs/x/y.md") == ["@a"]
+    assert o("*.md\t@a\t# the writers", "x.md") == ["@a"]
+
+
+def test_codeowners_places_and_syntax_per_forge(tmp_path):
+    def owners(forge, path):
+        return codeowners.owners_for(codeowners.load(tmp_path, forge), path)
+
+    for place in ("docs", ".gitea", ".github"):
+        (tmp_path / place).mkdir()
+        (tmp_path / place / "CODEOWNERS").write_text(f"docs/.* @{place.strip('.')}\n")
+    (tmp_path / "CODEOWNERS").write_text("docs/.* @top\n")
+    assert owners("gitea", "docs/a/b.md") == ["@top"]  # the top comes first on Gitea, as an expression
+    assert owners("github", "docs/.x") == ["@github"] and owners("github", "docs/a") == []  # .github/, as a glob
+    (tmp_path / "CODEOWNERS").unlink()
+    assert owners("gitea", "docs/a/b.md") == ["@docs"]
+    (tmp_path / "docs/CODEOWNERS").unlink()
+    assert owners("gitea", "docs/a/b.md") == ["@gitea"]
+    (tmp_path / ".gitea/CODEOWNERS").unlink()
+    assert owners("gitea", "docs/.x") == ["@github"] and owners("gitea", "docs/a") == []  # in its own forge's way
+
+
+def test_gitea_codeowners_are_anchored_expressions_that_add_up():
+    rules = codeowners.parse(
+        "# comment\n"
+        ".*\\\\.go @go-team # the reviewers\n"
+        "/skills/.* @ai @bob\n"
+        "skills/pdf/.* @alice @bob\n"
+        "!docs/.* @code\n"
+        "docs/no-owner\n"
+        "[Section]\n"
+        "with\\ space\\#1 @odd\n"
+        "**/README.md @writers\n", gitea=True)
+    o = lambda p: codeowners.owners_for(rules, p)
+    assert o("src/main.go") == ["@code", "@go-team"]
+    assert o("src/main_go") == ["@code"]  # \\. is a full stop, not any character
+    assert o("skills/pdf/") == ["@code", "@alice", "@bob", "@ai"]  # every line that matches, the last one first
+    assert o("docs/x.md") == [] and o("docs/a/README.md") == ["@writers"]
+    assert o("with space#1") == ["@odd", "@code"]
+    assert o("old/skills/x") == ["@code"]  # anchored at the start
+    assert codeowners.owners_for(codeowners.parse("docs @a\n", gitea=True), "docs/x") == []  # and at the end
+
+
 # ---------- detection ----------
 def _w(root: Path, rel: str, text: str, mode: int | None = None):
     p = root / rel
@@ -148,9 +196,143 @@ def test_files_inside_an_mcp_server_folder_stay_entries_of_their_own(tmp_path):
         ("mcp", "mcp/jira"), ("tool", "mcp/jira/scripts/release.sh"), ("doc", "mcp/jira/docs/setup.md")}
 
 
+def test_a_skill_or_server_named_like_a_skipped_folder_is_found(tmp_path):
+    for name in ("build", "dist", "vendor", "venv", "node_modules"):
+        _w(tmp_path, f"skills/{name}/SKILL.md", f"---\nname: {name}\ndescription: A skill.\n---\n")
+        _w(tmp_path, f"mcps/{name}/MCP.md", f"---\nname: {name}\ndescription: A server.\n---\n")
+        _w(tmp_path, f"{name}/skills/x/SKILL.md", "---\nname: built\n---\n")  # what these folders are skipped for
+        _w(tmp_path, f"skills/tool/{name}/SKILL.md", "---\nname: built\n---\n")
+    _w(tmp_path, "skills/__pycache__/x.py", "")
+    _w(tmp_path, "skills/site-packages/scripts/x.sh", "#!/bin/sh\n# No SKILL.md here.\n")
+    assert {a.path for a in detect(tmp_path)} == {
+        f"{top}/{name}" for top in ("skills", "mcps") for name in ("build", "dist", "vendor", "venv")}
+
+
+@pytest.mark.parametrize("dependency,found", [
+    ("mcp", True), ("mcp ; python_version >= '3.10'", True), ("mcp;python_version>'3'", True), ("mcp (>=1.2,<2)", True),
+    ("mcp @ git+https://git.example/mcp.git", True), ("mcp[cli]@git+https://git.example/mcp.git", True),
+    ("mcp[cli] (>=1.2)", True), ("fastmcp~=2.0", True), ("mcpx", False), ("mcp-proxy>=1", False), ("mcp.x", False)])
+def test_every_way_to_name_the_python_sdk(tmp_path, dependency, found):
+    _w(tmp_path, "server/pyproject.toml", f'[project]\nname = "x"\ndependencies = [{json.dumps(dependency)}]\n')
+    assert [a.kind for a in detect(tmp_path)] == (["mcp"] if found else [])
+
+
+@pytest.mark.parametrize("package,found", [("@modelcontextprotocol/server", True), ("@modelcontextprotocol/sdk", True),
+                                           ("@modelcontextprotocol/client", False)])
+def test_the_typescript_sdk_packages(tmp_path, package, found):
+    _w(tmp_path, "server/package.json", json.dumps({"name": "x", "dependencies": {package: "^2"}}))
+    assert [a.kind for a in detect(tmp_path)] == (["mcp"] if found else [])
+
+
+def test_a_byte_order_mark_hides_nothing(tmp_path):
+    _w(tmp_path, "skills/a/SKILL.md", "\ufeff---\nname: Garden\ndescription: Water the garden.\n---\n")
+    _w(tmp_path, "server/package.json", "\ufeff" + json.dumps({"name": "x", "dependencies": {"fastmcp": "1"}}))
+    _w(tmp_path, "docs/a.md", "\ufeff# Title\n\nText.\n")
+    assert {(a.kind, a.name) for a in detect(tmp_path)} == {("skill", "Garden"), ("mcp", "x"), ("doc", "Title")}
+
+
 # ---------- incremental run against a local git repository ----------
 def _git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _commit(root):
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+
+
+@pytest.mark.parametrize("forge,rule", [("github", "/skills/foo/ @team"), ("gitea", "/skills/foo/ @team"),
+                                        ("gitea", "skills/foo/.* @team")])
+def test_a_codeowners_rule_for_its_folder_owns_the_skill(tmp_path, forge, rule):
+    origin = tmp_path / "origin"
+    _w(origin, "skills/foo/SKILL.md", "---\nname: foo\ndescription: A skill.\n---\n")
+    _w(origin, "skills/bar/SKILL.md", "---\nname: bar\ndescription: A skill.\n---\n")
+    _w(origin, "CODEOWNERS", rule + "\n")
+    _commit(origin)
+    repo = Repo(forge, "acme/tools", f"file://{origin}", "main", "https://git.example/acme/tools")
+    rows, _ = runmod.index_repo(repo, tmp_path / "cache")
+    assert {r["name"]: r["owners"] for r in rows} == {"foo": ["@team"], "bar": ["acme"]}
+
+
+def test_the_link_of_an_entry_is_escaped(tmp_path):
+    origin = tmp_path / "origin"
+    _w(origin, "docs/what? 100% #1.md", "# What\n\nText.\n")
+    _commit(origin)
+    repo = Repo("github", "acme/tools", f"file://{origin}", "main", "https://github.com/acme/tools")
+    (row,) = runmod.index_repo(repo, tmp_path / "cache")[0]
+    assert row["path"] == "docs/what? 100% #1.md"
+    assert row["web_url"] == "https://github.com/acme/tools/tree/main/docs/what%3F%20100%25%20%231.md"
+
+
+# ---------- a source that fails, and a damaged state.json ----------
+@pytest.fixture
+def two_sources(tmp_path, monkeypatch):
+    """run(down=...) indexes one repository of each of two sources; the sources in `down` do not answer."""
+    from commonbook.sources import forges
+    repos = {}
+    for owner in ("alpha", "beta"):
+        origin = tmp_path / owner
+        _w(origin, "skills/x/SKILL.md", f"---\nname: {owner}\ndescription: A skill.\n---\n")
+        _commit(origin)
+        repos[owner] = Repo("gitea", f"{owner}/tools", f"file://{origin}", "main", f"https://git.example/{owner}/tools")
+    cfg = tmp_path / "repos.yaml"
+    cfg.write_text("".join(f"{'sources:' if o == 'alpha' else ''}\n  - {{type: gitea, url: 'https://git.example', owner: {o}}}"
+                           for o in repos) + "\n")
+
+    def run(down=(), gone=(), **kw):
+        def gitea(src):
+            if src["owner"] in down:
+                raise OSError("no route to host")
+            return [] if src["owner"] in gone else [repos[src["owner"]]]
+
+        monkeypatch.setattr(forges, "gitea", gitea)
+        return runmod.run(cfg, tmp_path / "cache", tmp_path / "out", **kw)
+
+    run.state = tmp_path / "out" / "state.json"
+    return run
+
+
+def test_a_source_that_fails_stops_no_other_and_removes_nothing(two_sources):
+    assert two_sources()["indexed"] == 2
+    keys = {"git.example/alpha/tools", "git.example/beta/tools"}
+    for _ in range(2):  # and it stays so while the source is down
+        stats = two_sources(down=["alpha"], force=True)
+        assert stats["indexed"] == 1 and set(json.loads(two_sources.state.read_text())["repos"]) == keys
+        assert len(stats["failed"]) == 1 and "gitea git.example alpha: could not list" in stats["failed"][0]
+        assert (two_sources.state.parent / "git.example__alpha__tools.jsonl").exists()
+    two_sources(down=["alpha"], gone=["beta"])  # what a source that answers no longer lists does go
+    assert set(json.loads(two_sources.state.read_text())["repos"]) == {"git.example/alpha/tools"}
+    two_sources(gone=["alpha"])
+    assert set(json.loads(two_sources.state.read_text())["repos"]) == {"git.example/beta/tools"}
+
+
+def test_no_source_at_all_fails_the_run_and_changes_nothing(two_sources):
+    two_sources()
+    before = two_sources.state.read_text()
+    with pytest.raises(OSError, match="no route to host"):
+        two_sources(down=["alpha", "beta"])
+    assert two_sources.state.read_text() == before
+
+
+def test_rows_of_an_older_version_stay_while_their_source_is_down(two_sources):
+    two_sources()
+    state = json.loads(two_sources.state.read_text())
+    two_sources.state.write_text(json.dumps(state | {"_version": runmod.INDEX_VERSION - 1}))
+    assert two_sources(down=["alpha"])["kept"] == ["git.example/alpha/tools"]
+    assert two_sources(down=["alpha"])["kept"] == ["git.example/alpha/tools"]
+    stats = two_sources()
+    assert stats["kept"] == [] and stats["indexed"] == 2
+
+
+@pytest.mark.parametrize("content", ["", '{"_version": 5, "repos": {"a', "[]", "null", '{"_version": 5, "repos": []}', "\x00\xff"])
+def test_a_damaged_state_file_costs_one_full_run(two_sources, content):
+    two_sources()
+    two_sources.state.write_text(content, encoding="latin-1")
+    stats = two_sources()
+    assert stats["indexed"] == 2 and not stats["failed"]
+    assert len(json.loads(two_sources.state.read_text())["repos"]) == 2
+    assert [p.name for p in two_sources.state.parent.iterdir() if p.name.endswith(".new")] == []
 
 
 def test_run_is_incremental(sample, tmp_path, monkeypatch):

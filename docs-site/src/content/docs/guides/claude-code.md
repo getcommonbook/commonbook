@@ -183,14 +183,14 @@ with code 11. The most common reasons are:
   total;
 - a file or folder named like an index entry of its own, such as a second `SKILL.md` or a `README.md` in a subfolder;
 - an invisible, bidi or control character in a text;
-- frontmatter the server would refuse: a `SKILL.md` that does not start with `---`, a block that is not closed with
-  `---`, no `name`, a `description` shorter than 20 characters, or a name that gives no folder name of 1 to 64
+- frontmatter the server would refuse: a `SKILL.md` that does not start with `---`, a block that is not closed with a
+  line that is only `---`, no `name`, a `description` shorter than 20 characters, or a name that gives no folder name of 1 to 64
   letters, digits and dashes (`the skill name must give a folder name of 1 to 64 letters, digits and dashes`);
 - more than 1000 entries in the skill folder (files and folders, the left-out ones included).
 
 The full rules are in the [MCP reference](../../reference/mcp/#path-and-character-rules). Exit code 2 means there is
-no local skill of that name. `--bundle` checks only what can be checked on your machine. Only the server looks for
-secrets and private details, refuses a name that is already indexed, waiting or stored, and holds the limit of 5
+no local skill of that name. `--bundle` checks only what can be checked on your machine. Only the server checks that the
+frontmatter is [valid YAML](../../reference/mcp/#frontmatter), looks for secrets and private details, refuses a name that is already indexed, waiting or stored, and holds the limit of 5
 proposals per hour.
 
 The question about a new skill is not asked in these cases (the periodic scan does list them):

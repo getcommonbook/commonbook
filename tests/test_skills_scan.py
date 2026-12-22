@@ -953,6 +953,9 @@ FRONTMATTER_CASES = [
     "  ---  \nname: odd\ndescription: spaces around the dashes\n  ---\n",
     "---\r\nname: odd\r\ndescription: windows line ends are fine\r\n---\r\n",
     "",
+    "\ufeff---\nname: odd\ndescription: a byte order mark comes first\n---\n",
+    "---\nname: odd\ndescription: dashes with more behind them\n--- x\n---\n",
+    "---\nname: odd\ndescription: only an indented closing line\n  ---\n",
     # The name must give the folder name of the shared skill (share.slug): 1 to 64 letters, digits and dashes.
     "---\nname: \u00e9\u00e8\u00ea\u00df\ndescription: only letters outside ASCII here\n---\n",
     "---\nname: " + "a" * 70 + "\ndescription: a name of seventy letters here\n---\n",

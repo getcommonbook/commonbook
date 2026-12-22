@@ -58,11 +58,30 @@ A source with its own `token_env` needs that variable passed to the `sync` conta
 
 ## CODEOWNERS
 
-An artifact's owners come from the repository's CODEOWNERS file: the first of `.github/CODEOWNERS`, `CODEOWNERS`,
-`docs/CODEOWNERS` or `.gitea/CODEOWNERS`. The file is read without following symlinks, and these limits apply:
+An artifact's owners come from the repository's CODEOWNERS file. GitHub and Gitea read that file differently, and
+Commonbook follows the forge the repository is on:
 
-- a line whose pattern is longer than 200 characters is skipped; a path longer than 1024 characters matches no line.
-- only the first 500 rules are read, and a line keeps at most 10 owners.
+| | GitHub | Gitea |
+|---|---|---|
+| Place, the first that exists | `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` | `CODEOWNERS`, `docs/CODEOWNERS`, `.gitea/CODEOWNERS` |
+| Pattern | as in `.gitignore`, but `docs/*` is one level only | a regular expression for the whole path, such as `docs/.*` |
+| More than one line matches | the last one wins; without owners it means nobody | the owners of all of them |
+| `!` before a pattern | no meaning | the line counts for every path that does not match |
+
+Without a file in one of those places, Commonbook reads the one in the other forge's folder (`.gitea/` or
+`.github/`), in that forge's way. That helps for a mirror. On Gitea, a pattern that starts with `*`, holds `/*` or ends
+in `/` is read as on GitHub.
+
+A skill or MCP server is owned by a rule for its folder: `/skills/foo/ @team` owns the skill in `skills/foo`. A rule
+about files, such as `*.md` or `skills/*`, does not own it.
+
+The file is read without following symlinks, and these limits apply:
+
+- a line whose pattern is longer than 200 characters is skipped, and so is an expression Commonbook cannot read
+  (look-around, back-references, options such as `(?i)`, or a very large repeat). A path longer than 1024 characters
+  matches no line.
+- only the last 500 rules are read, and a line keeps at most 10 owners.
+- the sync log's `index.notes` says how many rules were not read or skipped.
 - matching has a budget of 50 million pattern steps per repository. When it runs out, the remaining artifacts have
   unknown owners: the repository owner is shown instead, and the sync log's `index.notes` says so.
 

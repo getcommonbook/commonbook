@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
@@ -30,7 +31,7 @@ from pathlib import Path
 import yaml
 
 from ..sources.checkout import cached_head, checkout, head_commit_time, symlinks
-from ..sources.forges import Repo, list_repos
+from ..sources.forges import Repo, SourcesFailed, list_repos
 from . import codeowners
 from .detect import Deadline, clean_line, clean_owners, detect
 
@@ -38,7 +39,9 @@ from .detect import Deadline, clean_line, clean_owners, detect
 # 3: no symlinks followed, text fields cleaned (an index written by 2 may hold content from outside a repository).
 # 4: the files of a skill folder below the top of a repository are part of the skill, no tool or doc entries of their
 #    own; a SKILL.md at the top keeps the repository's tools and docs (only its top README.md is the skill's).
-INDEX_VERSION = 4
+# 5: skills in folders named build, dist, vendor and the like, MCP servers on current SDKs, CODEOWNERS as each forge
+#    reads it, escaped links, and the joiners and emoji selectors that belong in a text stay in it.
+INDEX_VERSION = 5
 # The first version that never follows a symlink: rows from an older one may hold content from outside a repository.
 NO_SYMLINKS_VERSION = 3
 TIMEOUT_ENV = "COMMONBOOK_INDEX_REPO_TIMEOUT"
@@ -113,18 +116,24 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
     """Check out one repository and return its rows and head commit.
 
     `timeout`: seconds for reading the checkout (detect and CODEOWNERS); past it IndexTimeout is raised and no rows
-    are returned. `notes`: receives a line when the CODEOWNERS lookups ran out of budget, so some owners are unknown.
+    are returned. `notes`: receives a line when a part of CODEOWNERS was not read, and when its lookups ran out of
+    budget: some owners are unknown then.
     """
     path, sha = checkout(repo, cache)
     deadline = Deadline(timeout)  # starts after the checkout: its git commands have their own timeouts
-    rules = codeowners.load(path)
+    rules = codeowners.load(path, repo.forge)
+    left_out = rules.note()
+    if left_out and notes is not None:
+        notes.append(f"{repo.key}: {left_out}")
+    tree = f"{repo.web_url}/{'src/branch' if repo.forge == 'gitea' else 'tree'}/{urllib.parse.quote(repo.default_branch)}"
     budget = codeowners.Budget()
     when = head_commit_time(path)
     rows = []
     unknown = 0
     for a in detect(path, skip=symlinks(path), deadline=deadline):
         deadline.check()
-        found = codeowners.owners_for(rules, a.path if a.path != "." else "", budget)
+        folder = a.kind in ("skill", "mcp")  # named by its folder: a rule for /skills/foo/ is about it
+        found = codeowners.owners_for(rules, "" if a.path == "." else f"{a.path}/" if folder else a.path, budget)
         if found is None:  # budget spent: CODEOWNERS may name someone, but we stopped looking
             unknown += 1
         owners = clean_owners(found or [])
@@ -134,7 +143,7 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
         a.owners = owners
         row = asdict(a)
         row["owner_source"] = source
-        web = f"{repo.web_url}/src/branch/{repo.default_branch}/{a.path}" if repo.forge == "gitea" else f"{repo.web_url}/tree/{repo.default_branch}/{a.path}"
+        web = f"{tree}/{urllib.parse.quote(a.path, safe='/@')}"  # a # or ? in a name would cut the link short
         row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha, last_commit=when)
         rows.append(row)
     if unknown and notes is not None:
@@ -215,19 +224,39 @@ def _version(v: object) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
+def _saved_state(state_file: Path) -> dict:
+    """state.json as the last run left it. One that is missing or does not read counts as empty: every repository is
+    then read again, which costs one long run."""
+    try:
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) and isinstance(saved.get("repos"), dict) else {}
+
+
+def _write_whole(target: Path, text: str) -> None:
+    """Replace a file in one step, so a run that is stopped half-way leaves the old one."""
+    fresh = target.with_name(target.name + ".new")
+    fresh.write_text(text, encoding="utf-8")
+    os.replace(fresh, target)
+
+
 def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | None = None) -> dict:
     """Index every repository the config lists; returns the stats (failed, kept and notes are lists of lines).
 
-    state.json: {"_version": INDEX_VERSION, "repos": {key: sha}, "kept": {key: version}}. "kept" names repositories
-    that failed after a version bump and whose rows the database keeps from that older version (until they index).
+    state.json: {"_version": INDEX_VERSION, "repos": {key: sha}, "kept": {key: version}, "sources": {key: source}}.
+    "kept" names repositories that failed after a version bump and whose rows the database keeps from that older
+    version (until they index). "sources" says which source listed a repository (Repo.source): one that a failing
+    source listed last time is not taken for removed.
     """
     timeout = repo_timeout()
     cfg = yaml.safe_load(config.read_text()) or {}
     out.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     state_file = out / "state.json"
-    saved = json.loads(state_file.read_text()) if state_file.exists() else {}
-    state = saved.get("repos", {}) if "_version" in saved else {}
+    saved = _saved_state(state_file)
+    state = saved["repos"] if "_version" in saved else {}
+    listed_by = saved["sources"] if isinstance(saved.get("sources"), dict) else {}
     kept: dict[str, int | None] = {}
     old: dict[str, tuple[str, list[str] | None]] = {}  # after a bump: key -> (sha, artifact paths) of the old output
     old_version = _version(saved.get("_version"))
@@ -247,11 +276,23 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
             kept = {str(k): _version(v) for k, v in saved_kept.items()}
     secret_envs = token_envs(cfg)
     t0 = time.time()
-    repos = list_repos(cfg.get("sources", []))
+    down: dict[str, str] = {}  # the sources that could not be listed, and why
+    try:
+        repos = list_repos(cfg.get("sources", []))
+    except SourcesFailed as e:
+        repos, down = e.repos, e.failed
+    listed_by |= {r.key: r.source for r in repos}
     if only:
         repos = [r for r in repos if only in r.key]
     stats: dict = {"repos": len(repos), "indexed": 0, "unchanged": 0, "failed": [], "kept": [], "notes": [],
                    "kinds": Counter()}
+    stats["failed"] += [redact(f"{source}: could not list its repositories, so they stay as they were: {why}", secret_envs)
+                        for source, why in down.items()]
+
+    def unlisted(key: str) -> bool:
+        """Whether this repository is missing because its source is down. Not known which source: then any may be."""
+        return bool(down) and listed_by.get(key, next(iter(down))) in down
+
     seen = set()
     for r in repos:
         seen.add(r.key)
@@ -276,26 +317,29 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
                 line += f"; still serving its rows from index version {kept[r.key]}"
             stats["failed"].append(redact(line, secret_envs))
             continue
-        target.write_text(_jsonl(rows))
+        _write_whole(target, _jsonl(rows))
         state[r.key] = sha
         kept.pop(r.key, None)
         stats["indexed"] += 1
         stats["kinds"].update(x["kind"] for x in rows)
     if not only:
-        for key in [k for k in state if k not in seen]:  # repo removed or excluded: drop it from the index
+        for key in [k for k in state if k not in seen and not unlisted(k)]:  # repo removed or excluded: drop it
             (out / f"{_safe(key)}.jsonl").unlink(missing_ok=True)
             del state[key]
-        kept = {k: v for k, v in kept.items() if k in seen}
-    else:
-        # Not attempted this run (filtered out by --only): their old rows stay under the same rule as a failure.
-        for key, (sha, paths) in old.items():
-            if key not in seen and _keep_old_rows(key, sha, old_version, paths, cache)[0]:
-                kept[key] = old_version
+        kept = {k: v for k, v in kept.items() if k in seen or unlisted(k)}
+    # Not attempted this run (filtered out by --only, or their source is down): their old rows stay under the same rule
+    # as a failure.
+    for key, (sha, paths) in old.items():
+        if key not in seen and (only or unlisted(key)) and _keep_old_rows(key, sha, old_version, paths, cache)[0]:
+            kept[key] = old_version
     stats["kept"] = sorted(kept)
     doc: dict = {"_version": INDEX_VERSION, "repos": state}
     if kept:
         doc["kept"] = kept
-    state_file.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    sources = {k: v for k, v in listed_by.items() if v and (k in state or k in kept)}
+    if sources:
+        doc["sources"] = sources
+    _write_whole(state_file, json.dumps(doc, indent=1, sort_keys=True) + "\n")
     stats["seconds"] = round(time.time() - t0, 1)
     stats["kinds"] = dict(stats["kinds"])
     stats["notes"] = [redact(n, secret_envs) for n in stats["notes"]]

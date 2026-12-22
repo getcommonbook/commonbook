@@ -38,7 +38,9 @@ Only skill folders below the top count as one entry.
 Every file named `SKILL.md` makes its folder a skill, with or without frontmatter (without one, the skill is named
 after its folder). So a template called `SKILL.md` in `docs/` turns `docs/` into one skill entry, and the documents
 next to it are no longer listed on their own. Rename such a template, for example to `SKILL.template.md`. A symlink
-named `SKILL.md` does not count, and neither does one in a folder the indexer does not read, such as `node_modules`.
+named `SKILL.md` does not count, and neither does one in a folder the indexer does not read, such as `node_modules`,
+`build`, `dist`, `vendor` or `venv`. Except for `node_modules`, those are fine as the name of a skill or MCP server
+itself: `skills/build/SKILL.md` and `mcps/build/MCP.md` are found.
 
 The owner comes from `CODEOWNERS` when the repository has one, otherwise from the repository owner.
 
