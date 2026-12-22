@@ -1378,21 +1378,62 @@ def test_every_file_that_taking_the_shared_version_touches_is_named(server):
 
 def test_the_steps_remove_first_and_write_only_what_was_named():
     text = scan_mod.FOR_THE_AGENT
+    take = text[text.index("  1. Take the shared version"):text.index("  2. Propose")]
+    assert take.index("run the scan again") < take.index("stop") < take.index("first remove")  # an edit made meanwhile
+    assert "the lines you showed are no longer the ones in the files" in take
     assert text.index("first remove the files named as only here") < text.index("then write only the files named as")
     assert "upper and lower case" in text and "left_out" in text
 
 
-def test_a_name_of_two_skills_is_refused_with_the_names_to_use(server):
+def sent_names(server):
+    server["state"].seen.clear()
+    result = run_scan(server)
+    assert result.returncode == 0, result.stderr
+    return [s["name"] for r in server["state"].seen for s in r["body"]["skills"]]
+
+
+@pytest.mark.parametrize("folder", ["zz", "invoices"])
+def test_the_name_the_scan_prints_always_means_that_skill(server, folder):
+    """Skill pdf in folder zz or invoices, and skill Invoices in folder pdf: also with the two names swapped."""
     make_skill(server["skills"], "pdf", "Invoices", "does invoices for everyone")
-    make_skill(server["skills"], "zz", "pdf", "does pdf for everyone")
+    make_skill(server["skills"], folder, "pdf", "does pdf for everyone")
     share_version(server, {"SKILL.md": b"x"})
-    assert run_scan(server).returncode == 0
-    for option in ("--leave", "--skip", "--bundle"):
-        r = run_scan(server, option, "pdf")
-        assert r.returncode == 2 and "Invoices (folder pdf), pdf (folder zz)" in r.stderr and r.stdout == "", option
-    assert "Skipped for good (0)" in run_scan(server, "--skipped").stdout
-    assert "Left as it is: pdf." in run_scan(server, "--leave", "zz").stdout
-    assert [s["shared"]["left"] for s in json.loads(run_scan(server, "--json").stdout)["skills"]] == [False, True]
+    assert sorted(sent_names(server)) == ["Invoices", "pdf"]
+    for name, other in (("pdf", "Invoices"), ("Invoices", "pdf")):
+        assert "name: " + name in json.loads(run_scan(server, "--bundle", name).stdout)["skill_md"]
+        assert "Left as it is: {}.".format(name) in run_scan(server, "--leave", name).stdout
+        assert run_scan(server, "--skip", name).returncode == 0
+        assert sent_names(server) == [other]
+        assert run_scan(server, "--unskip", name).returncode == 0
+        server["state"].seen.clear()
+        assert run_scan(server, "--exclude", name).returncode == 0
+        assert [s["name"] for s in server["state"].seen[0]["body"]["skills"]] == [other]
+    assert run_scan(server, "--skip", "pdf", "invoices").returncode == 0
+    listed = run_scan(server, "--skipped").stdout
+    assert "  - pdf (skill Invoices)" in listed and "  - {} (skill pdf)".format(folder) in listed
+
+
+def test_two_folders_of_one_name_are_told_apart_by_the_skill_name(server, tmp_path):
+    make_skill(server["skills"], "docs", "writer", "writes the docs for everyone")
+    more = tmp_path / "more"
+    make_skill(more, "docs", "reader", "reads the docs for everyone")
+    both = ("--skills-dir", str(more))
+    share_version(server, {"SKILL.md": b"x"})
+    assert run_scan(server, *both).returncode == 0
+    for option in ("--leave", "--skip", "--bundle", "--exclude"):
+        server["state"].seen.clear()
+        r = run_scan(server, *both, option, "docs")
+        assert r.returncode == 2 and "writer, reader" in r.stderr and r.stdout == "" and server["state"].seen == [], option
+    for name, other in (("writer", "reader"), ("reader", "writer")):
+        assert run_scan(server, *both, "--skip", name).returncode == 0
+        assert [s["name"] for s in json.loads(run_scan(server, *both, "--json").stdout)["skills"]] == [other]
+        assert run_scan(server, *both, "--unskip", name).returncode == 0
+    # A list from before: the folder name of a skill in another folder than the user's own still counts.
+    skip = server["config"].with_name("skills-skip.json")
+    make_skill(more, "old", "older", "does old things for everyone")
+    skip.write_text('["old"]')
+    assert [s["name"] for s in json.loads(run_scan(server, *both, "--json").stdout)["skills"]] == ["writer", "reader"]
+    assert run_scan(server, *both, "--unskip", "older").returncode == 0 and json.loads(skip.read_text()) == []
 
 
 def test_an_edit_of_a_file_too_big_to_read_asks_again(server):
