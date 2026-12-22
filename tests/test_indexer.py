@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 from commonbook.indexer import codeowners, run as runmod
 from commonbook.indexer.detect import detect
+from commonbook.sources import checkout as checkoutmod
 from commonbook.sources.forges import Repo
 
 
@@ -184,6 +186,93 @@ def test_run_is_incremental(sample, tmp_path, monkeypatch):
     _git(origin, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "more")
     s3 = runmod.run(cfg, cache, out)
     assert s3["indexed"] == 1 and s3["kinds"]["tool"] == s1["kinds"]["tool"] + 1
+
+
+def _commit(origin: Path, day: str, message: str = "change") -> None:
+    when = f"{day}T12:00:00+00:00"
+    _git(origin, "add", "-A")
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message], cwd=origin, check=True,
+                   capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+
+
+def _dated_origin(tmp_path, allow_filter: bool = True) -> Path:
+    """A repository whose items changed on different days, on a forge with or without partial clones."""
+    origin = tmp_path / "origin"
+    _w(origin, "skills/old/SKILL.md", "---\nname: old\ndescription: An old skill.\n---\n")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it.\n")
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "uploadpack.allowFilter", "true" if allow_filter else "false")
+    _commit(origin, "2026-01-01")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it twice.\n")
+    _commit(origin, "2026-02-01")
+    _w(origin, "skills/old/notes.txt", "a file of the skill\n")
+    _commit(origin, "2026-03-01")
+    _w(origin, "LICENSE", "text\n")
+    _commit(origin, "2026-04-01")
+    return origin
+
+
+def _days(origin: Path, cache: Path, notes: list[str] | None = None) -> dict[str, str | None]:
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    rows, _ = runmod.index_repo(repo, cache, notes=notes)
+    return {r["path"]: r["last_commit"] and r["last_commit"][:10] for r in rows}
+
+
+def test_last_commit_is_the_date_of_the_item_not_of_the_repository(tmp_path):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}
+    _git(origin, "checkout", "-qb", "work")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    _git(origin, "checkout", "-q", "main")
+    when = "2026-06-01T12:00:00+00:00"
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "merge", "-q", "--no-ff", "-m", "m", "work"], cwd=origin,
+                   check=True, capture_output=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+    # a merged change counts from the day it reached the default branch
+    assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-06-01"}
+
+
+def test_an_item_older_than_the_history_we_keep_has_no_date(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkoutmod, "HISTORY_DEPTH", 3)  # April, March and February; February is where it is cut off
+    assert _days(_dated_origin(tmp_path), tmp_path / "cache") == {"skills/old": "2026-03-01", "scripts/run.sh": None}
+
+
+def test_a_forge_without_partial_clones_dates_only_what_changes_from_now_on(tmp_path):
+    origin, cache = _dated_origin(tmp_path, allow_filter=False), tmp_path / "cache"
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": None}
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it three times.\n")
+    _commit(origin, "2026-05-01")
+    assert _days(origin, cache) == {"skills/old": None, "scripts/run.sh": "2026-05-01"}
+
+
+def test_a_damaged_history_is_fetched_again_and_a_failing_one_costs_only_the_dates(tmp_path, monkeypatch):
+    origin, cache = _dated_origin(tmp_path), tmp_path / "cache"
+    _days(origin, cache)
+    history = cache / checkoutmod.HISTORY / "git.example/team/tools"
+    (history / "config").write_text("[damaged\n")
+    assert _days(origin, cache)["scripts/run.sh"] == "2026-02-01"
+
+    def broken(*_):
+        raise RuntimeError("git fetch failed: no")
+
+    monkeypatch.setattr(checkoutmod, "_fetch_history", broken)
+    notes: list[str] = []
+    assert _days(origin, cache, notes) == {"skills/old": None, "scripts/run.sh": None}
+    assert notes == ["git.example/team/tools: no change dates: git fetch failed: no"]
+
+
+def test_a_skill_at_the_top_is_dated_by_its_own_files(tmp_path):
+    origin = tmp_path / "origin"
+    _w(origin, "SKILL.md", "---\nname: top\ndescription: The top skill.\n---\n")
+    _w(origin, "Readme.md", "# Top\n\nText.\n")
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    _commit(origin, "2026-01-01")
+    _w(origin, "Readme.md", "# Top\n\nMore text.\n")
+    _commit(origin, "2026-02-01")
+    _w(origin, "scripts/run.sh", "#!/bin/sh\n# Run it.\n")
+    _commit(origin, "2026-03-01")
+    assert _days(origin, tmp_path / "cache") == {".": "2026-02-01", "scripts/run.sh": "2026-03-01"}
 
 
 def test_hidden_leftovers_skipped_and_usage_fallback(tmp_path):

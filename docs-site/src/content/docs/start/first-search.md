@@ -22,11 +22,11 @@ You get the closest skills, tools, MCP servers and docs, each with its repositor
 something you know exists in your repositories: a script, a runbook or a skill of your own.
 
 :::caution
-With a small index (a handful of repositories), the closest hits can look odd. The command line search and
-`find_existing` always return the closest items they have, even when none of them fits; they do not say "nothing
-found". The example sentence above may therefore return unrelated documents on your index. This is normal: judge the
-search with a question you know the answer to. (The Claude Code hook is stricter: it hides hits below a similarity
-of 0.40 by default, see [Claude Code](../../guides/claude-code/).)
+With a small index (a handful of repositories), the closest hits can look odd. The command line search always returns the
+closest items it has, even when none of them fits. The example sentence above may therefore return unrelated documents
+on your index. This is normal: judge the search with a question you know the answer to. `find_existing` and the Claude
+Code hook are stricter: they leave out hits below a similarity of 0.40 by default, see
+[the relevance floor](../../reference/mcp/#find_existing).
 :::
 
 ## From Claude Code

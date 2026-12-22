@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..search import embed
@@ -30,6 +31,7 @@ OUTCOMES = ("reused", "extended", "built")  # must match the CHECK on events.out
 # Reuse signals from the Claude Code hook (POST /signal): a hit it showed, and a hit the agent then used.
 SIGNAL_EVENTS = ("shown", "used")  # must match the CHECK on hint_signals.event
 SIGNAL_VIAS = ("read", "bash", "skill", "webfetch", "mcp", "other")  # the tool family of a "used" signal
+ITEM_DATES_VERSION = 5  # indexer.run.INDEX_VERSION from which last_commit is the date of the item itself
 _SESSION_HASH = re.compile(r"[0-9a-f]{16}")
 _ANY_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")  # a signal field is one line: no tab or newline either
 
@@ -449,6 +451,9 @@ class Store:
                 pruned bigint NOT NULL DEFAULT 0)""")
             # The indexer version a repository was loaded from: a new version reloads it even at the same commit.
             c.execute("ALTER TABLE repos ADD COLUMN IF NOT EXISTS index_version int")
+            # Older rows hold the date of the head commit, which says nothing about the item: no date until they reload.
+            c.execute("""UPDATE artifacts SET last_commit = NULL FROM repos WHERE repos.key = artifacts.repo
+                         AND last_commit IS NOT NULL AND coalesce(index_version, 0) < %s""", (ITEM_DATES_VERSION,))
             # Every retrieval eval run (commonbook-eval --record, or the sync after a change): scores plus the cases.
             c.execute("""CREATE TABLE IF NOT EXISTS eval_runs (
                 id        bigserial PRIMARY KEY,
@@ -1118,15 +1123,21 @@ class Store:
             out.append(d)
         return out
 
-    def search(self, q: str, k: int = 5, kinds: list[str] | None = None) -> list[dict]:
+    def search(self, q: str, k: int = 5, kinds: list[str] | None = None, min_sim: float = 0.0,
+               names: Sequence[str] = ()) -> list[dict]:
+        """The rows of the k best distinct artifacts, best artifact first, every copy of each one included. Copies are
+        grouped before the ranking (the rule of results.group), so they take no places from other artifacts.
+
+        With `min_sim` above 0 the artifacts at or above that similarity, and those called one of `names` (lower case),
+        come first; the rest follows with the closest first. The caller drops the rest: then nothing below the floor
+        takes the place of something above it, and when nothing passes, the first row has the best score there is."""
         dq, sq = embed.embed_query(q)
         kind_where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""
-        kind_join = "JOIN artifacts a ON a.id = tt.artifact AND a.kind = ANY(%(kinds)s)" if kinds else ""
         sql = f"""
-        WITH d AS (
-            SELECT id, row_number() OVER (ORDER BY dist, id) AS r FROM (
-                SELECT id, embedding <=> %(v)s::vector AS dist FROM artifacts {kind_where}
-                ORDER BY dist, id LIMIT %(n)s) x),
+        WITH a AS MATERIALIZED (
+            SELECT id, path, kind, lower(btrim(name)) AS name, embedding <=> %(v)s::vector AS dist,
+                   lower(btrim(regexp_replace(summary, '\\s+', ' ', 'g'))) AS summary
+            FROM artifacts {kind_where}),
         qt AS (SELECT DISTINCT unnest(%(toks)s::bigint[]) AS tok),
         idf AS (
             SELECT qt.tok, ln((nn.n - df.n + 0.5) / (df.n + 0.5) + 1) AS idf
@@ -1134,17 +1145,32 @@ class Store:
             CROSS JOIN LATERAL (SELECT count(*)::float8 AS n FROM artifact_terms WHERE token = qt.tok) df),
         s AS (
             SELECT tt.artifact AS id, sum(idf.idf * tt.w) AS score
-            FROM idf JOIN artifact_terms tt ON tt.token = idf.tok {kind_join}
-            GROUP BY tt.artifact ORDER BY score DESC, tt.artifact LIMIT %(n)s),
-        b AS (SELECT id, row_number() OVER (ORDER BY score DESC, id) AS r FROM s),
-        f AS (SELECT id, sum(1.0 / (r + %(rrf)s)) AS score FROM (SELECT * FROM d UNION ALL SELECT * FROM b) u GROUP BY id)
-        SELECT f.score + CASE WHEN d.r = 1 AND 1 - (a.embedding <=> %(v)s::vector) >= %(rescue)s
-                              THEN 1.0 / (1 + %(rrf)s) ELSE 0 END AS fused,
-               a.repo, a.kind, a.path, a.name, a.summary, a.owners, a.owner_source, a.version,
-               a.last_commit, a.commit_sha, a.web_url, 1 - (a.embedding <=> %(v)s::vector) AS sim
-        FROM f JOIN artifacts a USING (id) LEFT JOIN d USING (id) ORDER BY fused DESC, a.id LIMIT %(k)s"""
-        args = {"v": embed.vec_literal(dq), "n": max(k * 4, 20), "toks": [int(x) for x in sq.indices.tolist()],
-                "rrf": RRF_K, "k": k, "kinds": kinds, "rescue": RESCUE_SIM}
+            FROM idf JOIN artifact_terms tt ON tt.token = idf.tok GROUP BY tt.artifact),
+        g AS (
+            SELECT kind, name, summary, CASE WHEN summary = '' THEN lower(regexp_replace(rtrim(path, '/'), '^.*/', ''))
+                                             ELSE '' END AS file,
+                   array_agg(id) AS ids, min(dist) AS dist, max(s.score) AS words
+            FROM a LEFT JOIN s USING (id) GROUP BY 1, 2, 3, 4),
+        r AS (
+            SELECT *, round((1 - dist)::numeric, 4) >= %(floor)s OR name = ANY(%(names)s::text[]) AS passes,
+                   row_number() OVER (ORDER BY dist, name, kind, summary, file) AS dr,
+                   row_number() OVER (ORDER BY words DESC NULLS LAST, name, kind, summary, file) AS br
+            FROM g),
+        f AS (
+            SELECT *, CASE WHEN dr <= %(n)s THEN 1.0 / (dr + %(rrf)s) ELSE 0 END
+                      + CASE WHEN br <= %(n)s AND words IS NOT NULL THEN 1.0 / (br + %(rrf)s) ELSE 0 END
+                      + CASE WHEN dr = 1 AND 1 - dist >= %(rescue)s THEN 1.0 / (1 + %(rrf)s) ELSE 0 END AS fused
+            FROM r),
+        t AS (
+            SELECT ids, fused, row_number() OVER (
+                ORDER BY passes DESC, CASE WHEN passes THEN 0 ELSE dist END, fused DESC, dr) AS place
+            FROM f ORDER BY place LIMIT %(k)s)
+        SELECT t.fused, x.repo, x.kind, x.path, x.name, x.summary, x.owners, x.owner_source, x.version,
+               x.last_commit, x.commit_sha, x.web_url, 1 - (x.embedding <=> %(v)s::vector) AS sim
+        FROM t JOIN artifacts x ON x.id = ANY(t.ids) ORDER BY t.place, x.repo, x.path"""
+        args = {"v": embed.vec_literal(dq), "n": max(k * 12, 20), "toks": [int(x) for x in sq.indices.tolist()],
+                "rrf": RRF_K, "k": k, "kinds": kinds, "rescue": RESCUE_SIM, "names": list(names),
+                "floor": min_sim if min_sim > 0 else -2.0}  # -2: below every cosine, so everything passes
         cols = ["score", "repo", "kind", "path", "name", "summary", "owners", "owner_source", "version",
                 "last_commit", "commit_sha", "web_url", "sim"]
         with self.pool.connection() as c:

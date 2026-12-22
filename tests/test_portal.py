@@ -914,12 +914,12 @@ def test_search_uses_the_agents_search_with_a_kind_filter_and_pages(folder, idp)
     store = FakeStore(hits=[_hit(f"tool-{i:02d}", kind="tool", path=f"bin/tool-{i:02d}") for i in range(30)])
     with _member(folder, idp, store=store) as client:
         page = client.get(portal_app.CATALOG_PATH, params={"q": "a tool", "kind": "tool"}).text
-        assert store.calls[-1] == ("search", "a tool", 21 * 3, ["tool"])  # results.find overfetches 3x
+        assert store.calls[-1] == ("search", "a tool", 21, ["tool"])
         assert page.count('<li class="result') == 20 and 'rel="next"' in page and "page=2" in page
         page = client.get(portal_app.CATALOG_PATH, params={"q": "a tool", "kind": "tool", "page": "2"}).text
         assert page.count('<li class="result') == 10 and 'rel="prev"' in page and "page=1" in page
         client.get(portal_app.CATALOG_PATH, params={"q": "x", "kind": "bogus", "page": "9999"})
-        assert store.calls[-1][3] is None and store.calls[-1][2] == (5 * 20 + 1) * 3  # capped at five pages
+        assert store.calls[-1][3] is None and store.calls[-1][2] == 5 * 20 + 1  # capped at five pages
 
 
 def test_browse_without_a_query_pages_through_the_index(folder, idp):

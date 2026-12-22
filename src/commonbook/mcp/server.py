@@ -4,7 +4,7 @@
 Tools:
 - find_existing   hybrid search over the index, grouped and rendered as Markdown for the agent. Hits whose cosine
                   similarity to the intent is below COMMONBOOK_FIND_MIN_SIM (default 0.40, the hook's floor; 0 turns
-                  it off) are left out, unless the intent names the hit exactly (see names_exactly). When none is
+                  it off) are left out, unless the intent names the hit exactly (see results.names_exactly). When none is
                   left, the answer says so and gives only the best similarity.
 - report_outcome  optional: records whether the agent reused, extended or built (built needs a reason), and who
                   reported it. The Claude Code hook measures reuse itself (POST /signal), so agents are not asked to.
@@ -20,6 +20,9 @@ Transports: stdio (default, for a local Claude Code) and streamable HTTP on /mcp
 
 HTTP also serves POST /hint for the Claude Code hook: {"intent": str, "k": 1..5} -> the top hits as compact JSON,
 so the hook can put what already exists into the agent's context without the agent having to call a tool.
+With "min_sim" (a number, the hook's own floor) only hits that pass it come back, chosen before the cut to k and with
+find_existing's exception for a name in the intent. The answer then repeats "min_sim", which tells the hook not to
+filter again. Without it (an older hook, which filters by itself) the hits at or above the default floor come first.
 It is logged like find_existing, with agent "<name>:hook".
 
 POST /signal takes the hook's reuse signals: {"event": "shown"|"used", "session": 16 hex, "via": tool family (used
@@ -113,7 +116,8 @@ from .. import review as review_mod
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
 from ..indexer.detect import clean_line
 from ..search import embed, results
-from ..search.results import FENCE_BEGIN, FENCE_END
+from ..search.results import FENCE_BEGIN, FENCE_END, FIND_MIN_SIM_DEFAULT, find_min_sim
+from ..search.results import similarity as _similarity
 from ..sources import share
 from . import accounts as accounts_mod
 from . import confirmations as confirmations_mod
@@ -173,9 +177,6 @@ AGENT_ENV = "COMMONBOOK_AGENT"
 DEFAULT_AGENT = "default"  # identity of the single COMMONBOOK_MCP_TOKEN
 AGENT_SCOPE_KEY = "commonbook.agent"  # set by BearerAuth in the ASGI scope; the SDK hands the request to the tool
 K_MAX = 20
-FIND_MIN_SIM_ENV = "COMMONBOOK_FIND_MIN_SIM"
-# Cosine similarity of a hit to the intent, the same `sim` the hook filters on (its DEFAULT_MIN_SIM, evals.MIN_SIM).
-FIND_MIN_SIM_DEFAULT = 0.40
 
 Kind = Literal["skill", "mcp", "tool", "doc"]
 Outcome = Literal["reused", "extended", "built"]
@@ -302,7 +303,8 @@ class LocalSkill(BaseModel):
 class CommonbookStore(Protocol):
     """The part of db.store.Store the tools use; tests pass a fake."""
 
-    def search(self, q: str, k: int = 5, kinds: list[str] | None = None) -> list[dict]: ...
+    def search(self, q: str, k: int = 5, kinds: list[str] | None = None, min_sim: float = 0.0,
+               names: Sequence[str] = ()) -> list[dict]: ...
 
     def record_event(self, intent: str, outcome: str, repo: str | None = None, kind: str | None = None,
                      path: str | None = None, reason: str | None = None, agent: str | None = None) -> int: ...
@@ -383,25 +385,6 @@ def caller_identity(ctx: Context, local_agent: str | None) -> str | None:
     return scope.get(AGENT_SCOPE_KEY) if scope is not None else None
 
 
-def find_min_sim(raw: str | None = None) -> float:
-    """COMMONBOOK_FIND_MIN_SIM (or `raw`): the lowest cosine similarity a find_existing hit needs. Unset or blank is
-    FIND_MIN_SIM_DEFAULT; 0 turns the floor off. Anything but a number from 0 to 1 is logged as a warning and the
-    default is used, so a typo cannot take the server down or let every weak hit through."""
-    value = os.environ.get(FIND_MIN_SIM_ENV) if raw is None else raw
-    text = (value or "").strip()
-    if not text:
-        return FIND_MIN_SIM_DEFAULT
-    try:
-        floor = float(text)
-    except ValueError:
-        floor = math.nan
-    if not (math.isfinite(floor) and 0 <= floor <= 1):
-        log.warning("%s must be a number from 0 to 1 (0 turns the floor off), not %r; using %s",
-                    FIND_MIN_SIM_ENV, text[:40], FIND_MIN_SIM_DEFAULT)
-        return FIND_MIN_SIM_DEFAULT
-    return floor
-
-
 def skill_similar_min_sim(raw: str | None = None) -> float:
     """COMMONBOOK_SKILL_SIMILAR_MIN_SIM (or `raw`): the cosine similarity from which /skills/compare calls an indexed
     skill "similar" to a local one. Unset or blank is SKILL_SIMILAR_DEFAULT. Anything but a number above 0 and at
@@ -419,56 +402,6 @@ def skill_similar_min_sim(raw: str | None = None) -> float:
                     SKILL_SIMILAR_ENV, text[:40], SKILL_SIMILAR_DEFAULT)
         return SKILL_SIMILAR_DEFAULT
     return floor
-
-
-def _similarity(hit: dict) -> float | None:
-    """The hit's cosine similarity, or None when it has none (missing, not a number, NaN or infinite)."""
-    sim = hit.get("sim")
-    if isinstance(sim, bool) or not isinstance(sim, (int, float)) or not math.isfinite(sim):
-        return None
-    return float(sim)
-
-
-# An identifier-like name: no whitespace, and at least one '-', '_', '.' or digit ("talk.sh", "netbox-sync",
-# "pdf_tools", "s3sync"). A plain word ("backup", "Usage") or a title ("Getting started") is too common to count.
-_IDENTIFIER_NAME = re.compile(r"[\w.-]*[-_.\d][\w.-]*")
-
-
-def names_exactly(hit: dict, intent: str) -> bool:
-    """True when the intent contains the hit's identifier-like name as a whole term ("is there a talk.sh?" names
-    talk.sh, "my-talk.sh" and "talk.shell" do not). Such a hit is the one the agent asked about, however low its
-    cosine similarity; dropping it would tell the agent to build what it just named."""
-    name = hit.get("name")
-    if not isinstance(name, str):
-        return False
-    name = name.strip().casefold()
-    if len(name) < 3 or not _IDENTIFIER_NAME.fullmatch(name):
-        return False
-    # Before the name: no word character, '-' or '.'; after it: no word character or '-', and no '.' that goes on
-    # with a word character (a sentence may end right after the name).
-    term = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)")
-    return term.search(intent.casefold()) is not None
-
-
-def above_floor(groups: list[dict], intent: str, min_sim: float) -> tuple[list[dict], float | None]:
-    """(kept, best_below): the groups at or above `min_sim` in their order, and the best similarity among the ones
-    left out (None when none was left out).
-
-    The floor reads the same `sim` as the hook: the cosine similarity between the intent and the artifact, which the
-    store computes for every hit, also for one that only the keyword list found or that the rescue lifted. Two
-    exceptions keep a hit: one without a usable `sim` (the hook counts that as close too) and one whose name the
-    intent contains exactly (names_exactly). A floor of 0 or less keeps everything."""
-    if min_sim <= 0:
-        return list(groups), None
-    kept: list[dict] = []
-    best_below: float | None = None
-    for g in groups:
-        sim = _similarity(g)
-        if sim is None or sim >= min_sim or names_exactly(g, intent):
-            kept.append(g)
-        else:
-            best_below = sim if best_below is None else max(best_below, sim)
-    return kept, best_below
 
 
 _FROM_ENV: object = object()
@@ -535,7 +468,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         wanted = list(dict.fromkeys(kinds)) if kinds else None
         started = time.monotonic()
         store = get_store()
-        groups, best_below = above_floor(results.find(store, intent, k, wanted), intent, floor)
+        groups, best_below = results.find_above(store, intent, k, floor, wanted)
         ms = round((time.monotonic() - started) * 1000)
         try:  # the log is for us; the agent gets its answer even when writing it fails
             store.record_search(intent, k, wanted, groups, ms, agent=caller_identity(ctx, local_agent))
@@ -604,13 +537,19 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             return JSONResponse({"error": "intent must be a non-empty string"}, status_code=400)
         if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= HINT_K_MAX:
             return JSONResponse({"error": f"k must be an integer from 1 to {HINT_K_MAX}"}, status_code=400)
+        min_sim = None
+        if "min_sim" in body:
+            min_sim = _similarity({"sim": body["min_sim"]})  # the same rule: a finite number
+            if min_sim is None:
+                return JSONResponse({"error": "min_sim must be a number"}, status_code=400)
         intent = " ".join(intent.split())[:HINT_INTENT_MAX]
         agent = request.scope.get(AGENT_SCOPE_KEY) or local_agent
         try:
-            groups = await run_in_threadpool(_hint_search, get_store, intent, k, agent)
+            groups = await run_in_threadpool(_hint_search, get_store, intent, k, agent, min_sim)
         except ToolError:
             return JSONResponse({"error": UNAVAILABLE}, status_code=503)
-        return JSONResponse({"notice": QUOTED_NOTICE, "hits": [hint_hit(g) for g in groups]})
+        answer = {"notice": QUOTED_NOTICE, "hits": [hint_hit(g) for g in groups]}
+        return JSONResponse(answer if min_sim is None else {**answer, "min_sim": min_sim})
 
     @server.custom_route(SIGNAL_PATH, methods=["POST"], include_in_schema=False)
     async def signal(request: Request) -> Response:
@@ -1384,10 +1323,14 @@ def _monotonic() -> float:  # a seam for tests
     return time.monotonic()
 
 
-def _hint_search(get_store: Callable[[], CommonbookStore], intent: str, k: int, agent: str | None) -> list[dict]:
+def _hint_search(get_store: Callable[[], CommonbookStore], intent: str, k: int, agent: str | None,
+                 min_sim: float | None) -> list[dict]:
     started = time.monotonic()
     store = get_store()
-    groups = results.find(store, intent, k)
+    if min_sim is None:  # an older hook drops weak hits after the cut to k: the ones it keeps must come first
+        groups = results.group(store.search(intent, k, min_sim=FIND_MIN_SIM_DEFAULT), k)
+    else:
+        groups, _ = results.find_above(store, intent, k, min_sim)
     ms = round((time.monotonic() - started) * 1000)
     try:
         store.record_search(intent, k, None, groups, ms, agent=f"{agent}:hook" if agent else "hook")

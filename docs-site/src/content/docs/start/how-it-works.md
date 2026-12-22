@@ -42,6 +42,20 @@ named `SKILL.md` does not count, and neither does one in a folder the indexer do
 
 The owner comes from `CODEOWNERS` when the repository has one, otherwise from the repository owner.
 
+### When an item last changed
+
+Each hit says when the item itself changed, not when its repository did. For a folder, such as a skill, every file in it
+counts. A change that came in through a merge counts from the day of the merge.
+
+To know this, the sync job keeps the last 2000 commits of each default branch next to its working copy, without file
+contents. That is a few MB per repository. An item gets no date when:
+
+- its last change is older than those commits;
+- the forge does not support partial clones. GitHub does, and Gitea does unless `DISABLE_PARTIAL_CLONE` is on. On another
+  forge, items get a date from their first change after the first sync;
+- the history could not be fetched, or took more than two minutes. The sync log says so under `index.notes`, and the next
+  commit in that repository tries again.
+
 ## How a search works
 
 The search combines meaning and words. Each description is embedded with a small multilingual model that runs on

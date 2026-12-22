@@ -33,12 +33,14 @@ class FakeStore:
     def __init__(self, hits=None):
         self.hits = hits or []
         self.searches = []
+        self.floors = []
         self.events = []
         self.logged = []
         self.closed = False
 
-    def search(self, q, k=5, kinds=None):
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=()):
         self.searches.append((q, k, kinds))
+        self.floors.append((min_sim, names))
         return list(self.hits)
 
     def record_event(self, intent, outcome, repo=None, kind=None, path=None, reason=None, agent=None):
@@ -93,10 +95,10 @@ def fake_results(monkeypatch):
         calls["to_markdown"] = result
         return "MD:" + ",".join(h["name"] for h in result["hits"])
 
-    def find(store, intent, k, kinds=None):
-        return group(store.search(intent, k * results.OVERFETCH, kinds), k)
+    def find_above(store, intent, k, min_sim, kinds=None):
+        return group(store.search(intent, k, kinds), k), None
 
-    monkeypatch.setattr(srv, "results", SimpleNamespace(find=find, group=group, present=present, to_markdown=to_markdown))
+    monkeypatch.setattr(srv, "results", SimpleNamespace(find_above=find_above, group=group, present=present, to_markdown=to_markdown))
     return calls
 
 
@@ -154,7 +156,7 @@ async def test_find_existing_overfetches_groups_and_renders(fake_results):
                                                      "kinds": ["skill", "tool", "skill"]})
     assert not r.is_error, _text(r)
     assert _text(r) == srv.QUOTED_NOTICE + "\nMD:pdf-invoices,pdf-tools"
-    assert st.searches == [("parse a pdf invoice", 4 * results.OVERFETCH, ["skill", "tool"])]
+    assert st.searches == [("parse a pdf invoice", 4, ["skill", "tool"])]
     assert fake_results["group"][1] == 4
     assert fake_results["present"][1] == "parse a pdf invoice"
 
@@ -165,7 +167,7 @@ async def test_find_existing_defaults_to_all_kinds(fake_results):
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "nightly backup"})
     assert not r.is_error
-    assert st.searches == [("nightly backup", 5 * results.OVERFETCH, None)]
+    assert st.searches == [("nightly backup", 5, None)]
 
 
 @pytest.mark.anyio
@@ -715,7 +717,7 @@ def test_hint_returns_compact_hits_and_logs_as_hook():
     assert len(first["summary"]) <= srv.HINT_SUMMARY_MAX and "\n" not in first["summary"]
     assert "owners" not in first
     assert second["sim"] is None and second["summary"] == ""
-    assert st.searches == [("beoordeel een melding", 2 * results.OVERFETCH, None)]
+    assert st.searches == [("beoordeel een melding", 2, None)]
     assert st.logged[0]["agent"] == "alice:hook" and st.logged[0]["k"] == 2
 
 
@@ -1432,7 +1434,8 @@ def test_find_floor_default_is_the_hook_and_eval_threshold():
     from commonbook import evals
 
     assert srv.FIND_MIN_SIM_DEFAULT == evals.MIN_SIM == _load_hook().DEFAULT_MIN_SIM == 0.40
-    assert srv.FIND_MIN_SIM_ENV == "COMMONBOOK_FIND_MIN_SIM"
+    assert evals.HOOK_K == _load_hook().HINT_K
+    assert results.FIND_MIN_SIM_ENV == "COMMONBOOK_FIND_MIN_SIM"
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -1440,31 +1443,31 @@ def test_find_floor_default_is_the_hook_and_eval_threshold():
 ])
 def test_find_min_sim_parses_valid_values(monkeypatch, caplog, raw, expected):
     if raw is None:
-        monkeypatch.delenv(srv.FIND_MIN_SIM_ENV, raising=False)
+        monkeypatch.delenv(results.FIND_MIN_SIM_ENV, raising=False)
     else:
-        monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
+        monkeypatch.setenv(results.FIND_MIN_SIM_ENV, raw)
     assert srv.find_min_sim() == expected
-    assert srv.FIND_MIN_SIM_ENV not in caplog.text
+    assert results.FIND_MIN_SIM_ENV not in caplog.text
 
 
 @pytest.mark.parametrize("raw", ["abc", "0,5", "-0.1", "1.01", "nan", "inf", "-inf", "40%"])
 def test_find_min_sim_invalid_value_is_the_default_with_a_warning(monkeypatch, caplog, raw):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, raw)
-    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, raw)
+    with caplog.at_level("WARNING", logger="commonbook.search"):
         assert srv.find_min_sim() == srv.FIND_MIN_SIM_DEFAULT
-    assert srv.FIND_MIN_SIM_ENV in caplog.text and "using 0.4" in caplog.text
+    assert results.FIND_MIN_SIM_ENV in caplog.text and "using 0.4" in caplog.text
 
 
 def test_find_min_sim_raw_argument_wins_over_the_environment(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.9")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0.9")
     assert srv.find_min_sim("0.2") == 0.2
 
 
 def test_build_server_reads_the_floor_once_and_warns_at_startup(monkeypatch, caplog):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "high")
-    with caplog.at_level("WARNING", logger="commonbook.mcp"):
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "high")
+    with caplog.at_level("WARNING", logger="commonbook.search"):
         srv.build_server(lambda: FakeStore())
-    assert caplog.text.count(srv.FIND_MIN_SIM_ENV) == 1
+    assert caplog.text.count(results.FIND_MIN_SIM_ENV) == 1
 
 
 @pytest.mark.anyio
@@ -1506,7 +1509,7 @@ async def test_find_existing_with_an_empty_index_still_says_no_similar_work():
 
 @pytest.mark.anyio
 async def test_find_existing_floor_zero_turns_it_off(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0")
     st = FakeStore(hits=[_floor_hit("weak.sh", 0.05), _floor_hit("negative.sh", -0.2)])
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
@@ -1516,7 +1519,7 @@ async def test_find_existing_floor_zero_turns_it_off(monkeypatch):
 
 @pytest.mark.anyio
 async def test_find_existing_floor_comes_from_the_environment(monkeypatch):
-    monkeypatch.setenv(srv.FIND_MIN_SIM_ENV, "0.7")
+    monkeypatch.setenv(results.FIND_MIN_SIM_ENV, "0.7")
     st = FakeStore(hits=[_floor_hit("good.sh", 0.65)])
     async with Client(srv.build_server(lambda: st)) as client:
         r = await client.call_tool("find_existing", {"intent": "rotate the nightly logs"})
@@ -1548,11 +1551,11 @@ async def test_find_existing_keeps_a_hit_without_a_similarity():
 def test_above_floor_keeps_order_and_reports_the_best_left_out():
     groups = [_floor_hit("a", 0.2), _floor_hit("b", 0.5), _floor_hit("c", 0.35), _floor_hit("d", None),
               _floor_hit("e", float("nan")), _floor_hit("f", True)]
-    kept, best = srv.above_floor(groups, "x", 0.4)
+    kept, best = results.above_floor(groups, "x", 0.4)
     assert [g["name"] for g in kept] == ["b", "d", "e", "f"]  # no usable sim (None, NaN, a bool) counts as close
     assert best == 0.35
-    assert srv.above_floor(groups, "x", 0.0) == (groups, None)
-    assert srv.above_floor([], "x", 0.4) == ([], None)
+    assert results.above_floor(groups, "x", 0.0) == (groups, None)
+    assert results.above_floor([], "x", 0.4) == ([], None)
 
 
 @pytest.mark.parametrize("name, intent, expected", [
@@ -1572,7 +1575,7 @@ def test_above_floor_keeps_order_and_reports_the_best_left_out():
     ("x.py", "x.py", True),
 ])
 def test_names_exactly(name, intent, expected):
-    assert srv.names_exactly({"name": name}, intent) is expected
+    assert results.names_exactly({"name": name}, intent) is expected
 
 
 def test_hint_is_not_floored_by_find_existing():
@@ -1582,6 +1585,54 @@ def test_hint_is_not_floored_by_find_existing():
         r = client.post("/hint", json={"intent": "rotate logs", "k": 1}, headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200, r.text
     assert [h["name"] for h in r.json()["hits"]] == ["weak.sh"]  # the hook applies its own COMMONBOOK_HINT_MIN_SIM
+    assert "min_sim" not in r.json()  # only a hook that sends its floor is told that the server applied it
+
+
+# Good hits that rank below weak ones: a cut to k before the floor would lose them.
+MIXED_HITS = [_floor_hit("weak-1.sh", 0.31), _floor_hit("good-1.sh", 0.61), _floor_hit("weak-2.sh", 0.3),
+              _floor_hit("weak-3.sh", 0.2), _floor_hit("good-2.sh", 0.5), _floor_hit("good-3.sh", 0.45),
+              _floor_hit("good-4.sh", 0.41)]
+
+
+@pytest.mark.anyio
+async def test_find_existing_returns_k_hits_when_k_pass_the_floor():
+    st = FakeStore(hits=MIXED_HITS)
+    async with Client(srv.build_server(lambda: st, min_sim=0.40)) as client:
+        await client.call_tool("find_existing", {"intent": "rotate the nightly logs", "k": 3})
+    assert [h["name"] for h in st.logged[0]["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"]
+
+
+def _hint_post(st, **body):
+    with TestClient(_hint_app(st)) as client:
+        return client.post("/hint", json={"intent": "rotate logs", **body}, headers={"Authorization": f"Bearer {ALICE}"})
+
+
+def test_hint_applies_the_floor_the_hook_sends_before_the_cut():
+    st = FakeStore(hits=[*MIXED_HITS, _floor_hit("talk.sh", 0.1)])
+    r = _hint_post(st, k=3, min_sim=0.45)
+    assert [h["name"] for h in r.json()["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"] and r.json()["min_sim"] == 0.45
+    assert [h["name"] for h in st.logged[0]["hits"]] == ["good-1.sh", "good-2.sh", "good-3.sh"]
+    r = _hint_post(st, k=3, min_sim=0.6, intent="where is talk.sh")  # the name in the prompt keeps it, as in find_existing
+    assert [h["name"] for h in r.json()["hits"]] == ["good-1.sh", "talk.sh"]
+    assert _hint_post(st, k=3, min_sim=0.9).json()["hits"] == []
+    assert len(_hint_post(st, k=5, min_sim=0).json()["hits"]) == 5
+
+
+def test_hint_without_a_floor_asks_the_store_for_close_hits_first():
+    st = FakeStore(hits=MIXED_HITS)
+    r = _hint_post(st, k=3)
+    assert len(r.json()["hits"]) == 3  # a hook from before min_sim filters by itself, maybe with a lower floor
+    assert st.floors == [(srv.FIND_MIN_SIM_DEFAULT, ())]
+
+
+@pytest.mark.parametrize("bad", ["0.4", True, None, [], "NaN", "1e999", "1" + "0" * 400])
+def test_hint_refuses_a_floor_that_is_not_a_number(bad):
+    body = json.dumps({"intent": "rotate logs", "min_sim": bad})
+    if isinstance(bad, str) and bad != "0.4":
+        body = '{"intent": "rotate logs", "min_sim": ' + bad + "}"
+    with TestClient(_hint_app(FakeStore())) as client:
+        r = client.post("/hint", content=body, headers=JSON_HEADERS)
+    assert r.status_code == 400 and "min_sim" in r.json()["error"]
 
 
 # ---------- POST /skills/compare (which local skills does the index already have) ----------

@@ -1,8 +1,8 @@
 # Retrieval eval: does Commonbook surface the right artifact?
 
 `gold.tsv` holds the tasks you expect your agents to have, each with the artifact that should come up, plus prompts
-that have nothing to find. `commonbook-eval` searches through `results.find()`, the same path as `find_existing`
-and the hook, and scores the result. Nothing is written to the `searches` log; `--record` stores the run in
+that have nothing to find. `commonbook-eval` searches every task twice, once as `find_existing` does and once as the hook
+does, and scores what the agent would get. Nothing is written to the `searches` log; `--record` stores the run in
 `eval_runs`, which `GET /metrics` shows.
 
 **The shipped `gold.tsv` is an example.** It describes a made-up organisation (`acme`, with the repos
@@ -15,10 +15,10 @@ recall, so do not tune against differences smaller than that.
 
 | Measure | Meaning |
 |---|---|
-| recall@1, recall@5 | the expected artifact (or a copy of it) is first, or in the top 5 |
+| recall@1, recall@5 | the expected artifact (or a copy of it) is first, or in the 5 results of `find_existing`, above its floor (`COMMONBOOK_FIND_MIN_SIM`) |
 | MRR@5 | mean of 1/rank over the tasks |
-| shown by hook | found, and at or above the hook's 0.40 similarity, so the agent actually sees it |
-| false alarms | prompts with nothing to find that still get a hit at or above 0.40 |
+| shown by hook | in the 3 results of the hook, above its floor (0.40, `--min-sim`) |
+| false alarms | prompts with nothing to find that still get a hit from the hook |
 
 ```sh
 commonbook-eval --gold evals/retrieval/gold.tsv                     # summary plus every miss

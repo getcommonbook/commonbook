@@ -2,6 +2,16 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## To index format 5
+
+The first sync after the upgrade reads every repository again, because each item now gets
+[its own change date](../../start/how-it-works/#when-an-item-last-changed). Search keeps answering meanwhile. After that
+sync no item shows the date of its repository any more, and an item without a known date says so.
+
+The retrieval eval now scores what agents get, so recall, MRR and "shown by hook" can drop without a change in the
+search. Look at a `--min-recall5` gate or an alert on `commonbook_eval_score` before you upgrade. See
+[Search quality](../../guides/search-quality/).
+
 ## From 0.1.0 to 0.2.0
 
 1. Back up the database. For example:

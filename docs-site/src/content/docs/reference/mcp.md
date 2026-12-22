@@ -27,9 +27,17 @@ Hits below the floor are not listed, so a weak match is not presented as an answ
 says that explicitly and gives only the best score, for example
 `Nothing in the index matched strongly enough, so building is fine (best similarity 0.371, floor 0.4).`
 Two kinds of hit are kept below the floor: one whose intent names it literally (an identifier-like name such as
-`talk.sh` or `netbox-sync`), and one without a usable score. Fewer than `k` results can therefore come back.
+`talk.sh` or `netbox-sync`), and one without a usable score. The floor works on the whole index, before the cut to `k`:
+fewer than `k` results means that no more items pass.
 An invalid value logs a warning at start and falls back to `0.40`. `COMMONBOOK_FIND_MIN_SIM=0` switches the floor off. See
 [Environment](../environment/).
+
+**Copies.** Copies of one item (same kind, name and summary) are one result, with the others under "also in". The copy
+with an owner in `CODEOWNERS` is shown, then the one in the fewest folders, then the first by repository and path.
+
+**Last change.** The date is that of the last commit that touched the item: its file, or any file in its folder. It says
+"update date unknown" when that commit is too old to know about, see
+[How it works](../../start/how-it-works/#when-an-item-last-changed).
 
 ### `report_outcome`
 
@@ -469,7 +477,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | Path | Token | What |
 |---|---|---|
 | `POST /mcp` | yes | MCP (streamable HTTP) |
-| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Limits below |
+| `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Optional `min_sim` and limits below |
 | `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
@@ -487,6 +495,10 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 - the `Content-Type` must be `application/json` (415 otherwise);
 - a request that carries an `Origin` header is refused (403) unless the server listens on loopback and the origin is
   a loopback one. No browser client uses these routes. `/metrics` gets the same Host and Origin checks.
+
+`POST /hint` also takes `min_sim`, the least cosine similarity a hit needs. The server then returns up to `k` hits that
+pass, with the same exception for a literal name as `find_existing`, and repeats `min_sim` in the answer. Without it
+nothing is dropped, and hits of 0.40 or more come first. Anything but a number is a 400.
 
 The `POST /signal` body has exactly these fields; anything else is a 400:
 

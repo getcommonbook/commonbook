@@ -29,16 +29,17 @@ from pathlib import Path
 
 import yaml
 
-from ..sources.checkout import cached_head, checkout, head_commit_time, symlinks
+from ..sources.checkout import cached_head, checkout, last_changes, symlinks
 from ..sources.forges import Repo, list_repos
 from . import codeowners
-from .detect import Deadline, clean_line, clean_owners, detect
+from .detect import Artifact, Deadline, clean_line, clean_owners, detect
 
 # Bump when detection or the output format changes: a run with a new version re-reads every repository.
 # 3: no symlinks followed, text fields cleaned (an index written by 2 may hold content from outside a repository).
 # 4: the files of a skill folder below the top of a repository are part of the skill, no tool or doc entries of their
 #    own; a SKILL.md at the top keeps the repository's tools and docs (only its top README.md is the skill's).
-INDEX_VERSION = 4
+# 5: last_commit is when the item itself changed; before it was the date of the head commit (store.ITEM_DATES_VERSION).
+INDEX_VERSION = 5
 # The first version that never follows a symlink: rows from an older one may hold content from outside a repository.
 NO_SYMLINKS_VERSION = 3
 TIMEOUT_ENV = "COMMONBOOK_INDEX_REPO_TIMEOUT"
@@ -108,21 +109,38 @@ def _lines(text: str) -> list[str]:
     return [x for x in text.split("\n") if x.strip()]
 
 
+def _item_dates(repo: Repo, cache: Path, root: Path, sha: str, items: list[Artifact],
+                notes: list[str] | None) -> list[str | None]:
+    """Per item the time of its last change (sources.checkout.last_changes), None when unknown. No history costs the
+    dates, never the repository: `notes` gets a line."""
+    # A skill at the top of a repository is its SKILL.md and README.md; the other files are items of their own.
+    top = [p.name for p in root.iterdir() if p.name == "SKILL.md" or p.name.lower() == "readme.md"]
+    files = [top if (a.kind, a.path) == ("skill", ".") else [a.path] for a in items]
+    try:
+        changed = last_changes(repo, cache, sha, {f for group in files for f in group})
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        if notes is not None:
+            notes.append(f"{repo.key}: no change dates: {e}")
+        return [None] * len(items)
+    return [max((changed[f] for f in group if f in changed), default=None) for group in files]
+
+
 def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
                notes: list[str] | None = None) -> tuple[list[dict], str]:
     """Check out one repository and return its rows and head commit.
 
     `timeout`: seconds for reading the checkout (detect and CODEOWNERS); past it IndexTimeout is raised and no rows
-    are returned. `notes`: receives a line when the CODEOWNERS lookups ran out of budget, so some owners are unknown.
+    are returned. `notes`: receives a line when some owners are unknown because the CODEOWNERS lookups ran out of
+    budget, and when the change dates are unknown because there is no history.
     """
     path, sha = checkout(repo, cache)
     deadline = Deadline(timeout)  # starts after the checkout: its git commands have their own timeouts
     rules = codeowners.load(path)
     budget = codeowners.Budget()
-    when = head_commit_time(path)
     rows = []
     unknown = 0
-    for a in detect(path, skip=symlinks(path), deadline=deadline):
+    items = detect(path, skip=symlinks(path), deadline=deadline)
+    for a in items:
         deadline.check()
         found = codeowners.owners_for(rules, a.path if a.path != "." else "", budget)
         if found is None:  # budget spent: CODEOWNERS may name someone, but we stopped looking
@@ -135,8 +153,10 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
         row = asdict(a)
         row["owner_source"] = source
         web = f"{repo.web_url}/src/branch/{repo.default_branch}/{a.path}" if repo.forge == "gitea" else f"{repo.web_url}/tree/{repo.default_branch}/{a.path}"
-        row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha, last_commit=when)
+        row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha)
         rows.append(row)
+    for row, when in zip(rows, _item_dates(repo, cache, path, sha, items, notes)):
+        row["last_commit"] = when
     if unknown and notes is not None:
         notes.append(f"{repo.key}: CODEOWNERS lookups stopped after {budget.steps} NFA steps; "
                      f"{unknown} artifacts name the repository owner instead")
