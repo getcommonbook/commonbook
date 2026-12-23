@@ -273,8 +273,8 @@ preview and the next index run.
 **Shared skills and MCP servers** on the admin page lists what is in the shared repository now, and below it what was
 withdrawn. Only administrators can open it.
 
-**Withdraw** asks for a confirmation that names the skill, then removes the files in its folder with one commit on the
-default branch.
+**Withdraw** asks for a confirmation that names the skill, then removes the files in its folder. Commonbook makes one
+commit on a new branch, opens a pull request for it and merges that at once.
 
 - `get_skill` and `get_mcp` no longer find it from that moment.
 - `find_existing` can show it until the next index run. A run starts at most 15 minutes after the last one ended,
@@ -283,8 +283,8 @@ default branch.
 
 **Put back an earlier version**: open the skill in the list and choose **Show differences** at a version. The page shows
 per file what comes back and what goes away, compared with what is shared now. **Put back this version** then writes
-that version as one new commit on top. The history stays, so you can undo this the same way. A withdrawn skill is put
-back from the list of withdrawn ones.
+that version on top, with a pull request that is merged at once. The history stays, so you can undo this the same way.
+A withdrawn skill is put back from the list of withdrawn ones.
 
 - An earlier version passes the same checks as a new proposal: private details, invisible characters, paths, frontmatter
   and limits. The name in its `SKILL.md` must also belong to the folder, or `get_skill` could not find it. When it
@@ -304,6 +304,11 @@ Both are refused when the skill changed after you opened it: refresh and look ag
 and puts back one thing at a time. An action that waits longer than 15 seconds for another one is refused; try it
 again. When somebody changes the storage repository itself at the same moment, the page says that the result is not
 what you asked for.
+
+The pull requests of these two are only on the forge. The admin page does not list them as proposals, and nobody can
+approve or reject them there. When the forge does not merge one, Commonbook closes it, removes its branch and says that
+nothing was changed. If Commonbook stops halfway, a pull request from a branch that starts with `commonbook/` can stay
+open. It changes nothing; close it on the forge.
 
 Both are in the [audit trail](#audit-trail). When the forge does not say in time whether it made the change, the entry
 ends with `(outcome unknown)`: the change can still have been made. An approval without an answer gets the same entry.
@@ -354,11 +359,9 @@ Create an empty repository on your Gitea server for the shared skills, for examp
 organisation. Commonbook is its only writer. Then:
 
 - Create a bot account on that Gitea server and give it **write access to that one repository**, and to nothing else.
-- The bot **must be allowed to merge** in that repository, because approving merges. If the repository's rules do not
-  let this account merge, the merge is refused and the admin page says the proposal cannot be approved.
-- The bot must be allowed to push to the default branch, because withdrawing and putting back an earlier version are
-  commits on it. If branch protection does not allow that, those two are refused and the page says so. Sharing and
-  approving work without it.
+- The bot **must be allowed to merge** in that repository, because approving, withdrawing and putting back an earlier
+  version all merge a pull request. If the repository's rules do not let this account merge, the merge is refused and
+  the admin page says so. The bot does not need to push to the default branch, so branch protection can forbid that.
 - Create an access token for the bot. The server uses the repository API with it: it reads the default branch,
   changes files in one commit, reads commits, files and folders, opens, edits, merges and closes pull
   requests, and deletes branches. Give the token
