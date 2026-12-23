@@ -28,7 +28,7 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.4
+## Known limitations in v0.5
 
 - **Static bearer tokens, no limit on how often an agent asks.** Use long random tokens (`openssl rand -hex 32`). The
   server refuses a `COMMONBOOK_MCP_TOKEN` under 32 characters, and so does `commonbook-mcp --hash-token`, but it cannot
@@ -81,6 +81,11 @@ the user's skip list; `COMMONBOOK_HINT_SCAN_DAYS=0` stops it. The server answers
 with digests of the shared skills of the same name, and the scan compares the local files with them on the machine itself.
 It never changes a skill. No skill's text is sent without the user's yes. More in the docs:
 `docs-site/src/content/docs/guides/claude-code.md`, section "What leaves your machine".
+
+## Code scanning
+
+GitHub scans every pull request and the default branch with CodeQL. Why an alert was closed, with what we tested, is in
+[docs/code-scanning.md](docs/code-scanning.md).
 
 ## Image scanning in CI
 

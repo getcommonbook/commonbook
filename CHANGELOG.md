@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-23)
 
+Upgrade note, from 0.4.0: installed hooks need no change, and neither does the database. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+- Docs: `docs/code-scanning.md` says why each closed CodeQL alert was closed, and what was tested.
 - A server with another embedding model than the index refuses to search and names both models in its log. It used to
   compare vectors of two models, which gives wrong hits, or a database error that did not say why. Give the server and
   the sync the same `COMMONBOOK_DENSE_MODEL` and `COMMONBOOK_SPARSE_MODEL`.

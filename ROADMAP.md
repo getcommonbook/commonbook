@@ -13,6 +13,8 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   a sync that carries on when one git source is down.
 - v0.4.0: fewer hints on prompts that ask for no new work, and a scan that says when a local skill differs from the
   shared version.
+- v0.5.0: a preview of what approving a proposal puts in the index, withdrawing a shared skill or putting back an earlier
+  version, and the outcome of a proposal for the agent that made it.
 
 ## Not built
 

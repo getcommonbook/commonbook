@@ -2,6 +2,28 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.4.0 to 0.5.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.4.0.dump`.
+2. If you changed the embedding model, check that the server and the sync have the same `COMMONBOOK_DENSE_MODEL` and
+   `COMMONBOOK_SPARSE_MODEL`. From this version the server refuses to search when its model is not that of the index.
+3. Check out the tag `v0.5.0`, then run `docker compose build --pull` and `docker compose up -d`.
+
+Installed hooks need no change. The tables of the database stay the same, so you can go back to 0.4.0. That version shows
+the new audit entries with the word "token" in front of the name.
+
+### Withdraw and put back
+
+An administrator can now [withdraw what is shared, or put back an earlier version](../../guides/share-skills/). The bot
+account needs no new rights. If the default branch of your storage repository requires approvals or status checks, the
+forge refuses these two actions. Sharing and approving work as before.
+
+### Calls to the admin API
+
+A script that rejects proposals with a body must send `Content-Type: application/json` and a JSON object. Without a body
+the call works as it did.
+
 ## From 0.3.0 to 0.4.0
 
 1. Back up the database. For example:
