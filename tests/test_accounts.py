@@ -5,6 +5,7 @@ The SQL of db/store.py is tested against a real Postgres in test_store.py (COMMO
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -194,6 +195,10 @@ class FakeAccountStore:
         self._up()
         self._audit(action, self._actor(actor), target_token=name, proposal=number)
 
+    def record_shared(self, action, what, actor):
+        self._up()
+        self._audit(action, self._actor(actor), target_token=what)
+
     def proposal_handlers(self, numbers):
         self._up()
         return {(e["proposal"], e["target_token"]): self._who(e["actor"]) or "a removed person"
@@ -299,6 +304,75 @@ def test_every_route_needs_an_administrator(gitea, idp, store, method, path, bod
                 assert r.headers["cache-control"] == "no-store"
         r = _call(client, method, path, body, PAGE if method == "POST" else None)
         assert r.status_code in (200, 201, 404, 409), r.text  # the token admin already changed it, or it is gone
+
+
+def test_withdrawing_and_putting_back_is_for_administrators_and_is_audited(gitea, idp, store):
+    from test_share import _put
+
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    commit = gitea.record("first")
+    client, _ = _setup(gitea, store, idp)
+    where = f"{srv.ADMIN_SHARED}/skill/water-garden"
+    with client:
+        version = client.get(srv.ADMIN_SHARED, headers=_as(ALICE)).json()["shared"][0]["version"]
+        withdraw, restore = {"version": version}, {"commit": commit, "version": ""}
+        assert _sign_in(client, idp, USER).status_code == 403  # a person who is not an administrator: no session
+        routes = [("GET", srv.ADMIN_SHARED, None), ("GET", where + "/versions", None),
+                  ("GET", f"{where}/changes?commit={commit}", None), ("POST", where + "/withdraw", withdraw),
+                  ("POST", where + "/restore", restore)]
+        for method, path, body in routes:
+            assert srv.ADMIN_SESSION_PATHS.fullmatch(path.partition("?")[0]), path
+            assert _call(client, method, path, body).status_code == 401
+            refused = _call(client, method, path, body, _as(BOB))
+            assert refused.status_code == 403 and refused.headers["cache-control"] == "no-store"
+        for path in (where, where + "/other", f"{srv.ADMIN_SHARED}/skill/../withdraw", f"{srv.ADMIN_SHARED}/tool/x/withdraw"):
+            assert not srv.ADMIN_SESSION_PATHS.fullmatch(path), path
+
+        assert _sign_in(client, idp, ADMIN).status_code == 303
+        for path, body in ((where + "/withdraw", withdraw), (where + "/restore", restore)):
+            for headers in ({}, {"Origin": "https://evil.example", "Content-Type": "application/json"},
+                            {"Origin": PUBLIC, "Content-Type": "text/plain"}):
+                assert client.post(path, headers=headers, content=json.dumps(body)).status_code in (403, 415)
+        assert store.entries == [] and "skills/water-garden/SKILL.md" in gitea._files_of("main")
+
+        assert client.post(where + "/withdraw", headers=PAGE, json=withdraw).json() == {"ok": True, "note": ""}
+        assert client.post(where + "/withdraw", headers=PAGE, json=withdraw).status_code == 404  # refused: no entry
+        assert client.post(where + "/restore", headers=_as(ALICE), json=restore).json() == {"ok": True, "note": ""}
+        entries = client.get(acc.AUDIT_PATH, headers=_as(ALICE)).json()["entries"]
+        assert [(e["action"], e["actor"]) for e in entries] == [("shared_restore", "token alice"), ("shared_withdraw", "Ada Admin")]
+        assert [e["target_token"] for e in store.entries] == ["skill water-garden",
+                                                              f"skill water-garden (version of commit {commit[:12]})"]
+        store.down = True  # done in the storage repository by now: the answer says the audit lacks it
+        done = client.post(where + "/withdraw", headers=_as(ALICE), json=withdraw).json()
+        assert done["ok"] is True and "could not be written to the audit trail" in done["note"]
+        store.down = False
+
+
+def test_an_action_without_an_answer_is_in_the_audit_as_unknown(gitea, store, monkeypatch, caplog):
+    from test_share import _put
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0.0)
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    gitea.record("first")
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Pdf Tools"))
+    client, _ = _setup(gitea, store)
+    where = f"{srv.ADMIN_SHARED}/skill/water-garden/withdraw"
+    with client:
+        version = {"version": client.get(srv.ADMIN_SHARED, headers=_as(ALICE)).json()["shared"][0]["version"]}
+        gitea.change_status = gitea.merge_status = 500
+        assert client.post(where, headers=_as(ALICE), json=version).status_code == 503
+        sha = {"sha": gitea.pulls[7]["head"]["sha"]}
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json=sha).status_code == 502
+        assert [(e["action"], e["target_token"]) for e in store.entries] == [
+            ("shared_withdraw", "skill water-garden (outcome unknown)"), ("proposal_approve", "pdf-tools (outcome unknown)")]
+        store.down = True
+        lost = client.post(where, headers=_as(ALICE), json=version)
+        assert lost.status_code == 503 and "could not be written to the audit trail" in lost.json()["error"]
+        store.down = False
+        gitea.change_status = 403  # a clear refusal: nothing was done
+        assert client.post(where, headers=_as(ALICE), json=version).status_code == 409 and len(store.entries) == 2
+    assert "withdraw skill water-garden (outcome unknown)" in _log(caplog)
 
 
 def test_a_forged_role_session_is_refused(gitea, idp, store):

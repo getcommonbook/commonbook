@@ -66,6 +66,240 @@ table.cards .btn{overflow-wrap:normal}
 @media (prefers-reduced-motion:no-preference){.btn{transition:background-color .15s,border-color .15s}}
 """
 
+# What is shared now: withdraw it, or put back an earlier version. In PAGE at the markers <!--SHARED_SECTION--> and
+# /*SHARED_SCRIPT*/.
+SHARED_SECTION: str = r"""
+  <section id="shared-view" class="section" aria-labelledby="shared-title" tabindex="-1" hidden>
+    <h2 id="shared-title"><!--icon:inbox-->Shared skills and MCP servers</h2>
+    <p class="hint">What agents can fetch from the shared repository now. Withdraw one, or put back an earlier version. After
+      either, agents fetch what is there at once. Searches follow after the next index run: it starts at most 15 minutes
+      after the last one ended, unless your setup has another COMMONBOOK_SYNC_INTERVAL. Copies that people installed
+      earlier stay on their machines.</p>
+    <p class="status" id="shared-status" role="status" aria-live="polite" tabindex="-1"></p>
+    <div id="shared"></div>
+  </section>
+"""
+
+SHARED_SCRIPT: str = r"""
+  // ----- what is shared now: withdraw it, or put back an earlier version -----
+  var SHARED = "/admin/api/shared";
+  var SHARED_WAIT_MS = 90000;  // the server reads or writes every file, and looks again when the storage is slow
+  var sharedSerial = 0;
+  var shared = {
+    view: document.getElementById("shared-view"),
+    status: document.getElementById("shared-status"),
+    list: document.getElementById("shared")
+  };
+
+  function sharedStatus(text, kind) {
+    shared.status.textContent = text || "";
+    shared.status.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function clearShared() {
+    sharedSerial++;
+    shared.view.hidden = true;
+    shared.list.textContent = "";
+    sharedStatus("", "");
+  }
+
+  function sharedPath(item, what) {
+    return SHARED + "/" + encodeURIComponent(item.kind) + "/" + encodeURIComponent(item.name) + "/" + what;
+  }
+
+  function sharedLabel(item) { return item.kind === "mcp" ? "MCP server" : "skill"; }
+
+  function validShared(item) {
+    return item && typeof item === "object" && typeof item.name === "string" && (item.kind === "skill" || item.kind === "mcp");
+  }
+
+  function loadShared() {
+    var serial = ++sharedSerial;
+    shared.view.hidden = false;
+    function show(node) {
+      shared.list.textContent = "";
+      shared.list.removeAttribute("aria-busy");
+      if (node) { shared.list.appendChild(node); }
+    }
+    if (!shared.list.children.length) { shared.list.appendChild(make("p", "hint", "Loading...")); }
+    shared.list.setAttribute("aria-busy", "true");
+    request("GET", SHARED).then(function (result) {
+      if (serial !== sharedSerial || handleAuth(result.status, result.body)) { return; }
+      var body = result.body;
+      if (result.status !== 200 || !body || !Array.isArray(body.shared) || !Array.isArray(body.withdrawn)) {
+        show(make("p", "error", errorText(result.status, body)));
+        return;
+      }
+      var now = body.shared.filter(validShared), gone = body.withdrawn.filter(validShared);
+      show(now.length ? null : make("p", "none", "Nothing is shared yet."));
+      now.forEach(function (item) { shared.list.appendChild(renderShared(item, false)); });
+      if (gone.length) {
+        shared.list.appendChild(make("h3", "", "Withdrawn"));
+        gone.forEach(function (item) { shared.list.appendChild(renderShared(item, true)); });
+      }
+    }, function (err) { if (serial === sharedSerial) { show(make("p", "error", err.message)); } });
+  }
+
+  // One skill or MCP server, folded: its versions are asked for when it is opened.
+  function renderShared(item, gone) {
+    var box = make("details", "handled");
+    var summary = make("summary", "");
+    summary.appendChild(make(gone ? "h4" : "h3", "", item.name));
+    var facts = make("div", "facts");
+    facts.appendChild(make("span", "chip", item.kind === "mcp" ? "MCP server" : "Skill"));
+    if (gone) {
+      var when = make("span", "hint", "withdrawn ");
+      when.appendChild(timeNode(item.at, "on an unknown date"));
+      facts.appendChild(when);
+    }
+    summary.appendChild(facts);
+    box.appendChild(summary);
+    var inside = make("div", "proposal");
+    box.appendChild(inside);
+    if (!gone) {
+      var actions = make("div", "actions");
+      var withdraw = actionButton("Withdraw", "btn danger", item.name);
+      withdraw.addEventListener("click", function () {
+        askConfirm(withdraw, "Withdraw " + item.name + "?", "From then on agents cannot fetch this " + sharedLabel(item) +
+          ", and after the next index run they cannot find it either. Copies that people installed stay on their machines. " +
+          "A new version of it that waits for approval cannot be approved while it is withdrawn. You can put it back here.",
+          "Yes, withdraw", true, function () {
+            sharedDo(withdraw, item, "withdraw", { version: String(item.version || "") }, "Withdrew " + item.name +
+              ": agents can no longer fetch it. Searches can show it until the next index run.");
+          });
+      });
+      actions.appendChild(withdraw);
+      inside.appendChild(actions);
+    }
+    var earlier = make("div", "");
+    inside.appendChild(earlier);
+    box.addEventListener("toggle", function () {
+      if (box.open && !earlier.children.length) { loadVersions(item, earlier); }
+    });
+    return box;
+  }
+
+  // Fill `target` with what GET `path` answers, or with why there is no answer.
+  function sharedInto(path, target, render) {
+    target.textContent = "";
+    target.appendChild(make("p", "hint", "Loading..."));
+    request("GET", path, undefined, SHARED_WAIT_MS).then(function (result) {
+      if (!target.isConnected || handleAuth(result.status, result.body)) { return; }
+      target.textContent = "";
+      if (result.status !== 200 || !result.body) {
+        target.appendChild(make("p", "error", errorText(result.status, result.body)));
+        return;
+      }
+      render(result.body);
+    }, function (err) {
+      target.textContent = "";
+      target.appendChild(make("p", "error", err.message));
+    });
+  }
+
+  function loadVersions(item, target) {
+    sharedInto(sharedPath(item, "versions"), target, function (body) {
+      var found = (Array.isArray(body.versions) ? body.versions : []).filter(function (v) {
+        return v && typeof v === "object" && typeof v.commit === "string";
+      });
+      target.appendChild(make("h4", "", "Earlier versions"));
+      if (!found.length) { target.appendChild(make("p", "none", "There is no earlier version.")); return; }
+      var list = make("ul", "");
+      var differences = make("div", "");
+      found.forEach(function (version) {
+        var line = make("li", "");
+        line.appendChild(timeNode(version.at, "date unknown"));
+        line.appendChild(document.createTextNode(", " + String(version.title || "no title") + " "));
+        var look = make("button", "btn sm soft", "Show differences");
+        look.type = "button";
+        look.setAttribute("aria-label", "Show differences with the version of " + formatDate(version.at) + " of " + item.name);
+        look.addEventListener("click", function () { loadChanges(item, version, differences); });
+        line.appendChild(look);
+        list.appendChild(line);
+      });
+      target.appendChild(list);
+      target.appendChild(differences);
+    });
+  }
+
+  function loadChanges(item, version, target) {
+    sharedInto(sharedPath(item, "changes") + "?commit=" + encodeURIComponent(version.commit), target, function (body) {
+      var changes = (Array.isArray(body.changes) ? body.changes : []).filter(function (c) {
+        return c && typeof c === "object" && typeof c.path === "string";
+      });
+      var title = make("h4", "", "Putting back the version of " + formatDate(version.at));
+      title.tabIndex = -1;
+      target.appendChild(title);
+      target.appendChild(make("p", "hint", body.current ?
+        "Compared with what is shared now. Lines with + come back, lines with - go away." :
+        "It is withdrawn now, so every file comes back."));
+      changes.forEach(function (change) { target.appendChild(renderSharedChange(change, item.name)); });
+      var same = stringList(body.same), unmarked = stringList(body.unmarked), marked = stringList(body.marked);
+      if (same.length) { target.appendChild(make("p", "hint", "Not changed: " + same.join(", "))); }
+      if (unmarked.length) {
+        target.appendChild(make("p", "hint", "Comes back without its mark as an executable file: " + unmarked.join(", ")));
+      }
+      if (marked.length) {
+        target.appendChild(make("p", "hint", "Stays marked as an executable file, which it was not then: " + marked.join(", ")));
+      }
+      if (body.problem) {
+        target.appendChild(make("p", "error", "This version cannot be put back: " + String(body.problem) + "."));
+      } else if (!changes.length) {
+        target.appendChild(make("p", "none", "This version has the same files as what is shared now."));
+      } else {
+        var actions = make("div", "actions");
+        var restore = actionButton("Put back this version", "btn", item.name);
+        restore.addEventListener("click", function () {
+          askConfirm(restore, "Put back this version of " + item.name + "?", "The files become what this page shows (commit " +
+            version.commit.slice(0, 12) + "), as a new commit. If something changed since, the server refuses. Agents can " +
+            "fetch it at once and find it after the next index run.", "Yes, put back", false, function () {
+              sharedDo(restore, item, "restore", { commit: version.commit, version: String(body.current || "") },
+                "Put back " + item.name + ": agents can fetch this version now. Searches follow after the next index run.");
+            });
+        });
+        actions.appendChild(restore);
+        target.appendChild(actions);
+      }
+      title.focus();
+    });
+  }
+
+  function renderSharedChange(change, name) {
+    var details = fileBox(change.path, true, change.change);
+    if (typeof change.old !== "string" || typeof change.new !== "string") {
+      details.appendChild(make("p", "hint", "This file is not shown: it is not text, it is too long, or this version was refused unread. A file that is " +
+        "not text is not checked for private details either."));
+      return details;
+    }
+    var pre = renderDiff(change.old, change.new);
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", "Changes in " + change.path + " of " + name);
+    details.appendChild(pre);
+    return details;
+  }
+
+  function sharedDo(trigger, item, what, payload, done) {
+    setBusy(trigger, true);
+    sharedStatus("Working on " + item.name + "...", "");
+    function failed(why) {
+      setBusy(trigger, false);
+      sharedStatus(why, "bad");
+      if (focusable(trigger)) { trigger.focus(); }
+    }
+    request("POST", sharedPath(item, what), payload, SHARED_WAIT_MS).then(function (result) {
+      if (handleAuth(result.status, result.body)) { return; }
+      if (result.status !== 200 || !result.body || result.body.ok !== true) {
+        failed(errorText(result.status, result.body));
+        return;
+      }
+      sharedStatus(done + (result.body.note ? " " + String(result.body.note) : ""), result.body.note ? "bad" : "ok");
+      shared.status.focus();
+      loadShared();
+      if (config.accounts) { loadAudit(); }
+    }, function (err) { failed(err.message); });
+  }
+"""
+
 PAGE: str = r"""<!doctype html>
 <html lang="en" dir="ltr">
 <head>
@@ -162,6 +396,8 @@ main:focus{outline:none}
 .handled>summary{cursor:pointer;padding-block:var(--s3)}
 .handled>summary h3{display:inline;font-size:var(--t-m);margin:0;overflow-wrap:anywhere}
 .handled>summary .facts{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block-start:var(--s2)}
+.handled>summary h4{font-size:var(--t-m);font-family:var(--sans);margin:0;overflow-wrap:anywhere}
+.handled>.proposal{margin-block:0 var(--s4)}
 .handled .answer{padding-block-end:var(--s4);max-inline-size:44rem}
 .handled .answer h4{font-size:var(--t-m);font-family:var(--sans);margin-block:0 var(--s2)}
 .handled .answer ul{padding-inline-start:1.25rem}
@@ -173,6 +409,8 @@ dialog::backdrop{background:color-mix(in srgb,#000 45%,transparent)}
 dialog h2{font-size:var(--t-xl);margin-block-end:var(--s3);overflow-wrap:anywhere}
 dialog p{margin:0;overflow-wrap:anywhere}
 dialog .actions{margin-block-start:var(--s5)}
+.reason{margin-block-start:var(--s4)}
+.reason input{inline-size:100%}
 @media print{.skip,.who,.adminnav,dialog,.actions,form{display:none}.section{border:1px solid;break-inside:avoid}}
 /*ACCOUNTS_STYLE*/
 </style>
@@ -228,6 +466,7 @@ dialog .actions{margin-block-start:var(--s5)}
     <ul>
       <li><a href="#list-view">Proposals <span class="dotn sun" id="count-proposals" hidden></span></a></li>
       <li><a href="#handled-view">Handled</a></li>
+      <li><a href="#shared-view">Shared</a></li>
       <li id="nav-review" hidden><a href="#review-view">AI review</a></li>
       <li id="nav-tokens" hidden><a href="#tokens-view">Tokens <span class="dotn" id="count-tokens" hidden></span></a></li>
       <li id="nav-people" hidden><a href="#people-view">People <span class="dotn" id="count-people" hidden></span></a></li>
@@ -251,12 +490,18 @@ dialog .actions{margin-block-start:var(--s5)}
     <p class="hint">The newest 50 proposals that were approved or rejected. Open one to read its AI review.</p>
     <div id="handled"></div>
   </section>
+<!--SHARED_SECTION-->
 <!--ACCOUNTS_SECTIONS-->
 </main>
 <footer><div class="wrap"><!--THEME_BUTTONS--></div></footer>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
   <h2 id="confirm-title"></h2>
   <p id="confirm-text"></p>
+  <div class="reason" id="confirm-reason-box" hidden>
+    <label class="lab" for="confirm-reason">Reason (optional)</label>
+    <input type="text" id="confirm-reason" maxlength="300" autocomplete="off" aria-describedby="confirm-reason-hint">
+    <p class="hint" id="confirm-reason-hint">The agent that proposed it can read this.</p>
+  </div>
   <div class="actions">
     <button type="button" class="btn" id="confirm-yes">Yes</button>
     <button type="button" class="btn soft" id="confirm-cancel">Cancel</button>
@@ -310,6 +555,8 @@ dialog .actions{margin-block-start:var(--s5)}
     dialog: document.getElementById("confirm-dialog"),
     dialogTitle: document.getElementById("confirm-title"),
     dialogText: document.getElementById("confirm-text"),
+    dialogReasonBox: document.getElementById("confirm-reason-box"),
+    dialogReason: document.getElementById("confirm-reason"),
     dialogYes: document.getElementById("confirm-yes"),
     dialogCancel: document.getElementById("confirm-cancel")
   };
@@ -353,12 +600,15 @@ dialog .actions{margin-block-start:var(--s5)}
 
   // Ask before a change: `title` is the question, `text` what follows from it, `yes` the label of the button that
   // does it, `danger` its style, `run` what it does. Focus starts on Cancel and comes back to `trigger` on close.
-  function askConfirm(trigger, title, text, yes, danger, run) {
+  // With `reason` the dialog also has a field for a reason, and `run` gets what was typed.
+  function askConfirm(trigger, title, text, yes, danger, run, reason) {
     if (isBusy(trigger) || el.dialog.open) { return; }
     pending = run;
     returnTo = trigger;
     el.dialogTitle.textContent = title;
     el.dialogText.textContent = text;
+    el.dialogReasonBox.hidden = !reason;
+    el.dialogReason.value = "";
     el.dialogYes.textContent = yes;
     el.dialogYes.className = "btn" + (danger ? " danger" : "");
     if (typeof el.dialog.showModal === "function") { el.dialog.showModal(); } else { el.dialog.setAttribute("open", ""); }
@@ -386,7 +636,7 @@ dialog .actions{margin-block-start:var(--s5)}
   el.dialogYes.addEventListener("click", function () {
     var run = pending;
     closeDialog();
-    if (run) { run(); }
+    if (run) { run(el.dialogReason.value.trim()); }
   });
 
   // ----- dates: one format everywhere, "18 Dec 2026, 10:00 UTC" -----
@@ -475,6 +725,7 @@ dialog .actions{margin-block-start:var(--s5)}
     el.nav.hidden = true;
     clearAccounts();
     clearHandled();
+    clearShared();
     el.proposals.textContent = "";
     el.bar.hidden = true;
     el.who.textContent = "";
@@ -862,7 +1113,7 @@ dialog .actions{margin-block-start:var(--s5)}
     var reject = actionButton("Reject", "btn danger", name);
     reject.addEventListener("click", function () {
       askConfirm(reject, "Reject " + name + "?", "The proposal is closed and its branch is removed.",
-        "Yes, reject", true, function () { perform(reject, [reject], proposal, name, card, "reject"); });
+        "Yes, reject", true, function (reason) { perform(reject, [reject], proposal, name, card, "reject", reason); }, true);
     });
     actions.appendChild(reject);
     card.appendChild(actions);
@@ -906,7 +1157,7 @@ dialog .actions{margin-block-start:var(--s5)}
       askConfirm(reject, "Reject " + name + "?", proposal.update ?
         "The proposal is closed and agents keep the current version." :
         "The proposal is closed and agents will not find it.",
-        "Yes, reject", true, function () { perform(reject, buttons, proposal, name, card, "reject"); });
+        "Yes, reject", true, function (reason) { perform(reject, buttons, proposal, name, card, "reject", reason); }, true);
     });
     actions.appendChild(approve);
     actions.appendChild(reject);
@@ -932,20 +1183,23 @@ dialog .actions{margin-block-start:var(--s5)}
     }
   };
 
-  function perform(trigger, buttons, proposal, name, card, kind) {
+  function perform(trigger, buttons, proposal, name, card, kind, reason) {
     var spec = ACTIONS[kind];
     function busy(on) { buttons.forEach(function (button) { setBusy(button, on); }); }
     busy(true);
     setStatus("Working on " + name + "...", "");
     // The commit this page showed goes along: the server refuses when the proposal changed since.
+    var payload = { sha: String(proposal.sha || "") };
+    if (reason) { payload.reason = reason; }
     request("POST", API + "/" + encodeURIComponent(String(proposal.id)) + spec.path,
-            { sha: String(proposal.sha || "") }).then(function (result) {
+            payload).then(function (result) {
       if (handleAuth(result.status, result.body)) { return; }
       busy(false);
       if (result.status === 200 && result.body && result.body.ok === true) {
         card.remove();
         setStatus(spec.done(name), "ok");
         loadHandled();
+        if (kind === "approve") { loadShared(); }
         updateEmpty();
         el.status.focus();
         return;
@@ -1092,6 +1346,7 @@ dialog .actions{margin-block-start:var(--s5)}
     summary.appendChild(facts);
     box.appendChild(summary);
     var answer = make("div", "answer");
+    if (item.reason) { answer.appendChild(make("p", "", "Reason: " + String(item.reason))); }
     renderReview(answer, review);
     box.appendChild(answer);
     return box;
@@ -1165,6 +1420,7 @@ dialog .actions{margin-block-start:var(--s5)}
     setBusy(el.refresh, true);
     loadAccounts();
     loadHandled();
+    loadShared();
     request("GET", API).then(function (result) {
       if (serial !== loadSerial) { return; }
       loaded();
@@ -1216,6 +1472,7 @@ dialog .actions{margin-block-start:var(--s5)}
     loadSerial++;
     el.proposals.textContent = "";
     clearHandled();
+    clearShared();
     clearAccounts();
     setStatus("", "");
     if (mode !== "oidc") {
@@ -1268,6 +1525,7 @@ dialog .actions{margin-block-start:var(--s5)}
     });
   }
 
+/*SHARED_SCRIPT*/
 /*ACCOUNTS_SCRIPT*/
   start();
 }());
@@ -1278,6 +1536,8 @@ dialog .actions{margin-block-start:var(--s5)}
 PAGE = (PAGE.replace("/*SHARED_STYLE*/", SHARED_STYLE.strip())
         .replace("/*ADMIN_STYLE*/", ADMIN_STYLE.strip())
         .replace("/*ACCOUNTS_STYLE*/", accounts_page.STYLE.strip())
+        .replace("<!--SHARED_SECTION-->", SHARED_SECTION.strip("\n"))
+        .replace("/*SHARED_SCRIPT*/", SHARED_SCRIPT.strip("\n"))
         .replace("<!--ACCOUNTS_SECTIONS-->", accounts_page.SECTIONS.strip("\n"))
         .replace("/*ACCOUNTS_SCRIPT*/", accounts_page.SCRIPT.strip("\n"))
         .replace("/*THEME_SCRIPT*/", THEME_SCRIPT)

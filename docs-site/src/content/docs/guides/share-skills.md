@@ -38,9 +38,20 @@ Only then does it send the texts: the `SKILL.md` as `skill_md`, the other files 
 relative to the skill folder (for example `scripts/run.sh` or `reference.md`). A skill that is only a `SKILL.md`
 leaves `files` out. The user needs no repository, no token and no git. The answer says that the skill is
 waiting for approval and that an administrator decides on the admin page. It has no link: the user has nothing to
-open. The proposal does not record who sent it; the server log has the caller's name and the skill's folder name.
+open. The proposal does not name who sent it; the server log has the caller's name and the skill's folder name.
 
 The tool is only there when the administrator has set sharing up (see [Setup](#setup-for-the-administrator)).
+
+### What became of my proposal
+
+Ask the agent what became of your proposals. The [`my_proposals`](../../reference/mcp/#my_proposals) tool lists the
+ones made with the agent's own token: waiting, approved or rejected, since when, a link to the pull request on the
+forge, and the administrator's reason if there is one. It also says when an approved skill is no longer shared. It
+never shows the proposals of another token. Opening the link needs an account on the forge.
+
+Agents that use the same token see each other's proposals: give every person or agent
+[its own token](../configure/#one-token-per-agent). The [portal](../portal/) does not show proposals. A token does not
+say which person uses it, so the portal cannot tell whose they are.
 
 ### A new version of a shared skill
 
@@ -215,12 +226,14 @@ Approving merges the proposal into the shared skills repository and removes its 
 `get_skill` at once, and `find_existing` finds it after the next index run. The skill's folder is one entry in the
 index, the skill: its scripts, documents and `README.md` files are not listed as tools or documents of their own
 (see [What it finds](../../start/how-it-works/#what-it-finds)). Rejecting closes the proposal and removes its branch.
-Nothing is sent back to the user.
+You can type a reason of at most 300 characters. It is checked for private details like a proposal, and kept in the
+pull request. No message is sent to the user: their agent sees the outcome and the reason with
+[`my_proposals`](#what-became-of-my-proposal).
 
 **Handled proposals** on the same page lists the newest 50 that were approved or rejected: the outcome, when, who
-decided and the AI review as it was. Who decided comes from the [audit trail](#audit-trail), so it is not known for a
-proposal handled before Commonbook recorded that, or on the forge itself. A review is only shown while `COMMONBOOK_SHARE_TOKEN` is the one
-it was signed with.
+decided, the reason and the AI review as it was. Who decided comes from the [audit trail](#audit-trail), so it is not known for a
+proposal handled before Commonbook recorded that, or on the forge itself. A review and a reason are only shown while
+`COMMONBOOK_SHARE_TOKEN` is the one they were signed with.
 
 A proposal is stored as a pull request on the forge; approving merges it and rejecting closes it. You do not need to
 open the forge for this. When the forge is slow to answer an approval, the page looks for some seconds whether it went
@@ -254,6 +267,58 @@ proposal is run or put in the index, and the search is not in the search log or 
 The preview takes for granted that the shared repository is [one of the indexed
 sources](#4-add-the-repository-to-the-indexed-sources); it does not check that. The index can also change between the
 preview and the next index run.
+
+## Withdraw a shared skill, or put back an earlier version
+
+**Shared skills and MCP servers** on the admin page lists what is in the shared repository now, and below it what was
+withdrawn. Only administrators can open it.
+
+**Withdraw** asks for a confirmation that names the skill, then removes the files in its folder with one commit on the
+default branch.
+
+- `get_skill` and `get_mcp` no longer find it from that moment.
+- `find_existing` can show it until the next index run. A run starts at most 15 minutes after the last one ended,
+  unless you set another [`COMMONBOOK_SYNC_INTERVAL`](../../reference/environment/).
+- Copies that people installed earlier stay on their machines. Tell them yourself when they must remove it.
+
+**Put back an earlier version**: open the skill in the list and choose **Show differences** at a version. The page shows
+per file what comes back and what goes away, compared with what is shared now. **Put back this version** then writes
+that version as one new commit on top. The history stays, so you can undo this the same way. A withdrawn skill is put
+back from the list of withdrawn ones.
+
+- An earlier version passes the same checks as a new proposal: private details, invisible characters, paths, frontmatter
+  and limits. The name in its `SKILL.md` must also belong to the folder, or `get_skill` could not find it. When it
+  fails one, the page says why and has no button to put it back.
+- Images and other files that are not text come back byte for byte. They cannot be checked for private details, and the
+  page says so. One file can be at most 5 MB, all files of the version together at most 10 MB. A version with a symlink,
+  a submodule or a Git LFS file is refused.
+- Gitea's API cannot change the mark of an executable file. A file that is gone now comes back without it, and a file
+  that has it now keeps it. The page names these files.
+- When a file of one version is a folder in the other, withdraw the skill first and then put the version back.
+- The page lists at most 20 earlier versions, from the last 50 commits that changed the folder.
+
+A folder that holds other skills or MCP servers deeper inside, such as `skills/team/one/SKILL.md`, is not in the list
+and cannot be withdrawn or replaced here. Change it in the storage repository.
+
+Both are refused when the skill changed after you opened it: refresh and look again. The server approves, withdraws
+and puts back one thing at a time. An action that waits longer than 15 seconds for another one is refused; try it
+again. When somebody changes the storage repository itself at the same moment, the page says that the result is not
+what you asked for.
+
+Both are in the [audit trail](#audit-trail). When the forge does not say in time whether it made the change, the entry
+ends with `(outcome unknown)`: the change can still have been made. An approval without an answer gets the same entry.
+When the database is down the action still goes through, and the page says that the audit trail does not have it; the
+server log does.
+
+What happens to proposals when you withdraw a skill:
+
+- A new version that waits stays in the list, but approving it is refused. Put back the version it was made from and you
+  can approve it, or reject it.
+- A proposal for a new skill of the same name brings the name back only when an administrator approves it.
+- Until the next index run a new proposal of that name can be refused as already in the index.
+
+The list of withdrawn skills is read from the titles of Commonbook's own commits, in the last 500 commits per kind. A
+skill that somebody removed on the forge itself is not in it.
 
 ## How another agent gets the skill
 
@@ -291,8 +356,11 @@ organisation. Commonbook is its only writer. Then:
 - Create a bot account on that Gitea server and give it **write access to that one repository**, and to nothing else.
 - The bot **must be allowed to merge** in that repository, because approving merges. If the repository's rules do not
   let this account merge, the merge is refused and the admin page says the proposal cannot be approved.
+- The bot must be allowed to push to the default branch, because withdrawing and putting back an earlier version are
+  commits on it. If branch protection does not allow that, those two are refused and the page says so. Sharing and
+  approving work without it.
 - Create an access token for the bot. The server uses the repository API with it: it reads the default branch,
-  creates files in one commit on a new branch, reads files and folders, opens, edits, merges and closes pull
+  changes files in one commit, reads commits, files and folders, opens, edits, merges and closes pull
   requests, and deletes branches. Give the token
   the scopes your Gitea version needs for that, and no more.
 
@@ -311,7 +379,7 @@ at start.
 The shipped `compose.yaml` does not pass these variables to the `mcp` service. Add the ones you use under its
 `environment:`, next to `COMMONBOOK_MCP_TOKENS`, and put the values in `.env`.
 
-With these three set, the tools `share_skill`, `get_skill`, `share_mcp` and `get_mcp` are listed.
+With these three set, the tools `share_skill`, `get_skill`, `share_mcp`, `get_mcp` and `my_proposals` are listed.
 
 ### 3. Name the administrators
 
@@ -469,7 +537,7 @@ is secret, and Commonbook keeps no list of sessions. So:
   in Commonbook (see [Users and tokens](#users-and-tokens)): taking the role away ends it at once.
 - Signing out of Commonbook does not sign you out at the provider; the next sign-in may not ask for your password.
 
-A request with the session cookie that changes something (approve, reject, sign out) must carry an `Origin` header
+A request with the session cookie that changes something (approve, reject, withdraw, sign out) must carry an `Origin` header
 equal to `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even in a
 browser where `SameSite` does not hold. The page does this by itself; your reverse proxy must pass the `Origin` header
 unchanged.
@@ -630,8 +698,13 @@ returns up to 500.
   Commonbook ends when the role is taken away.
 - **The user and token sections need the admin page**, so sharing must be set up. Without it, tokens are managed in
   the environment only.
-- **The sender is not recorded** in the proposal, and the administrator cannot ask who it was except through the
-  server log.
+- **The sender is not named** in the proposal, and the administrator cannot see who it was except through the server
+  log. The pull request holds a code that is made from the token's name, the branch and `COMMONBOOK_SHARE_TOKEN`, and
+  that differs per proposal. Whoever has that token and knows the names of your agent tokens can work out the sender.
+- **`my_proposals` does not know every proposal.** It leaves out proposals made before the server had this tool, or
+  under another `COMMONBOOK_SHARE_TOKEN`. It looks through the 200 oldest open and the 200 last changed closed pull
+  requests. A new token with the name of a revoked one sees the proposals of the old one.
+  One token runs one call at a time; four more can wait, the rest is refused. A call that takes longer than 30 seconds fails.
 - The admin page reads every open proposal's trees and files each time it loads, so many waiting proposals make it
   slow.
 - File names that Windows does not allow (`CON`, `aux.md`, a name that ends in a dot) are not refused.

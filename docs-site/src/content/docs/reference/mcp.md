@@ -119,7 +119,7 @@ What the server does, in this order:
 The answer says that skill `<name>` is waiting for approval in Commonbook (`Proposed: skill <name> with N more files
 is waiting for approval in Commonbook.`, without `with N more files` for a skill that is only a `SKILL.md`) and that an
 administrator approves or rejects it on the admin page; after approval and the next index run every agent can find
-it. It holds no link. The proposal does not record who sent it; the server log has the caller's name and the skill's
+it. It holds no link. The proposal does not name who sent it; the server log has the caller's name and the skill's
 folder name.
 
 Limits to know: the pattern check cannot recognise a host name, a person or a customer, so the tool description
@@ -302,6 +302,19 @@ in any case, and also when a few letters or the space between the words are repl
 An approved description is indexed as kind `mcp` after the next index run: the indexer lists a folder with an
 `MCP.md` as an MCP server, unless code in that folder already made it one.
 
+### `my_proposals`
+
+Shows what became of the skills and MCP servers proposed with the caller's own token. Listed with `share_skill`. It
+has no parameters and changes nothing.
+
+The answer has one line per proposal, newest first: the kind and name, whether it is a new version, `waiting`,
+`approved` or `rejected`, since when, the administrator's reason as a quoted JSON string, and a link to the pull
+request. An approved one that was withdrawn later is marked `no longer shared`.
+
+The caller is the name of its token, or `COMMONBOOK_AGENT` over stdio. A caller without a name gets an error.
+Proposals of other tokens are never shown or counted. Which proposals it cannot know is under
+[Limits](../../guides/share-skills/#limits).
+
 ### Admin page
 
 Sharing has a small web page for the administrator. It exists only when the
@@ -321,11 +334,16 @@ session cookie and the page sends no token.
 | `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on, and `"portal": true` when the [portal](../../guides/portal/) is on too (the page then links to it and shows the guideline confirmations). Nothing else |
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
-| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch |
-| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded) and `review` (null without one) |
+| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch. The body may be left out, or hold `{"reason": "<text>"}`, at most 300 characters; 400 when the reason holds private details or invisible characters, 415 when there is a body without `Content-Type: application/json` |
+| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded), `reason` (empty without one) and `review` (null without one) |
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
 | `GET /admin/api/proposals/<id>/preview?sha=<commit>` | what approving the proposal at that commit would put in the index: `{"entry", "problem", "similar"}`, see below |
+| `GET /admin/api/shared` | `shared`: what is shared now, each `kind`, `name` and `version`; `withdrawn`: what was withdrawn and is not shared now, each `kind`, `name` and `at` |
+| `GET /admin/api/shared/<kind>/<name>/versions` | `current` (the version now, empty when withdrawn) and `versions`: the earlier ones, newest first, each `commit`, `at` and `title` |
+| `GET /admin/api/shared/<kind>/<name>/changes?commit=<commit>` | what putting back that version does: `current`, `changes` (per file `path`, `change` as `added`, `changed` or `removed`, and the `old` and `new` text, null when it cannot be shown), `same` (files that stay), `unmarked` (files that come back without their executable mark), `marked` (files that keep one they did not have then) and `problem` (empty, or why it is refused) |
+| `POST /admin/api/shared/<kind>/<name>/withdraw` | body `{"version": "<version you were shown>"}`. Removes the files of the skill or MCP server in one commit |
+| `POST /admin/api/shared/<kind>/<name>/restore` | body `{"commit": "<commit>", "version": "<current you were shown>"}`, `version` empty for one that is withdrawn. Writes that version as one new commit |
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
 `{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
@@ -387,13 +405,22 @@ body that is missing, is not JSON, has another content type or has no valid `sha
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
 | 503 | the shared skills repository could not be reached, or approve: it did not say in time whether it merged the proposal. The server looks 5 times, 2 seconds apart, before it answers this; load the list again to see how it ended |
 
+**Withdraw and restore.** `<kind>` is `skill` or `mcp`, `<name>` the folder name. Both change only that folder, with one
+commit on the default branch (`POST /repos/{owner}/{repo}/contents`), never a force push. The answer is
+`{"ok": true, "note": "..."}`; `note` is empty, or says what you must know beside that it worked. They answer 409 when
+the folder is at another version than the one you send, when the version fails the checks of a new proposal, or when
+the account of `COMMONBOOK_SHARE_TOKEN` may not push to the default branch; 404 when the name or the commit is not a
+shared one or an earlier version of it; 400 when the body has other fields; and 503 when the forge did not say in time
+whether it was done. The audit then has an entry that ends with `(outcome unknown)`. A folder that holds other skills or
+MCP servers deeper inside is not listed and gives a 409, and so does an action while another one is being made.
+
 The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
 server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.
 
 The routes do not apply the Origin check that `/hint` and the other routes have: the page calls them from a browser.
 With a bearer token they need no `Origin`. With the session cookie, `POST` needs an `Origin` equal to
 `COMMONBOOK_PUBLIC_URL` and `Content-Type: application/json`, so another site cannot use the cookie even where
-`SameSite` does not hold. Approvals and rejections are written to the server log with who did it
+`SameSite` does not hold. Approvals, rejections, withdrawals and restores are written to the server log with who did it
 (`admin=<token name> via=token` or `admin=<subject> via=oidc`), the proposal number and the skill's folder name.
 
 #### Tokens, people and the audit
@@ -414,7 +441,7 @@ administrator can do the same things. Every answer is JSON with `Cache-Control: 
 | `POST /admin/api/people/<id>/revoke` | body `{"role": "admin"}`: takes the role away; a session that rests on it ends |
 | `POST /admin/api/people/<id>/forget` | deletes the person and their roles; the audit keeps its entries without the name |
 | `GET /admin/api/administrators` | who is an administrator and why: `tokens` (names in `COMMONBOOK_ADMINS`), `groups`, `groups_claim`, `emails` (from `COMMONBOOK_OIDC_*`), `oidc`, and `people`, each with `id`, `name`, `email`, `via` (a list of `group`, `email`, `role`), `last_sign_in`, `me` and, with `role`, `role_granted` (`{"by", "at"}`). With the database down: the settings only, `"database": false` |
-| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`, `review_set`, `review_off`, `proposal_approve`, `proposal_reject`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
+| `GET /admin/api/audit?limit=<n>` | the newest changes, `limit` 1 to 500, default 100: `{"entries": [...]}`, each `id`, `at`, `action` (`token_create`, `token_revoke`, `role_grant`, `role_revoke`, `person_forget`, `review_set`, `review_off`, `proposal_approve`, `proposal_reject`, `shared_withdraw`, `shared_restore`), `actor`, `target` and `role`. A removed person shows as `a removed person` |
 
 | Status | Meaning |
 |---|---|
@@ -534,6 +561,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
 | `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
 | `GET /admin/api/proposals`, `GET /admin/api/proposals/handled`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject`, `GET` and `POST /admin/api/proposals/<id>/review`, `GET /admin/api/proposals/<id>/preview` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
+| `GET /admin/api/shared` and the routes under it | an administrator's token, or an administrator's session cookie | withdraw what is shared, or put back an earlier version. See [Admin page](#admin-page) |
 | `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |

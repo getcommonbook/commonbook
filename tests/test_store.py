@@ -686,3 +686,12 @@ def test_the_preview_of_a_proposal_finds_the_same_name_however_far_and_writes_no
     with store.pool.connection() as c:
         assert c.execute("SELECT count(*) FROM searches").fetchone() == (0,)
         assert c.execute("SELECT count(*) FROM artifacts").fetchone() == (3,)
+
+
+def test_a_withdrawal_and_a_restore_are_in_the_audit(store):
+    uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
+    store.record_shared("shared_withdraw", "skill water-garden", uma)
+    store.record_shared("shared_restore", "skill water-garden (version of commit 0123456789ab)", ALICE)
+    assert [(e["action"], e["actor"], e["target"]) for e in store.audit()][:2] == [
+        ("shared_restore", "token alice", "skill water-garden (version of commit 0123456789ab)"),
+        ("shared_withdraw", "Uma", "skill water-garden")]

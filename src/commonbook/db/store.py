@@ -268,7 +268,7 @@ def _create_held(c: _Schema) -> None:
 # a person into the portal (commonbook.portal) when its member groups would not.
 ROLES = ("admin", "member")
 AUDIT_ACTIONS = ("token_create", "token_revoke", "role_grant", "role_revoke", "person_forget", "review_set",
-                 "review_off", "proposal_approve", "proposal_reject")
+                 "review_off", "proposal_approve", "proposal_reject", "shared_withdraw", "shared_restore")
 AUDIT_MAX = 500  # entries one audit() call returns at most
 
 
@@ -799,6 +799,12 @@ class Store:
         with self.pool.connection() as c, c.transaction():
             _audit(c, action, _actor(c, actor), target_token=_text(name), proposal=number)
 
+    def record_shared(self, action: str, what: str, actor: dict) -> None:
+        """A shared skill or MCP server that was withdrawn or put back; `what` names it as the audit shows it, for
+        example "skill water-garden"."""
+        with self.pool.connection() as c, c.transaction():
+            _audit(c, action, _actor(c, actor), target_token=_text(what))
+
     def proposal_handlers(self, numbers: list[int]) -> dict[tuple[int, str], str]:
         """(number, name) -> who handled it last, for the proposals of which that is known."""
         with self.pool.connection() as c:
@@ -829,6 +835,8 @@ class Store:
                 target = f"model {target_token}"
             elif action in ("proposal_approve", "proposal_reject"):
                 target = f"proposal {target_token}"
+            elif action in ("shared_withdraw", "shared_restore"):
+                target = target_token
             else:
                 target = f"token {target_token}" if target_token is not None else target_person or "a removed person"
             out.append({"id": int(i), "at": _iso(at), "action": action,
