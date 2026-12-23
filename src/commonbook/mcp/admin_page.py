@@ -396,7 +396,7 @@ main:focus{outline:none}
 .handled>summary{cursor:pointer;padding-block:var(--s3)}
 .handled>summary h3{display:inline;font-size:var(--t-m);margin:0;overflow-wrap:anywhere}
 .handled>summary .facts{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block-start:var(--s2)}
-.handled>summary h4{font-size:var(--t-m);font-family:var(--sans);margin:0;overflow-wrap:anywhere}
+.handled>summary h4{font-size:var(--t-m);font-family:var(--sans);display:inline;margin:0;overflow-wrap:anywhere}
 .handled>.proposal{margin-block:0 var(--s4)}
 .handled .answer{padding-block-end:var(--s4);max-inline-size:44rem}
 .handled .answer h4{font-size:var(--t-m);font-family:var(--sans);margin-block:0 var(--s2)}
@@ -760,8 +760,8 @@ dialog .actions{margin-block-start:var(--s5)}
 
   function errorText(status, body) {
     if (body && typeof body.error === "string" && body.error) { return body.error; }
-    if (status === 404) { return "This proposal no longer exists."; }
-    if (status === 409) { return "This proposal cannot be approved."; }
+    if (status === 404) { return "It no longer exists."; }
+    if (status === 409) { return "It cannot be done as things are now."; }
     if (status === 502 || status === 503) { return "Storage is not reachable. Try again later."; }
     return "The server answered with status " + status + ".";
   }
