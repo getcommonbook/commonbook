@@ -325,6 +325,7 @@ session cookie and the page sends no token.
 | `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded) and `review` (null without one) |
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
+| `GET /admin/api/proposals/<id>/preview?sha=<commit>` | what approving the proposal at that commit would put in the index: `{"entry", "problem", "similar"}`, see below |
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
 `{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
@@ -337,6 +338,15 @@ could not read the frontmatter, if so) and `review` (`null`, or
 `verdict`, `summary` and `points`). A proposal whose files are not as described below has only `id`, `kind`, `name`,
 `sha`, `created` and `"unreadable": true`. Approve and reject answer `{"ok": true}`. Any other answer is
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.
+
+**The preview** answers with `entry`: `kind`, `name`, `summary`, `path`, `version`, `owners` and `owner_source`
+(`codeowners`, or `repo` for the owner of the repository), made by the indexer from the proposed text; `null` when it
+makes no entry. `problem` is `null`, or why the index cannot use the text as it is. `similar` has at most 5 items, those with
+the same name first: `kind`, `name`, `repo`, `path`, `web_url`, `summary`, `owners`, `sim` (the cosine similarity) and
+`same_name`. It is `null` when there is no entry or the search did not answer. The floor is that of `find_existing`,
+and the search is not logged. One preview is made at a time. Reading the proposal and searching each get 10 seconds, the
+wait for a turn included. A `sha` that is missing or not a commit id gets a 400, one that is not the current commit a 409, and a
+preview that is not ready in time a 503. Approve and reject do not use it.
 
 **What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`
 or `share-mcp/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull
@@ -366,7 +376,7 @@ body that is missing, is not JSON, has another content type or has no valid `sha
 | Status | Meaning |
 |---|---|
 | 200 | done |
-| 400 | approve without a valid body `{"sha": "..."}` |
+| 400 | approve without a valid body `{"sha": "..."}`, or a preview without a valid `sha` |
 | 401 | no token and no valid session, or a token the server does not know |
 | 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
 | 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
@@ -521,7 +531,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
 | `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
-| `GET /admin/api/proposals`, `GET /admin/api/proposals/handled`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject`, `GET` and `POST /admin/api/proposals/<id>/review` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
+| `GET /admin/api/proposals`, `GET /admin/api/proposals/handled`, `POST /admin/api/proposals/<id>/approve`, `POST /admin/api/proposals/<id>/reject`, `GET` and `POST /admin/api/proposals/<id>/review`, `GET /admin/api/proposals/<id>/preview` | an administrator's token, or an administrator's session cookie | the API of the admin page. See [Admin page](#admin-page) |
 | `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |

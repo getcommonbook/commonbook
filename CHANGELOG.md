@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Admin page
+
+- Each waiting proposal shows what approving it would put in the index: name, kind, owner, summary and path, made by the
+  indexer itself. When the index cannot use the text, the page says why.
+- Under it are the closest items that are in the index now, at most five, with their owner, a link and how close they
+  are. An item with the same name is marked. Nothing of a preview is indexed or written to the search log.
+- API: `GET /admin/api/proposals/<id>/preview?sha=<commit>`, for administrators only.
+
 ## 0.4.0 (2026-12-23)
 
 Upgrade note, from 0.3.0: run `integrations/claude-code/install.sh` again from a normal terminal, on every machine with
