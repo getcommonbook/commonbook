@@ -8,6 +8,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -254,8 +255,12 @@ class FakeGitea:
                     if body.get("head_commit_id") != pull["head"]["sha"]:
                         return self._answer(409, {})
                     ref = pull["head"]["ref"]
-                    if ref.startswith("commonbook/") and fake.conflicts(ref):
-                        return self._answer(409, {"message": "conflict"})
+                    if pull.get("merged"):
+                        return self._answer(405, {"message": "The PR is already merged"})
+                    if ref.startswith("commonbook/"):
+                        if (combined := fake.combined(ref)) is None:
+                            return self._answer(409, {"message": "conflict"})
+                        fake.files.update({(ref, f): content for f, content in combined.items()})
                     pull.update(state="closed", merged=True, merged_at="2026-12-20T10:00:00Z", closed_at="2026-12-20T10:00:00Z")
                     for branch, f in fake.removed:
                         if branch == ref:
@@ -269,6 +274,8 @@ class FakeGitea:
                 if self.command == "PATCH":
                     if fake.close_status:
                         return self._answer(fake.close_status, {})
+                    if pull.get("merged") and "state" in body:
+                        return self._answer(412, {"message": "it was already merged"})
                     pull.update(body, **({"closed_at": "2026-12-21T10:00:00Z"} if body.get("state") == "closed" else {}))
                 elif fake.checking.get(number):
                     fake.checking[number] -= 1
@@ -296,11 +303,27 @@ class FakeGitea:
         self.snapshots[sha] = files
         return sha
 
-    def conflicts(self, ref: str) -> bool:
-        """Whether a file that this branch changes is another one on the default branch than when it was made."""
+    def combined(self, ref: str) -> dict[str, str] | None:
+        """What git makes of the files that this branch and, since it was made, the default branch both changed: the
+        merged content by path, or None for a conflict. Edits of other lines of one file do not conflict."""
         now, then = self._files_of("main"), self.snapshots[self.bases[ref]]
-        touched = {f for r, f in self.removed if r == ref} | {f for r, f in self.files if r == ref}
-        return any(now.get(f) != then.get(f) for f in touched)
+        if any(now.get(f) != then.get(f) for r, f in self.removed if r == ref):
+            return None
+        merged = {}
+        for path, (content, _) in self._files_of(ref).items():
+            if now.get(path) == then.get(path):
+                continue
+            if path not in now or path not in then:
+                return None
+            with tempfile.TemporaryDirectory() as folder:
+                sides = [Path(folder, side) for side in ("ours", "base", "theirs")]
+                for side, side_content in zip(sides, (now[path][0], then[path][0], content)):
+                    side.write_bytes(base64.b64decode(side_content))
+                run = subprocess.run(["git", "merge-file", "-p", *map(str, sides)], capture_output=True, timeout=10)
+            if run.returncode:
+                return None
+            merged[path] = base64.b64encode(run.stdout).decode()
+        return merged
 
     def record(self, title: str) -> str:
         """Keep the default branch as it is now as a commit in its history; returns its id."""
@@ -2818,7 +2841,7 @@ def test_a_file_that_appears_before_the_branch_is_made_is_a_refusal(gitea, monke
     assert {"new-0.md", "new-1.md", "SKILL.md"} <= set(_garden(gitea))
 
 
-def test_a_change_between_the_check_and_the_merge_is_refused_or_told(gitea):
+def test_a_conflict_between_the_check_and_the_merge_is_refused_and_a_new_file_is_told(gitea):
     first, _ = _garden_history(gitea)
     files = len(_garden(gitea))
     actions = (lambda seen: share.withdraw(gitea.target, "skill", "water-garden", seen),
@@ -2826,7 +2849,7 @@ def test_a_change_between_the_check_and_the_merge_is_refused_or_told(gitea):
     for i, action in enumerate(actions):
         gitea.before_merge = lambda i=i: _put(gitea, "main", f"{GARDEN}/notes.md", b"# Just now %d\n" % i)
         seen = _now_at(gitea)
-        with pytest.raises(share.ShareError, match="nothing was changed: somebody changed it") as e:
+        with pytest.raises(share.ShareError, match="nothing was changed. Somebody changed it") as e:
             action(seen)
         assert e.value.status == 409 and not e.value.made
         assert gitea.pulls[7 + i]["state"] == "closed" and gitea.pulls[7 + i]["head"]["ref"] in gitea.deleted
@@ -2866,6 +2889,148 @@ def test_a_merge_whose_answer_got_lost_is_looked_up(gitea, monkeypatch):
     _garden_history(gitea)
     gitea.merge_answer = 0
     assert share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)) == "" and _garden(gitea) == {}
+
+
+def test_an_edit_of_other_lines_that_git_combines_is_told(gitea):
+    """Git sees no conflict in edits of different lines of one file, so the forge merges them: reported, not refused."""
+    lines = [b"line %d\n" % n for n in range(20)]
+    page = f"{GARDEN}/reference.md"
+    _garden_history(gitea)
+    _put(gitea, "main", page, b"".join(lines))
+    old = gitea.record("Update skill: water-garden")
+    _put(gitea, "main", page, b"".join([b"new first line\n", *lines[1:]]))
+    gitea.record("Update skill: water-garden")
+    gitea.before_merge = lambda: _put(gitea, "main", page, b"".join([b"new first line\n", *lines[1:-1], b"somebody else\n"]))
+    note = share.restore(gitea.target, "skill", "water-garden", old, _now_at(gitea))
+    assert "Somebody changed its folder at the same moment" in note
+    assert _garden(gitea)["reference.md"] == b"".join([*lines[:-1], b"somebody else\n"])
+
+
+def _after(monkeypatch, start, then):
+    """From the first call whose path ends with `start` on, hand every later call to then(call, target, method, path, ...)."""
+    call, begun = share._call, []
+
+    def patched(target, method, path, *args, **kwargs):
+        if begun:
+            return then(call, target, method, path, *args, **kwargs)
+        if path.endswith(start):
+            begun.append(path)
+        return call(target, method, path, *args, **kwargs)
+    monkeypatch.setattr(share, "_call", patched)
+
+
+def test_a_result_that_cannot_be_looked_at_is_told(gitea, monkeypatch):
+    _garden_history(gitea)
+    seen = _now_at(gitea)
+
+    def down(*_, **__):
+        raise OSError("down")
+    _after(monkeypatch, "/merge", down)
+    assert "could not look at the result" in share.withdraw(gitea.target, "skill", "water-garden", seen)
+    assert _garden(gitea) == {}
+
+
+def test_a_conflict_while_the_forge_checks_is_answered_at_once(gitea, monkeypatch):
+    first, _ = _garden_history(gitea)
+    monkeypatch.setattr(share, "CHANGE_SECONDS", 3.0)
+    monkeypatch.setattr(share, "MERGEABLE_LOOK_SECONDS", 0.01)
+    gitea.checks = 10 ** 6  # "mergeable" stays false, as Gitea has it for a conflict
+    seen = _now_at(gitea)
+    looks = []
+
+    def edited(call, target, method, path, *args, **kwargs):
+        if path == "/pulls/7" and method == "GET":
+            looks.append(path)
+            if len(looks) == 3:
+                _put(gitea, "main", f"{GARDEN}/notes.md", b"# Just now\n")
+        return call(target, method, path, *args, **kwargs)
+    _after(monkeypatch, "/pulls", edited)
+    with pytest.raises(share.ShareError, match="changed after you opened it") as e:
+        share.restore(gitea.target, "skill", "water-garden", first, seen)
+    assert e.value.status == 409 and len(looks) == 4  # the last one is the look after closing it
+    assert gitea.pulls[7]["state"] == "closed" and gitea.pulls[7]["head"]["ref"] in gitea.deleted
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_a_pull_request_that_somebody_merged_by_hand_counts_as_done(gitea, monkeypatch, edited):
+    _garden_history(gitea)
+    call, seen = share._call, _now_at(gitea)
+
+    def by_hand():
+        call(gitea.target, "POST", "/pulls/7/merge", {"head_commit_id": gitea.pulls[7]["head"]["sha"]})
+        if edited:
+            _put(gitea, "main", f"{GARDEN}/new.md", b"new")
+    _during_merge(monkeypatch, by_hand)
+    note = share.withdraw(gitea.target, "skill", "water-garden", seen)
+    assert ("at the same moment" in note) if edited else note == ""
+    assert _garden(gitea).keys() == ({"new.md"} if edited else set()) and gitea.pulls[7]["head"]["ref"] in gitea.deleted
+
+
+def test_a_pull_request_merged_by_hand_before_the_last_check_counts_as_done(gitea, monkeypatch):
+    _garden_history(gitea)
+    seen, done = _now_at(gitea), []
+
+    def by_hand(call, target, method, path, *args, **kwargs):
+        if not done:
+            done.append(call(gitea.target, "POST", "/pulls/7/merge", {"head_commit_id": gitea.pulls[7]["head"]["sha"]}))
+        return call(target, method, path, *args, **kwargs)
+    _after(monkeypatch, "/pulls", by_hand)
+    assert share.withdraw(gitea.target, "skill", "water-garden", seen) == "" and _garden(gitea) == {}
+
+
+@pytest.mark.parametrize("status", [405, 403])
+def test_a_refused_merge_is_unknown_when_the_pull_request_cannot_be_read(gitea, monkeypatch, status):
+    _garden_history(gitea)
+    seen, gitea.merge_status = _now_at(gitea), status
+
+    def unread(call, target, method, path, *args, **kwargs):
+        if (method, path) == ("GET", "/pulls/7"):
+            raise OSError("down")
+        return call(target, method, path, *args, **kwargs)
+    _after(monkeypatch, "/merge", unread)
+    with pytest.raises(share.ShareError) as e:
+        share.withdraw(gitea.target, "skill", "water-garden", seen)
+    assert e.value.unsure and "nothing was changed" not in str(e.value)
+
+
+def test_a_refused_merge_names_approvals_and_status_checks(gitea):
+    _garden_history(gitea)
+    gitea.merge_status = 405  # Gitea's answer to all of these, "Does not have enough approvals" among them
+    with pytest.raises(share.ShareError, match="nothing was changed.*approvals or status checks"):
+        share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
+
+
+def test_everything_after_the_merge_call_has_one_deadline(gitea, monkeypatch):
+    for name, value in (("MERGE_LOOKS", 60), ("MERGE_LOOK_SECONDS", 0.1), ("CHANGE_END_SECONDS", 1.5), ("CLEAN_UP_SECONDS", 1.0)):
+        monkeypatch.setattr(share, name, value, raising=False)
+    _garden_history(gitea)
+    seen, gitea.merge_status, ends = _now_at(gitea), 500, []
+
+    def noted(call, target, *args, **kwargs):
+        ends.append(target.until)
+        return call(target, *args, **kwargs)
+    _after(monkeypatch, "/contents", noted)
+    began = time.monotonic()
+    with pytest.raises(share.ShareError) as e:
+        share.withdraw(gitea.target, "skill", "water-garden", seen)
+    assert e.value.unsure and time.monotonic() - began < 4 and None not in ends
+    assert gitea.pulls[7]["state"] == "closed" and gitea.pulls[7]["head"]["ref"] in gitea.deleted  # there was time for it
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_branch_goes_after_a_lost_answer_that_did_merge(gitea, monkeypatch, caplog, fails):
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0.0)
+    _garden_history(gitea)
+    seen, gitea.merge_answer = _now_at(gitea), 0
+
+    def delete(call, target, method, path, *args, **kwargs):
+        if method == "DELETE" and fails:
+            raise OSError("down")
+        return call(target, method, path, *args, **kwargs)
+    _after(monkeypatch, "/merge", delete)
+    assert share.withdraw(gitea.target, "skill", "water-garden", seen) == "" and gitea.pulls[7]["merged"] is True
+    branch = gitea.pulls[7]["head"]["ref"]
+    assert (f"{branch} of the shared repository could not be removed" in caplog.text) if fails else branch in gitea.deleted
 
 
 def test_a_merge_with_an_unknown_end_is_closed_and_told(gitea, monkeypatch):
