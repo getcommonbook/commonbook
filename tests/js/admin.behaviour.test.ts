@@ -840,7 +840,7 @@ describe("what is shared", () => {
       "GET /admin/api/shared": () => ({ status: 200, body: { shared: [{ kind: "skill", name: "water-garden", version: SHA }], withdrawn: [] } }),
       ["GET " + GARDEN + "/versions"]: () => ({ status: 200, body: VERSIONS }),
       ["GET " + GARDEN + "/changes?commit=" + OLD]: () => ({ status: 200, body: { current: SHA, problem: "", same: ["reference.md"],
-        unmarked: ["run.sh"], changes: [{ path: "SKILL.md", change: "changed", old: "new <b>text</b>\n", new: "old text\n" },
+        unmarked: ["run.sh"], marked: ["keep.sh"], changes: [{ path: "SKILL.md", change: "changed", old: "new <b>text</b>\n", new: "old text\n" },
           { path: "zones.png", change: "added", old: "", new: null }] } }),
       ["POST " + GARDEN + "/restore"]: () => ({ status: 409, body: { error: "it changed after you opened it; refresh and look again" } }),
     }), "t");
@@ -852,7 +852,8 @@ describe("what is shared", () => {
     const text = $("#shared").textContent!;
     expect(text).toContain("new <b>text</b>");
     expect($("#shared").querySelector("pre b")).toBeNull();
-    expect(text).toContain("This file is not text, or too long");
+    expect(text).toContain("This file is not shown: it is not text");
+    expect(text).toContain("Stays marked as an executable file, which it was not then: keep.sh");
     expect(text).toContain("Not changed: reference.md");
     expect(text).toContain("without its mark as an executable file: run.sh");
     const restore = button($("#shared"), "Put back this version");

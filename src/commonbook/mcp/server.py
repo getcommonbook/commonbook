@@ -298,6 +298,7 @@ GET_SKILL_DESCRIPTION = (
     "name, nothing outside the folder); tell the user about any other path instead of writing it."
 )
 SHARE_PER_HOUR = 5  # proposals per caller per hour; each one is a pull request somebody has to read
+LOOKS_WAITING = 4  # my_proposals calls of one caller that wait for the one that runs; more are refused
 SHARE_TOO_MANY = f"at most {SHARE_PER_HOUR} proposals per hour; try again later"
 BUSY = "another skills comparison is running; try again in a moment"
 UNAVAILABLE = "Commonbook is unavailable right now: its store could not be opened. Continue without it."
@@ -861,6 +862,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                     "An administrator approves or rejects it on Commonbook's admin page; after approval and the next "
                     "index run every agent can find it. The user does not need to do anything else.")
 
+        looking: dict[str, anyio.Lock] = {}  # caller -> held while its my_proposals talks to the forge
+
         @server.tool(
             name="my_proposals",
             description=MY_PROPOSALS_DESCRIPTION,
@@ -872,8 +875,12 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             if not agent:
                 raise ToolError("Commonbook cannot tell who you are: this needs a token of your own (over stdio: "
                                 f"{AGENT_ENV})")
+            mine = looking.setdefault(agent, anyio.Lock())
+            if mine.statistics().tasks_waiting >= LOOKS_WAITING:
+                raise ToolError("your proposals are being looked up already; wait for that answer")
             try:
-                found = await run_in_threadpool(share.proposals_of, share_target, agent)
+                async with mine:  # waiting here takes no thread from others
+                    found = await run_in_threadpool(share.proposals_of, share_target, agent)
             except share.ShareError as e:
                 raise ToolError(str(e)) from e
             return proposals_markdown(found)
@@ -974,6 +981,11 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             try:
                 answer = await run_in_threadpool(action, share_target, *args)
             except share.ShareError as e:
+                if e.made and args:  # done, or perhaps done, all the same
+                    made = f"{e.made} (outcome unknown)" if e.unsure else e.made
+                    log.info("skill share: admin=%s via=%s %s proposal=%s name=%s", who, how, action.__name__, args[0],
+                             made)
+                    await run_in_threadpool(note_handler, request, action.__name__, args[0], made)
                 return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
             if args:
                 log.info("skill share: admin=%s via=%s %s proposal=%s name=%s", who, how, action.__name__, args[0],
@@ -1026,21 +1038,18 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         @server.custom_route(ADMIN_API + "/{number:int}/reject", methods=["POST"], include_in_schema=False)
         async def admin_reject(request: Request) -> JSONResponse:
-            """Reject one proposal; the body may hold {"reason": text}, and may be left out."""
+            """Reject one proposal; the body may hold {"reason": text}, and may be left out or empty."""
             caller = admin_caller(request)
             if isinstance(caller, JSONResponse):
                 return caller
-            reason: tuple[str, ...] = ()
-            if request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers:
-                body, refused = await _json_body(request, 4096)
-                if isinstance(refused, JSONResponse):
-                    return refused
-                try:
-                    said = share.check_reason(body.get("reason", "") if isinstance(body, dict) else None)
-                except share.ShareError as e:
-                    return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
-                reason = (said,) if said else ()
-            return await admin_do(request, share.reject, request.path_params["number"], *reason)
+            body, refused = await _json_body(request, 4096, may_be_empty=True)
+            if isinstance(refused, JSONResponse):
+                return refused
+            try:
+                reason = share.check_reason(body.get("reason", "") if isinstance(body, dict) else None)
+            except share.ShareError as e:
+                return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
+            return await admin_do(request, share.reject, request.path_params["number"], reason)
 
         # ---------- what is shared now: withdraw it, or put back an earlier version ----------
         def shared_caller(request: Request) -> tuple[str, str] | JSONResponse:
@@ -1072,14 +1081,21 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 return JSONResponse({"error": f"send a JSON object with exactly: {', '.join(fields)}"}, status_code=400,
                                     headers=NO_STORE)
             kind, name = request.path_params["kind"], request.path_params["name"]
+
+            async def noted(outcome: str = "") -> str:
+                """Write the action to the log and the audit; what to tell when the audit does not have it."""
+                what = f"{share.LABELS[kind]} {name}{version}{outcome}"
+                log.info("shared: admin=%s via=%s %s %s", *caller, action.__name__, what)
+                return "" if await run_in_threadpool(note_shared, request, action.__name__, what) else \
+                    " It could not be written to the audit trail; the server log has it."
+
+            version = f" (version of commit {given[0][:12]})" if "commit" in fields else ""
             try:
                 note = await run_in_threadpool(action, share_target, kind, name, *given)
             except share.ShareError as e:
-                return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
-            what = f"{share.LABELS[kind]} {name}" + (f" (version of commit {given[0][:12]})" if "commit" in fields else "")
-            log.info("shared: admin=%s via=%s %s %s", *caller, action.__name__, what)
-            if not await run_in_threadpool(note_shared, request, action.__name__, what):
-                note = f"{note} It could not be written to the audit trail; the server log has it.".strip()
+                lost = await noted(" (outcome unknown)") if e.unsure else ""
+                return JSONResponse({"error": f"{e}{'.' if lost else ''}{lost}"}, status_code=e.status, headers=NO_STORE)
+            note = f"{note}{await noted()}".strip()
             return JSONResponse({"ok": True, "note": note}, headers=NO_STORE)
 
         @server.custom_route(ADMIN_SHARED, methods=["GET"], include_in_schema=False)
@@ -1486,11 +1502,13 @@ def skill_match(hit: dict) -> dict:
             "sim": round(sim, 3) if sim is not None else None}
 
 
-async def _json_body(request: Request, limit: int) -> tuple[object, Response | None]:
+async def _json_body(request: Request, limit: int, may_be_empty: bool = False) -> tuple[object, Response | None]:
     """The parsed JSON body, or a refusal: 415 for another Content-Type, 413 above `limit` bytes (with or without a
-    Content-Length header), 400 for a bad Content-Length or a body that is not JSON."""
+    Content-Length header), 400 for a bad Content-Length or a body that is not JSON. With `may_be_empty` no body at
+    all is {}, whatever the Content-Type."""
     content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    if content_type != "application/json":
+    not_json = content_type != "application/json"
+    if not_json and not may_be_empty:
         return None, JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
     declared = request.headers.get("content-length")
     if declared is not None:
@@ -1501,6 +1519,10 @@ async def _json_body(request: Request, limit: int) -> tuple[object, Response | N
     raw = await _read_capped(request, limit)  # a body without Content-Length is capped as it streams in
     if raw is None:
         return None, JSONResponse({"error": f"body is larger than {limit} bytes"}, status_code=413)
+    if may_be_empty and not raw:
+        return {}, None
+    if not_json:
+        return None, JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
     try:
         return json.loads(raw), None
     except (ValueError, RecursionError):  # ValueError covers bad UTF-8 and bad JSON; deep nesting recurses

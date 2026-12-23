@@ -348,6 +348,33 @@ def test_withdrawing_and_putting_back_is_for_administrators_and_is_audited(gitea
         store.down = False
 
 
+def test_an_action_without_an_answer_is_in_the_audit_as_unknown(gitea, store, monkeypatch, caplog):
+    from test_share import _put
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0.0)
+    _put(gitea, "main", "skills/water-garden/SKILL.md", SKILL.encode())
+    gitea.record("first")
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Pdf Tools"))
+    client, _ = _setup(gitea, store)
+    where = f"{srv.ADMIN_SHARED}/skill/water-garden/withdraw"
+    with client:
+        version = {"version": client.get(srv.ADMIN_SHARED, headers=_as(ALICE)).json()["shared"][0]["version"]}
+        gitea.change_status = gitea.merge_status = 500
+        assert client.post(where, headers=_as(ALICE), json=version).status_code == 503
+        sha = {"sha": gitea.pulls[7]["head"]["sha"]}
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json=sha).status_code == 502
+        assert [(e["action"], e["target_token"]) for e in store.entries] == [
+            ("shared_withdraw", "skill water-garden (outcome unknown)"), ("proposal_approve", "pdf-tools (outcome unknown)")]
+        store.down = True
+        lost = client.post(where, headers=_as(ALICE), json=version)
+        assert lost.status_code == 503 and "could not be written to the audit trail" in lost.json()["error"]
+        store.down = False
+        gitea.change_status = 403  # a clear refusal: nothing was done
+        assert client.post(where, headers=_as(ALICE), json=version).status_code == 409 and len(store.entries) == 2
+    assert "withdraw skill water-garden (outcome unknown)" in _log(caplog)
+
+
 def test_a_forged_role_session_is_refused(gitea, idp, store):
     client, accounts = _setup(gitea, store, idp)
     with client:

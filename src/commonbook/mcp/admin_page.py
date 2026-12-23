@@ -234,10 +234,13 @@ SHARED_SCRIPT: str = r"""
         "Compared with what is shared now. Lines with + come back, lines with - go away." :
         "It is withdrawn now, so every file comes back."));
       changes.forEach(function (change) { target.appendChild(renderSharedChange(change, item.name)); });
-      var same = stringList(body.same), unmarked = stringList(body.unmarked);
+      var same = stringList(body.same), unmarked = stringList(body.unmarked), marked = stringList(body.marked);
       if (same.length) { target.appendChild(make("p", "hint", "Not changed: " + same.join(", "))); }
       if (unmarked.length) {
         target.appendChild(make("p", "hint", "Comes back without its mark as an executable file: " + unmarked.join(", ")));
+      }
+      if (marked.length) {
+        target.appendChild(make("p", "hint", "Stays marked as an executable file, which it was not then: " + marked.join(", ")));
       }
       if (body.problem) {
         target.appendChild(make("p", "error", "This version cannot be put back: " + String(body.problem) + "."));
@@ -264,7 +267,7 @@ SHARED_SCRIPT: str = r"""
   function renderSharedChange(change, name) {
     var details = fileBox(change.path, true, change.change);
     if (typeof change.old !== "string" || typeof change.new !== "string") {
-      details.appendChild(make("p", "hint", "This file is not text, or too long, so it cannot be shown. A file that is " +
+      details.appendChild(make("p", "hint", "This file is not shown: it is not text, it is too long, or this version was refused unread. A file that is " +
         "not text is not checked for private details either."));
       return details;
     }

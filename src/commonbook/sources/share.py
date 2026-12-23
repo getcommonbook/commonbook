@@ -33,9 +33,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 
 from ..indexer.detect import NAME_CHARS, FrontmatterError, clean_line, hidden, read_frontmatter
 from .forges import _OPENER, check_url
@@ -70,11 +71,14 @@ _SLUG_DROP = re.compile(r"[^a-z0-9]+")
 
 class ShareError(Exception):
     """A proposal that could not be made or handled. The message is safe to show to the caller; `status` is the
-    HTTP status the admin API answers with."""
+    HTTP status the admin API answers with. `made` names what was changed all the same, for the audit: with `unsure`
+    the forge did not say whether it was."""
 
-    def __init__(self, message: str, status: int = 502):
+    def __init__(self, message: str, status: int = 502, made: str = "", unsure: bool = False):
         super().__init__(message)
         self.status = status
+        self.made = made
+        self.unsure = unsure
 
 
 @dataclass(frozen=True)
@@ -91,9 +95,15 @@ class Target:
     base_url: str
     repo: str
     token: str
+    until: float | None = None  # time.monotonic() after which no call is made or waited for; see _within
 
     def __repr__(self) -> str:  # the token must not end up in a log line or a traceback
         return f"Target(base_url={self.base_url!r}, repo={self.repo!r})"
+
+
+def _within(target: Target, seconds: float) -> Target:
+    """The same repository, with a deadline for all calls made with it together."""
+    return replace(target, until=time.monotonic() + seconds)
 
 
 def load_target(env: Mapping[str, str] | None = None) -> Target | None:
@@ -438,10 +448,20 @@ def _call(target: Target, method: str, path: str, body: dict | None = None,  # t
     req = urllib.request.Request(url, data=data, method=method, headers={
         "Accept": "application/json", "Content-Type": "application/json", "User-Agent": "commonbook-share",
         "Authorization": f"token {target.token}"})
-    with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as r:
+    left = TIMEOUT_SECONDS if target.until is None else min(TIMEOUT_SECONDS, target.until - time.monotonic())
+    if left <= 0:
+        raise TimeoutError("no time left")
+    with _OPENER.open(req, timeout=left) as r:
         if kind is None:
             return None
-        raw = r.read(most + 1)
+        raw = bytearray()
+        while len(raw) <= most:  # in parts, so an answer that trickles in stops at the deadline too
+            part = r.read1(min(256 * 1024, most + 1 - len(raw)))
+            if not part:
+                break
+            raw += part
+            if target.until is not None and time.monotonic() > target.until:
+                raise TimeoutError("no time left")
     if len(raw) > most:
         raise _AnswerTooLong("answer too long")
     answer = json.loads(raw) if raw.strip() else (kind[0] if isinstance(kind, tuple) else kind)()
@@ -645,6 +665,9 @@ REVIEW_MARK_MAX = 16_000
 _REVIEW_MARK = re.compile(rf"<!-- commonbook-review:([A-Za-z0-9+/=]{{1,{REVIEW_MARK_MAX}}}):([0-9a-f]{{64}}) -->")
 _SENDER_MARK = re.compile(r"<!-- commonbook-sender:([0-9a-f]{64}) -->")
 OWN_PULLS_MAX = 200  # pull requests of each state that proposals_of() looks through
+OWN_SECONDS = 30.0  # and how long all its calls to the forge may take together
+WRITE_WAIT_SECONDS = 15.0  # how long an approval, withdrawal or restore waits for another one of this server
+_WRITES = threading.Lock()
 REASON_MAX = 300  # characters of the reason an administrator may give with a rejection
 _REASON_MARK = re.compile(r"<!-- commonbook-reason:([A-Za-z0-9+/=]{1,1600}):([0-9a-f]{64}) -->")
 MERGE_LOOKS = 5  # after a merge call without an answer: how often to look whether it went through
@@ -670,6 +693,18 @@ def _forge(what: str, gone: str = "this proposal is no longer there"):  # type: 
                 raise ShareError("the shared skills repository could not be reached; try again later", 503) from None
         return inner
     return wrap
+
+
+@contextmanager
+def _one_write() -> Iterator[None]:
+    """One change of the default branch at a time: what an action checked is still so when it writes. It holds for this
+    server only; somebody who pushes to the forge is noticed afterwards."""
+    if not _WRITES.acquire(timeout=WRITE_WAIT_SECONDS):
+        raise ShareError("another change to the shared skills is being made; refresh and try again in a moment", 409)
+    try:
+        yield
+    finally:
+        _WRITES.release()
 
 
 def _head_sha(pull: dict) -> str:
@@ -1060,10 +1095,13 @@ def proposals_of(target: Target, agent: str) -> list[dict]:
     OWN_PULLS_MAX last changed closed pull requests: kind, name, whether it is a new version, state ("waiting",
     "approved" or "rejected"), since when, the link, the reason of a rejection when one was given, and for an approved
     one whether that skill or MCP server is shared now ("shared"). One without the caller's mark is not listed: it is
-    somebody else's, or from before the marks, or made with an earlier COMMONBOOK_SHARE_TOKEN."""
+    somebody else's, or from before the marks, or made with an earlier COMMONBOOK_SHARE_TOKEN. It gives up after
+    OWN_SECONDS."""
+    target = _within(target, OWN_SECONDS)
     base = _default_branch(target)
     found: dict[int, dict] = {}
-    there: dict[tuple[str, str], bool] = {}
+    tip = ""
+    cache: dict = {}
     for state, sort in (("open", "oldest"), ("closed", "recentupdate")):
         for pull in _pulls(target, state, sort, OWN_PULLS_MAX):
             what = _proposal(pull, target, base, state) if isinstance(pull, dict) else None
@@ -1074,14 +1112,16 @@ def proposals_of(target: Target, agent: str) -> list[dict]:
                 continue
             merged = pull.get("merged") is True
             since = pull.get("created_at") if state == "open" else (pull.get("merged_at") if merged else None) or pull.get("closed_at")
-            if merged and what not in there:
-                there[what] = _exists(target, f"{SHARED[what[0]][0]}/{what[1]}", base)
+            if merged and not tip:
+                tip = _branch_tip(target, base)
+            # Read from the listings of the folders, which `cache` keeps: no call for each proposal.
+            there = merged and _folder_id(target, tip, SHARED[what[0]][0], what[1], cache) is not None
             link = pull.get("html_url")
             found[pull["number"]] = {
                 "kind": what[0], "name": what[1], "update": _is_update(pull),
                 "state": "waiting" if state == "open" else "approved" if merged else "rejected",
                 "since": since if isinstance(since, str) else "", "url": link if isinstance(link, str) else "",
-                "reason": "" if merged else _reason_of(target, pull), "shared": there.get(what, False)}
+                "reason": "" if merged else _reason_of(target, pull), "shared": there}
     return [found[number] for number in sorted(found, reverse=True)]
 
 
@@ -1100,7 +1140,8 @@ def approve(target: Target, number: int, sha: str) -> str:
     that changed since is refused, and the forge is told to merge that commit only. Every file the pull request
     changes must be a file of the proposal's folder (see _proposal_files), so what is merged is what the admin page
     showed. A new version is refused when the skill itself changed since it was proposed: the forge would mix the two
-    into a text nobody read. So is one the index could not list by its name. Returns the folder name."""
+    into a text nobody read. So is one the index could not list by its name. Returns the folder name; ShareError with
+    `made` when it was merged but the main file is not there, because somebody changed the forge at the same moment."""
     kind, name, pull = _open_proposal(target, number)
     current = _head_sha(pull)
     texts = _proposal_texts(target, pull, kind, name, current)
@@ -1111,6 +1152,14 @@ def approve(target: Target, number: int, sha: str) -> str:
     unusable = _unusable(texts[0], kind)
     if unusable:
         raise ShareError(f"{unusable}. Reject this proposal and have it proposed again", 409)
+    with _one_write():
+        _merge(target, number, sha, kind, name, pull)
+    return name
+
+
+def _merge(target: Target, number: int, sha: str, kind: str, name: str, pull: dict) -> None:
+    """The last checks of approve() and the merge; the caller holds _one_write."""
+    folder, file, _ = SHARED[kind]
     default = _default_branch(target)
     if _is_update(pull):
         cache: dict = {}
@@ -1132,13 +1181,23 @@ def approve(target: Target, number: int, sha: str) -> str:
             raise ShareError("this proposal cannot be approved as it is (it conflicts with the shared skills, or the "
                              "repository does not let Commonbook merge); if something else was approved just now, "
                              "try again in a moment", 409) from None
-        if e.code < 500 or not _merged_after_all(target, number, sha):
+        if e.code < 500:
             raise
+        if not _merged_after_all(target, number, sha):
+            raise ShareError(f"the shared skills repository refused to approve the proposal (HTTP {e.code})", 502, name,
+                             unsure=True) from None
     except (OSError, ValueError, http.client.HTTPException):  # no answer in time, or half of one
         if not _merged_after_all(target, number, sha):
             raise ShareError("the storage repository did not say in time whether it approved this proposal; refresh in "
-                             "a moment to see, and try again if it is still here", 503) from None
-    return name
+                             "a moment to see, and try again if it is still here", 503, name, unsure=True) from None
+    try:
+        whole = _exists(target, f"{folder}/{name}/{file}", default)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        log.warning("approved %s, but could not look at it afterwards (%s)", name, type(e).__name__)
+        return
+    if not whole:
+        raise ShareError(f"{name} was approved, but it has no {file} now: somebody changed it in the storage repository "
+                         "at the same moment. Refresh, then withdraw it or put back an earlier version", 409, name)
 
 
 def _merged_after_all(target: Target, number: int, sha: str) -> bool:
@@ -1179,8 +1238,10 @@ def reject(target: Target, number: int, reason: str = "") -> str:
     the page and for the one who proposed it. Returns the skill's folder name."""
     _, name, pull = _open_proposal(target, number)
     body = pull.get("body") if isinstance(pull.get("body"), str) else ""
-    said = {"body": body + _reason_mark(target, _branch_name(pull), reason)} if reason else {}
-    _call(target, "PATCH", f"/pulls/{number}", {"state": "closed", **said})
+    said = _REASON_MARK.sub("", body)  # of an earlier try that kept the reason but did not close it: the last one wins
+    if reason:
+        said += _reason_mark(target, _branch_name(pull), reason)
+    _call(target, "PATCH", f"/pulls/{number}", {"state": "closed", **({"body": said} if said != body else {})})
     _delete_branch(target, pull["head"]["ref"])
     return name
 
@@ -1509,14 +1570,19 @@ def shared_skill(target: Target, name: str) -> str:
 #
 # What is put back passes the checks of a new proposal (check_files, frontmatter, findings). A file that is not text,
 # such as an image, cannot be checked that way: it comes back byte for byte, up to BLOB_MAX, and the page says so.
+#
+# A folder that holds another SKILL.md or MCP.md deeper inside is several entries of the index under one name. The page
+# would name one of them, so such a folder is not listed, withdrawn or replaced here.
 LABELS = {"skill": "skill", "mcp": "MCP server"}
 GONE = "this is no longer in the shared skills repository"
 CHANGED = "it changed after you opened it; refresh and look again"
+OTHERS = "its folder holds other skills or MCP servers too; change it in the storage repository"
 VERSIONS_MAX = 20  # earlier versions listed: the newest different ones among the last commits (one page of the forge)
 WITHDRAWN_PAGES = 10  # pages of commits (50 each) looked through for what was withdrawn
 WITHDRAW_ENTRIES_MAX = 1000  # files and folders of one withdrawal
 BLOB_MAX = 5 * 1024 * 1024  # bytes of one file that is put back; Gitea gives at most 10 MiB
-WRITE_MAX = 10 * 1024 * 1024  # bytes of all files that one restore writes
+WRITE_MAX = 10 * 1024 * 1024  # bytes of all files of a version that is put back
+PLAN_SECONDS = 60.0  # how long reading a version may take in total
 _BLOB_ANSWER_MAX = BLOB_MAX // 3 * 4 + 64 * 1024  # as base64 in JSON
 _WITHDRAWN = re.compile(r"Withdraw (?:skill|MCP server): (\S+)")
 _LFS = b"version https://git-lfs.github.com/spec/"
@@ -1570,22 +1636,32 @@ def _files_in(target: Target, tree: str | None, cache: dict, most: int = FOLDER_
     return {path: entry for path, entry in listing.items() if entry[1] != "tree"}
 
 
+def _holds_others(paths: Iterable[str], main: str) -> bool:
+    """Whether one of these paths in a folder is the main file of another skill or MCP server."""
+    return any(path != main and path.rpartition("/")[2].lower() in ("skill.md", "mcp.md") for path in paths)
+
+
 @_forge("list the shared skills", GONE)
 def shelf(target: Target) -> dict:
     """What is shared now, by name: {"kind", "name", "version"}, and what was withdrawn in Commonbook and is not
-    shared now, newest first: {"kind", "name", "at"}."""
+    shared now, newest first: {"kind", "name", "at"}. A folder that holds others (_holds_others) is in neither."""
     now: list[dict] = []
     withdrawn: list[dict] = []
     _, tip = _tip(target)
     cache: dict = {}
     top = _tree(target, tip, cache) if tip else {}
-    for kind, (folder, _, _) in SHARED.items():
+    for kind, (folder, file, _) in SHARED.items():
         entry = (top or {}).get(folder)
-        inside = _tree(target, entry[2], cache) if entry and entry[1] == "tree" else {}
+        inside = _tree(target, entry[2], cache, recursive=True) if entry and entry[1] == "tree" else {}
         if top is None or inside is None:
             raise ShareError("the shared skills repository has too many entries to list", 409)
         names = {name: found[2] for name, found in inside.items() if found[1] == "tree" and _SEGMENT.fullmatch(name)}
-        now += [{"kind": kind, "name": name, "version": oid} for name, oid in sorted(names.items())]
+        paths: dict[str, list[str]] = {}
+        for path in inside:
+            name, _, below = path.partition("/")
+            paths.setdefault(name, []).append(below)
+        now += [{"kind": kind, "name": name, "version": oid} for name, oid in sorted(names.items())
+                if not _holds_others(paths[name], file)]
         for page in range(1, WITHDRAWN_PAGES + 1) if tip else ():
             commits = _commits(target, folder, tip, page)
             for commit in commits:
@@ -1676,47 +1752,71 @@ def _plan(target: Target, kind: str, name: str, commit: str) -> _Plan:
     if wanted is None:
         raise ShareError(f"that commit does not hold this {LABELS[kind]}", 404)
     plan = _Plan(base, current or "", _files_in(target, current, cache), _files_in(target, wanted, cache))
-    odd = next((path for path, entry in sorted(plan.after.items()) if entry[0] not in _FILE_MODES), None)
-    if odd is not None:
-        plan.problem = f"{_shown(odd)} is a symlink or a submodule"
-        return plan
-    differing = set(plan.differing())
-    wanted_ids = {entry[2] for entry in plan.after.values()} | {
-        entry[2] for path, entry in plan.before.items() if path in differing and entry[0] in _FILE_MODES}
-    small = [oid for oid in sorted(wanted_ids) if cache.get("sizes", {}).get(oid, 0) <= BLOB_MAX]
-    with ThreadPoolExecutor(LOOK_WORKERS, thread_name_prefix="commonbook-restore") as pool:
-        plan.raw = dict(zip(small, pool.map(lambda oid: _blob(target, oid), small), strict=True))
+    sizes = cache.get("sizes", {})
     try:
-        _check_plan(plan, kind, file, [path for path in plan.after if path in differing])
+        _check_listing(plan, kind, file, sizes)
+        differing = set(plan.differing())
+        # Of the files now, only those that are small enough to be shown.
+        ids = sorted({entry[2] for entry in plan.after.values()} | {
+            entry[2] for path, entry in plan.before.items()
+            if path in differing and entry[0] in _FILE_MODES and not _too_big(sizes.get(entry[2], BLOB_MAX))})
+        with ThreadPoolExecutor(LOOK_WORKERS, thread_name_prefix="commonbook-restore") as pool:
+            plan.raw = dict(zip(ids, pool.map(lambda oid: _blob(target, oid), ids), strict=True))
+        _check_plan(plan, file, name)
     except ShareError as e:
         plan.problem = str(e)
     return plan
 
 
-def _check_plan(plan: _Plan, kind: str, file: str, written: list[str]) -> None:
-    """The checks of propose() on every file of the version; ShareError with the reason. A file that is not text keeps
-    the rules for paths and counts, and has its own limits."""
+def _check_listing(plan: _Plan, kind: str, file: str, sizes: Mapping[str, int]) -> None:
+    """What the listings of the two versions tell, before any file is read; ShareError with the reason."""
+    if _holds_others(plan.before, file):
+        raise ShareError(OTHERS)
+    odd = next((path for path, entry in sorted(plan.after.items()) if entry[0] not in _FILE_MODES), None)
+    if odd is not None:
+        raise ShareError(f"{_shown(odd)} is a symlink or a submodule")
     if file not in plan.after:
         raise ShareError(f"it has no {file}")
     if kind != "skill" and len(plan.after) > 1:
         raise ShareError(f"it has more files; an {file} is one text")
+    check_files("", {path: "" for path in plan.after if path != file}, file)  # their number and paths
+    total = 0
+    for path, entry in sorted(plan.after.items()):
+        size = sizes.get(entry[2], BLOB_MAX)  # one the forge does not tell counts as the largest
+        if size > BLOB_MAX:
+            raise ShareError(f"the file {_shown(path)} is larger than {BLOB_MAX // 1024 // 1024} MB")
+        total += size
+    if total > WRITE_MAX:
+        raise ShareError(f"its files are larger than {WRITE_MAX // 1024 // 1024} MB together")
+    for old, new in ((plan.before, plan.after), (plan.after, plan.before)):
+        folders = {path[:at] for path in new for at, char in enumerate(path) if char == "/"}
+        clash = sorted(folders & old.keys())
+        if clash:  # the forge refuses to make one of the other in one commit
+            raise ShareError(f"{_shown(clash[0])} is a file in one version and a folder in the other; withdraw it first, "
+                             "then put this version back")
+
+
+def _check_plan(plan: _Plan, file: str, name: str) -> None:
+    """The checks of propose() on every file of the version; ShareError with the reason. A file that is not text keeps
+    the rules of _check_listing."""
     raw = {path: plan.raw.get(entry[2]) for path, entry in plan.after.items()}
     for path, data in raw.items():
         if data is None:
             raise ShareError(f"the file {_shown(path)} is larger than {BLOB_MAX // 1024 // 1024} MB")
         if data.startswith(_LFS):
             raise ShareError(f"the file {_shown(path)} is in Git LFS, which Commonbook cannot put back")
-    if sum(len(raw[path] or b"") for path in written) > WRITE_MAX:
-        raise ShareError(f"its files are larger than {WRITE_MAX // 1024 // 1024} MB together")
     texts = {path: _as_text(data) for path, data in raw.items()}
     main = texts.pop(file)
     if main is None:
         raise ShareError(f"its {file} is not text")
     extra = check_files(main, {path: text or "" for path, text in texts.items()}, file)
-    frontmatter(main, file)
+    named = slug(frontmatter(main, file)["name"])
     found = findings(main, extra, file)
     if found:
         raise ShareError("it holds private details: " + "; ".join(found))
+    if named != name:
+        raise ShareError(f"the name in its {file} does not belong to the folder {name}, so get_skill and get_mcp could "
+                         "not find it")
 
 
 @_forge("read that version", GONE)
@@ -1724,8 +1824,9 @@ def changes(target: Target, kind: str, name: str, commit: str) -> dict:
     """What putting back the version of `commit` does, for the administrator to read first: "current" (the version to
     send along with restore()), "changes" per file ({"path", "change": "added", "changed" or "removed", "old", "new"};
     a text that is None cannot be shown), "same" (files that stay), "unmarked" (files that come back without their
-    executable mark, which the forge's API cannot set) and "problem" ("" or why it is refused)."""
-    plan = _plan(target, kind, name, commit)
+    executable mark) and "marked" (files that keep one they did not have then), since the forge's API cannot change
+    that mark, and "problem" ("" or why it is refused)."""
+    plan = _plan(_within(target, PLAN_SECONDS), kind, name, commit)
     main = SHARED[kind][1]
     differing = plan.differing()
     listed = [{"path": path, "change": "added" if path not in plan.before else "changed" if path in plan.after else "removed",
@@ -1733,14 +1834,17 @@ def changes(target: Target, kind: str, name: str, commit: str) -> dict:
               for path in sorted(differing, key=lambda p: (p != main, p))]
     unmarked = [path for path, entry in sorted(plan.after.items())
                 if entry[0] == "100755" and plan.before.get(path, ("", "", ""))[0] != "100755"]
+    marked = [path for path, entry in sorted(plan.after.items())
+              if entry[0] == "100644" and plan.before.get(path, ("", "", ""))[0] == "100755"]
     return {"current": plan.current, "changes": listed, "same": sorted(plan.after.keys() - set(differing)),
-            "unmarked": unmarked, "problem": plan.problem}
+            "unmarked": unmarked, "marked": marked, "problem": plan.problem}
 
 
-def _commit(target: Target, base: str, title: str, operations: list[dict], done: Callable[[], bool]) -> str:
+def _commit(target: Target, base: str, title: str, name: str, operations: list[dict], done: Callable[[], bool]) -> str:
     """Make one commit on the default branch. `done` looks whether the folder is as it should be then: for an answer
     that got lost, and because a file that somebody adds at the same moment is in none of the operations. Returns what
-    the administrator must know beside that it worked, "" for nothing."""
+    the administrator must know beside that it worked, "" for nothing. The caller holds _one_write. ShareError is
+    `unsure` when the forge can still make the commit later."""
     try:
         _call(target, "POST", "/contents", {"branch": base, "message": title, "files": operations}, kind=None)
     except urllib.error.HTTPError as e:
@@ -1766,7 +1870,8 @@ def _commit(target: Target, base: str, title: str, operations: list[dict], done:
                 return ""
         except (OSError, ValueError, http.client.HTTPException):
             continue
-    raise ShareError("the storage repository did not say in time whether this was done; refresh in a moment to see", 503)
+    raise ShareError("the storage repository did not say in time whether this was done; refresh in a moment to see", 503,
+                     name, unsure=True)
 
 
 def _ids_now(target: Target, folder: str, name: str) -> dict[str, str]:
@@ -1780,29 +1885,32 @@ def _ids_now(target: Target, folder: str, name: str) -> dict[str, str]:
 def withdraw(target: Target, kind: str, name: str, version: str) -> str:
     """Remove every file of one shared skill or MCP server in one commit, when it is still at `version`. Returns the
     note of _commit."""
-    folder, _ = _place(kind, name)
-    base, tip = _tip(target)
-    cache: dict = {}
-    current = _folder_id(target, tip, folder, name, cache) if tip else None
-    if current is None:
-        raise ShareError(GONE, 404)
-    if current != version:
-        raise ShareError(CHANGED, 409)
-    files = _files_in(target, current, cache, WITHDRAW_ENTRIES_MAX)
-    if any(entry[1] != "blob" for entry in files.values()):
-        raise ShareError("its folder holds a submodule; remove it in the storage repository", 409)
-    operations = [{"operation": "delete", "path": f"{folder}/{name}/{path}", "sha": entry[2]}
-                  for path, entry in sorted(files.items())]
-    return _commit(target, base, f"Withdraw {LABELS[kind]}: {name}", operations,
-                   lambda: not _ids_now(target, folder, name))
+    folder, file = _place(kind, name)
+    with _one_write():
+        base, tip = _tip(target)
+        cache: dict = {}
+        current = _folder_id(target, tip, folder, name, cache) if tip else None
+        if current is None:
+            raise ShareError(GONE, 404)
+        if current != version:
+            raise ShareError(CHANGED, 409)
+        files = _files_in(target, current, cache, WITHDRAW_ENTRIES_MAX)
+        if _holds_others(files, file):
+            raise ShareError(OTHERS, 409)
+        if any(entry[1] != "blob" for entry in files.values()):
+            raise ShareError("its folder holds a submodule; remove it in the storage repository", 409)
+        operations = [{"operation": "delete", "path": f"{folder}/{name}/{path}", "sha": entry[2]}
+                      for path, entry in sorted(files.items())]
+        return _commit(target, base, f"Withdraw {LABELS[kind]}: {name}", name, operations,
+                       lambda: not _ids_now(target, folder, name))
 
 
 @_forge("put it back", GONE)
 def restore(target: Target, kind: str, name: str, commit: str, version: str) -> str:
     """Make the folder of one skill or MCP server what it was at `commit`, in one commit on top, when it is still at
-    `version` ("" for one that is withdrawn). Returns the note of _commit."""
+    `version` ("" for one that is withdrawn). Returns the note of _commit. The files are read before its turn to write."""
     folder, _ = _place(kind, name)
-    plan = _plan(target, kind, name, commit)
+    plan = _plan(_within(target, PLAN_SECONDS), kind, name, commit)
     if plan.current != version:
         raise ShareError(CHANGED, 409)
     if plan.problem:
@@ -1822,5 +1930,8 @@ def restore(target: Target, kind: str, name: str, commit: str, version: str) -> 
     if not operations:
         raise ShareError("nothing to put back: it already has exactly these files", 409)
     after = {path: entry[2] for path, entry in plan.after.items()}
-    return _commit(target, plan.base, f"Restore {LABELS[kind]}: {name}\n\nThe version of commit {commit}.", operations,
-                   lambda: _ids_now(target, folder, name) == after)
+    with _one_write():
+        if (_folder_id(target, _tip(target)[1], folder, name, {}) or "") != version:
+            raise ShareError(CHANGED, 409)
+        return _commit(target, plan.base, f"Restore {LABELS[kind]}: {name}\n\nThe version of commit {commit}.", name,
+                       operations, lambda: _ids_now(target, folder, name) == after)
