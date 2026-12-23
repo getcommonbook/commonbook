@@ -407,15 +407,25 @@ body that is missing, is not JSON, has another content type or has no valid `sha
 
 **Withdraw and restore.** `<kind>` is `skill` or `mcp`, `<name>` the folder name. Both change only that folder: one
 commit on a new branch (`commonbook/withdraw-...` or `commonbook/restore-...`), a pull request, and its merge, in one
-call. They need the same rights as approving, and never a force push. Such a pull request is no proposal. When it is
-not merged, the server closes it, removes the branch and says that nothing was changed. The answer is
+call. The account needs the same rights as for approving, and never a force push. A default branch that requires approvals
+or status checks refuses them, because nobody can review the pull request before the merge. Such a pull request is no
+proposal. When it is not merged, the server closes it and removes the branch. The answer is
 `{"ok": true, "note": "..."}`; `note` is empty, or says what you must know beside that it worked. They answer 409 when
 the folder is at another version than the one you send, when the version fails the checks of a new proposal, or when
-the forge does not merge it, for example because the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to; 404 when the
+the forge does not merge it: a conflict, an account of `COMMONBOOK_SHARE_TOKEN` that is not allowed to merge, or missing
+approvals or status checks; 404 when the
 name or the commit is not a shared one or an earlier version of it; 400 when the body has other fields; 502 when the
 forge refused another step; and 503 when the forge did not answer in time. The message then says that nothing was
-changed, or, when the merge itself got no answer, that it is not known. Only that last one is in the audit, with an
-entry that ends with `(outcome unknown)`. A folder that holds other skills or
+changed, but only when the server knows that the pull request is not merged. Otherwise it says that this is not known, and
+the audit has an entry that ends with `(outcome unknown)`. A pull request that somebody merged by hand in the meantime
+counts as done. A change of the folder on the forge between the last check and the merge is refused when it conflicts.
+Otherwise git combines the two, also edits of other lines in one file, and `note` reports it.
+
+One withdrawal or restore keeps other changes waiting for at most about 105 seconds: 45 for everything before the merge
+call, and 60 for the merge call, up to 5 looks after a lost answer, and cleaning up. Another action waits 15 seconds for
+its turn and then answers 409. Reading the version to put back is done before that and may take 60 seconds.
+
+A folder that holds other skills or
 MCP servers deeper inside is not listed and gives a 409, and so does an action while another one is being made.
 
 The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this

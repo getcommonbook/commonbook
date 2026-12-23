@@ -36,8 +36,9 @@
 - An administrator can put back an earlier version, or a withdrawn skill, after seeing the differences per file. Images
   come back too. An old version that fails today's checks is refused with the reason.
 - Both go through a pull request that Commonbook merges at once. The bot account needs the same rights as for approving,
-  so the default branch of the storage repository can stay protected. These pull requests are not in the lists of
-  proposals.
+  so the default branch of the storage repository can stay protected against pushes. If it requires approvals or status
+  checks, the forge refuses these two, because nobody can review them before the merge. These pull requests are not in
+  the lists of proposals.
 - The new tool `my_proposals` shows an agent what became of the proposals made with its own token. It does not know
   proposals from before this version.
 - An administrator can give a reason when rejecting a proposal. The agent that proposed it can read it.

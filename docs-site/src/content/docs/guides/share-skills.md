@@ -302,13 +302,18 @@ and cannot be withdrawn or replaced here. Change it in the storage repository.
 
 Both are refused when the skill changed after you opened it: refresh and look again. The server approves, withdraws
 and puts back one thing at a time. An action that waits longer than 15 seconds for another one is refused; try it
-again. When somebody changes the storage repository itself at the same moment, the page says that the result is not
-what you asked for.
+again.
+
+When somebody changes the skill in the storage repository itself in the moment before the merge, git decides. A conflict
+is refused. Everything else is combined, also edits of other lines in the same file. Commonbook does not prevent that: it
+looks at the result, and the page says that somebody changed the folder at the same moment. Refresh and look at what is
+there now.
 
 The pull requests of these two are only on the forge. The admin page does not list them as proposals, and nobody can
-approve or reject them there. When the forge does not merge one, Commonbook closes it, removes its branch and says that
-nothing was changed. If Commonbook stops halfway, a pull request from a branch that starts with `commonbook/` can stay
-open. It changes nothing; close it on the forge.
+approve or reject them there. When the forge does not merge one, Commonbook closes it, removes its branch and, once it
+knows that the pull request is not merged, says that nothing was changed. If Commonbook stops halfway, a pull request
+from a branch that starts with `commonbook/` can stay open. It changes nothing as long as nobody merges it; close it on
+the forge.
 
 Both are in the [audit trail](#audit-trail). When the forge does not say in time whether it made the change, the entry
 ends with `(outcome unknown)`: the change can still have been made. An approval without an answer gets the same entry.
@@ -362,6 +367,9 @@ organisation. Commonbook is its only writer. Then:
 - The bot **must be allowed to merge** in that repository, because approving, withdrawing and putting back an earlier
   version all merge a pull request. If the repository's rules do not let this account merge, the merge is refused and
   the admin page says so. The bot does not need to push to the default branch, so branch protection can forbid that.
+- Do not require approvals or status checks for the default branch if you want to withdraw or put back on the admin page.
+  Those pull requests are merged at once, so nobody can review them first, and the forge refuses the merge. A proposal
+  waits, so it can get its approvals and checks on the forge before you approve it in Commonbook.
 - Create an access token for the bot. The server uses the repository API with it: it reads the default branch,
   changes files in one commit, reads commits, files and folders, opens, edits, merges and closes pull
   requests, and deletes branches. Give the token
