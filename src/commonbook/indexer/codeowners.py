@@ -385,12 +385,23 @@ def parse(text: str, gitea: bool = False) -> Rules:
     return rules
 
 
-def load(repo_root: Path, forge: str = "github") -> Rules:
+def read_as_gitea(loc: str, forge: str) -> bool:
+    """Whether the file at `loc` is read in Gitea's way. That goes for a symlink there too: Gitea does not follow it and
+    reads the path it points to as the text of the file (services/issue/pull.go and modules/git/tree_blob.go, read in
+    December 2026). GitHub does not document what it does with one, so elsewhere a symlink is skipped."""
+    own_folder = loc.split("/")[0]
+    return own_folder == ".gitea" or (forge == "gitea" and own_folder != ".github")
+
+
+def load(repo_root: Path, forge: str = "github", links: frozenset[str] = frozenset()) -> Rules:
+    """`links`: the symlinks of the repository, which a checkout holds as files with the path they point to."""
     for loc in GITEA_LOCATIONS if forge == "gitea" else LOCATIONS:
+        gitea = read_as_gitea(loc, forge)
+        if loc in links and not gitea:
+            continue
         text = read_inside(repo_root, repo_root / loc)
         if text is not None:
-            own_folder = loc.split("/")[0]
-            return parse(text, own_folder == ".gitea" or (forge == "gitea" and own_folder != ".github"))
+            return parse(text, gitea)
     return Rules()
 
 

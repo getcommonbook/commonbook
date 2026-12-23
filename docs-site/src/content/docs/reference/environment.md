@@ -22,8 +22,8 @@ description: Every setting Commonbook reads, with its default.
 | `COMMONBOOK_DSN` | set by compose | Postgres connection string |
 | `COMMONBOOK_INDEX_REPO_TIMEOUT` | `120` | seconds the indexer may spend reading one repository (detect and CODEOWNERS, after its checkout). A repository over it is listed under `index.failed`, keeps its previous index output and is tried again next cycle. A value that is not a number above `0` is an error |
 | `COMMONBOOK_EVAL_GOLD` | empty | gold set the sync scores after each change and at least daily |
-| `COMMONBOOK_DENSE_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | embedding model (changing it means a full reload) |
-| `COMMONBOOK_SPARSE_MODEL` | `Qdrant/bm25` | keyword model |
+| `COMMONBOOK_DENSE_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | embedding model, the same for the server and the sync. Changing it takes [a few steps](../../guides/production/#change-the-embedding-model) |
+| `COMMONBOOK_SPARSE_MODEL` | `Qdrant/bm25` | keyword model; the same goes for this one |
 | `COMMONBOOK_THREADS` | `2` | CPU threads for embedding |
 | `COMMONBOOK_EMBED_BATCH` | `16` | texts per embedding batch |
 | `COMMONBOOK_RRF_K` | `60` | rank fusion constant |

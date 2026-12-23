@@ -427,7 +427,7 @@ def test_the_section_navigation_stays_one_row_on_a_phone(parsed: _Tags) -> None:
     # widens the page at 320 px
     assert ".adminnav a{position:relative}" in narrow
     labels = [re.sub(r"<[^>]+>", "", m).strip() for m in re.findall(r'<a href="#[a-z]+-view">(.*?)</a>', PAGE)]
-    assert labels == ["Proposals", "Handled", "AI review", "Tokens", "People", "Confirmations", "Administrators", "Audit"]
+    assert labels == ["Proposals", "Handled", "Shared", "AI review", "Tokens", "People", "Confirmations", "Administrators", "Audit"]
 
 
 def test_long_values_may_break_but_words_do_not() -> None:

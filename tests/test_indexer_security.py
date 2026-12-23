@@ -203,6 +203,22 @@ def test_checkout_writes_symlinks_as_plain_files_and_index_skips_them(tmp_path):
     assert checkoutmod.symlinks(dest) == {"skills/passwd/SKILL.md", "skills/copy"}
 
 
+@pytest.mark.parametrize(("forge", "place", "owner"), [
+    ("github", ".github/CODEOWNERS", "@real-owner"),  # GitHub does not say what it does with a symlink: skipped
+    ("gitea", "CODEOWNERS", "team"),  # Gitea takes the path it points to as the text, which has no rule
+])
+def test_a_symlinked_codeowners_in_a_checkout_is_never_followed_or_read_as_github_rules(tmp_path, forge, place, owner):
+    origin = _origin_with_symlink(tmp_path)
+    _w(origin, "team/owners @wrong", "* @linked\n")  # GitHub rules may hold a path like this one
+    _link(origin, place, "../team/owners @wrong" if forge == "github" else "team/owners")
+    _w(origin, "docs/CODEOWNERS", "* @real-owner\n" if forge == "github" else ".* @real-owner\n")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "owners")
+    repo = Repo(forge, "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    rows, _ = runmod.index_repo(repo, tmp_path / "cache")
+    assert [r["owners"] for r in rows if r["kind"] == "skill"] == [[owner]]
+
+
 def test_an_old_clone_with_real_symlinks_is_cloned_again(tmp_path):
     origin = _origin_with_symlink(tmp_path)
     repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")

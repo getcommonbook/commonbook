@@ -22,7 +22,7 @@ import os
 import posixpath
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 
 log = logging.getLogger("commonbook.search")
@@ -67,6 +67,25 @@ def find_above(store, intent: str, k: int, min_sim: float,
     hits = store.search(intent, k, kinds, min_sim=min_sim, names=names_in(intent))
     kept, best_below = above_floor(group(hits, len(hits)), intent, min_sim)
     return kept[:k], best_below
+
+
+def find_similar(store, name: str, summary: str, k: int, min_sim: float, own: Callable[[dict], bool]) -> list[dict]:
+    """At most k distinct artifacts like the one called `name`, for an administrator who decides about a proposal: the
+    ones with the same name first, whatever their kind and similarity, then the ones find_above would give. Each has
+    `same_name`. `own` says which hits are the item itself, which is no duplicate of itself."""
+    intent = f"{name}: {summary}"
+    wanted = name.strip().lower()
+
+    def hits(floor: float, names: list[str]) -> list[dict]:  # one more than k: the item itself may take a place
+        return [h for h in store.search(intent, k + 1, None, min_sim=floor, names=names) if not own(h)]
+
+    # No similarity reaches 2, so what passes, and comes first, is what has the name.
+    named = [h for h in hits(2.0, [wanted]) if (h.get("name") or "").strip().lower() == wanted]
+    close = hits(min_sim, names_in(intent))
+    same = group(named, len(named))
+    seen = {_artifact_key(g) for g in same}
+    rest = [g for g in above_floor(group(close, len(close)), intent, min_sim)[0] if _artifact_key(g) not in seen]
+    return [{**g, "same_name": True} for g in same[:k]] + [{**g, "same_name": False} for g in rest][:max(k - len(same), 0)]
 
 
 # ---------- the hint gate ----------

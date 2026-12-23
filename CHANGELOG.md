@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.5.1 (2026-12-23)
+
+There is no version 0.5.0. The tag `v0.5.0` was put on the code of 0.4.0 by mistake, and release tags cannot be moved or
+removed here. Do not use it.
+
+Upgrade note, from 0.4.0: installed hooks need no change, and neither does the database. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+- Docs: `docs/code-scanning.md` says why each closed CodeQL alert was closed, and what was tested.
+- A server with another embedding model than the index refuses to search and names both models in its log. It used to
+  compare vectors of two models, which gives wrong hits, or a database error that did not say why. Give the server and
+  the sync the same `COMMONBOOK_DENSE_MODEL` and `COMMONBOOK_SPARSE_MODEL`.
+- Docs: how to change the embedding model and keep tokens, people and searches, under "Running it for a team". The advice
+  was a fresh database, which loses them.
+- Docs: what a backup of the database is for. The page said that only searches and outcomes are lost without one, but so
+  are agent tokens, roles, guideline confirmations and the audit.
+- `SECURITY.md`: the known limitations on tokens, metrics, the portal, the database role and `get_skill` match what the
+  server does.
+- Skill gate: a pull request that only removes a skill is reported as "No skills to check" and no longer as "No skills
+  changed".
+
+### Admin page
+
+- Each waiting proposal shows what approving it would put in the index: name, kind, owner, summary and path, made by the
+  indexer itself. When the index cannot use the text, the page says that the proposal cannot be approved as it is, and why.
+- Under it are the closest items that are in the index now, at most five, with their owner, a link and how close they
+  are. An item with the same name is marked. Nothing of a preview is indexed or written to the search log.
+- API: `GET /admin/api/proposals/<id>/preview?sha=<commit>`, for administrators only.
+
+### Index
+
+- A `CODEOWNERS` that is a symlink is no longer read as if the path it points to were a list of rules for GitHub. On
+  GitHub, and in `.github/`, it is skipped and the next place counts. In the places Gitea reads, Commonbook does what
+  Gitea does: it does not follow the symlink and takes that path as the text of the file. The owners of a repository
+  this applies to change at its next commit.
+
+### Shared skills
+
+- An administrator can withdraw a shared skill or MCP server on the admin page. It is removed with a normal commit, so
+  the history stays. From then on agents cannot fetch it, and after the next index run they cannot find it either.
+- An administrator can put back an earlier version, or a withdrawn skill, after seeing the differences per file. Images
+  come back too. An old version that fails today's checks is refused with the reason.
+- Both go through a pull request that Commonbook merges at once. The bot account needs the same rights as for approving,
+  so the default branch of the storage repository can stay protected against pushes. If it requires approvals or status
+  checks, the forge refuses these two, because nobody can review them before the merge. These pull requests are not in
+  the lists of proposals.
+- The new tool `my_proposals` shows an agent what became of the proposals made with its own token. It does not know
+  proposals from before this version.
+- An administrator can give a reason when rejecting a proposal. The agent that proposed it can read it.
+- A reject call to the admin API can still go without a body. A call with a body now needs
+  `Content-Type: application/json` and a JSON object; before, the body was ignored.
+- The server approves, withdraws and puts back one thing at a time. An approval after which the skill has no `SKILL.md`,
+  because somebody changed the storage repository at the same moment, is reported.
+- The audit trail has two new actions, `shared_withdraw` and `shared_restore`. An entry ends with `(outcome unknown)`
+  when the storage repository did not say whether the change was made. The database does not change. Version 0.4.0 shows
+  the new entries with the word "token" in front of the name.
+
 ## 0.4.0 (2026-12-23)
 
 Upgrade note, from 0.3.0: run `integrations/claude-code/install.sh` again from a normal terminal, on every machine with

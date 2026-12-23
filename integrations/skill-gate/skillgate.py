@@ -507,7 +507,7 @@ def check_skill(root: Path, name: str, ask, ask_reason: str | None, require_eval
 def report(results: list[Result]) -> str:
     lines = ["## Skill gate", ""]
     if not results:
-        return "\n".join(lines + ["No skills changed."]) + "\n"
+        return "\n".join(lines + ["No skills to check."]) + "\n"
     lines += ["| Skill | Result | Eval (with / without) |", "|---|---|---|"]
     for r in results:
         if r.eval is None:

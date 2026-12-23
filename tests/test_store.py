@@ -604,6 +604,54 @@ def test_guideline_confirmations_keep_the_first_time_per_version(store):
     assert store.set_role(store.list_people()[0]["id"], "member", True, ALICE) is True  # the portal's role
 
 
+def test_another_embedding_model_is_refused_until_the_index_is_dropped(store, tmp_path, monkeypatch):
+    """The steps of "Change the embedding model" in guides/production.md, with the SQL that page gives."""
+    from pathlib import Path
+
+    from commonbook.db import store as store_mod
+
+    (tmp_path / "state.json").write_text(json.dumps({"_version": 5, "repos": {"git.example/acme/tools": "a" * 40}}))
+    (tmp_path / "x.jsonl").write_text(json.dumps(
+        _row("tool", "scripts/backup.sh", "backup.sh", "Back up Postgres volumes to S3 every night.")) + "\n")
+    store.sync(tmp_path)
+    store.create_token("alice", b"d" * 32, {"token": "default"}, 10)
+    store.record_event("nightly backup", "built", reason="nothing for S3", agent="alice")
+    with store.pool.connection() as c:
+        seen = c.execute("SELECT * FROM artifact_seen").fetchall()
+
+    # Another model, with shorter vectors.
+    passages, query = store_mod.embed.embed_passages, store_mod.embed.embed_query
+
+    def short_passages(texts):
+        dense, sparse = passages(texts)
+        return [v[:8] for v in dense], sparse
+
+    def short_query(q):
+        dense, sparse = query(q)
+        return dense[:8], sparse
+
+    monkeypatch.setattr(store_mod.embed, "DENSE_MODEL", "another/model")
+    monkeypatch.setattr(store_mod.embed, "dim", lambda: 8)
+    monkeypatch.setattr(store_mod.embed, "embed_passages", short_passages)
+    monkeypatch.setattr(store_mod.embed, "embed_query", short_query)
+    with pytest.raises(SystemExit):
+        store.ensure()
+    with pytest.raises(store_mod.OtherModel):
+        store.search("nightly database backup")
+
+    guide = Path(__file__).resolve().parents[1] / "docs-site/src/content/docs/guides/production.md"
+    sql = next(line for line in guide.read_text(encoding="utf-8").splitlines() if "DROP TABLE" in line).split("'")[1]
+    with store.pool.connection() as c:
+        c.execute(sql)
+    store.ensure()
+    assert store.sync(tmp_path)["loaded"] == 1  # from the index files: no repository is read again
+    assert store.search("nightly database backup", k=1)[0]["path"] == "scripts/backup.sh"
+    assert [t["name"] for t in store.list_tokens()[0]] == ["alice"]
+    assert store.outcome_stats()["built"] == 1
+    with store.pool.connection() as c:
+        assert c.execute("SELECT * FROM artifact_seen").fetchall() == seen  # nothing is news again
+
+
 def test_who_handled_a_proposal(store):
     uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
     store.record_proposal("proposal_approve", 7, "water-garden", ALICE)
@@ -619,3 +667,31 @@ def test_who_handled_a_proposal(store):
         c.execute("DELETE FROM people WHERE subject = 'u-9'")
     assert store.proposal_handlers([9]) == {(9, "old-tool"): "a removed person"}
     store.ensure_account_tables()  # once more on tables that have the column
+
+
+def test_the_preview_of_a_proposal_finds_the_same_name_however_far_and_writes_nothing(store):
+    from commonbook.search import results
+
+    summary = "Extract line items and totals from PDF invoices."
+    store.replace_repo("git.example/acme/tools", "a" * 40, [
+        _row("skill", "skills/pdf-invoices", "pdf-invoices", summary),
+        _row("skill", "skills/pdf-totals", "Pdf Totals", "Read the totals from PDF invoices."),
+        _row("doc", "docs/holidays.md", " PDF-Invoices", "Holiday planning for the sales team.")])
+
+    def found(own):
+        return [(g["path"], g["same_name"]) for g in results.find_similar(store, "pdf-invoices", summary, 5, 0.4, own)]
+
+    assert sorted(found(lambda hit: False)[:2]) == [("docs/holidays.md", True), ("skills/pdf-invoices", True)]
+    assert found(lambda hit: hit["path"] == "skills/pdf-invoices") == [("docs/holidays.md", True), ("skills/pdf-totals", False)]
+    with store.pool.connection() as c:
+        assert c.execute("SELECT count(*) FROM searches").fetchone() == (0,)
+        assert c.execute("SELECT count(*) FROM artifacts").fetchone() == (3,)
+
+
+def test_a_withdrawal_and_a_restore_are_in_the_audit(store):
+    uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
+    store.record_shared("shared_withdraw", "skill water-garden", uma)
+    store.record_shared("shared_restore", "skill water-garden (version of commit 0123456789ab)", ALICE)
+    assert [(e["action"], e["actor"], e["target"]) for e in store.audit()][:2] == [
+        ("shared_restore", "token alice", "skill water-garden (version of commit 0123456789ab)"),
+        ("shared_withdraw", "Uma", "skill water-garden")]
