@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Shared skills
+
+- An administrator can withdraw a shared skill or MCP server on the admin page. It is removed with a normal commit, so
+  the history stays. From then on agents cannot fetch it, and after the next index run they cannot find it either.
+- An administrator can put back an earlier version, or a withdrawn skill, after seeing the differences per file. Images
+  come back too. An old version that fails today's checks is refused with the reason.
+- For these two the bot account must be allowed to push to the default branch of the storage repository. Sharing and
+  approving work without it.
+- The new tool `my_proposals` shows an agent what became of the proposals made with its own token. It does not know
+  proposals from before this version.
+- An administrator can give a reason when rejecting a proposal. The agent that proposed it can read it.
+- The audit trail has two new actions, `shared_withdraw` and `shared_restore`. The database does not change.
+
 ## 0.4.0 (2026-12-23)
 
 Upgrade note, from 0.3.0: run `integrations/claude-code/install.sh` again from a normal terminal, on every machine with
