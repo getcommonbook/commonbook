@@ -180,8 +180,10 @@ SKILL_SIMILAR_ENV = "COMMONBOOK_SKILL_SIMILAR_MIN_SIM"
 # find_existing's floor on purpose: that one asks "is this relevant", this one "is this a duplicate".
 SKILL_SIMILAR_DEFAULT = 0.75
 PREVIEW_K = 5  # closest indexed items shown with a proposal
-PREVIEW_SECONDS = 10.0  # for each of the two parts of a preview; together less than the 30 s the admin page waits
-NO_PREVIEW = "it was not ready in time, or something it needs is down; refresh the page to try again"
+# For reading a proposal and for the search, the wait for a turn included; together less than the 30 s the page waits.
+PREVIEW_READ_SECONDS = 15.0
+PREVIEW_SEARCH_SECONDS = 10.0
+NO_PREVIEW = "it was not ready in time, or something it needs is down"
 METRICS_CACHE_SECONDS = 30.0
 METRICS_WAIT_SECONDS = 5.0  # how long a scrape waits for the one before it; 503 after that
 OPEN_WAIT_SECONDS = 15.0  # how long calls wait for the store to open for the first time (OneStore)
@@ -1554,10 +1556,10 @@ def hint_hit(group: dict) -> dict:
 
 
 # ---------- the preview of a proposal ----------
-def preview_entry(target: share.Target, number: int, sha: str) -> tuple[share.Unindexed, dict | None]:
+def preview_entry(target: share.Target, number: int, sha: str, seconds: float) -> tuple[share.Unindexed, dict | None]:
     """One open proposal, and the row the indexer itself makes from it (None: it makes none). The indexer reads files,
     so the SKILL.md or MCP.md and CODEOWNERS stand in a temporary folder while it does; nothing of them is run."""
-    deadline = Deadline(PREVIEW_SECONDS)
+    deadline = Deadline(seconds)
     proposal = share.unindexed(target, number, sha, deadline)
     with tempfile.TemporaryDirectory(prefix="commonbook-preview-") as folder:
         root = Path(folder)
@@ -1582,54 +1584,68 @@ def preview_similar(get_store: Callable[[], CommonbookStore], target: share.Targ
     return shown
 
 
+class Turns:
+    """Work in a thread, one piece at a time and outside the thread pool the other routes share. A caller waits at most
+    `seconds`, its turn included, and gets TimeoutError then. A thread that hangs past that keeps its turn until it
+    ends, so there are never more than that one and those that wait for it, which give up in time."""
+
+    def __init__(self, seconds: float):
+        self._seconds = seconds
+        self._queue: anyio.CapacityLimiter | None = None
+        self._working = threading.Lock()  # the queue lets go when its caller gives up; the thread may still work then
+
+    async def run[T](self, work: Callable[[float], T]) -> T:
+        """work(the seconds that are left) in its turn."""
+        if self._queue is None:
+            self._queue = anyio.CapacityLimiter(1)  # made on first use, inside the running loop
+        until = time.monotonic() + self._seconds
+        with anyio.move_on_after(self._seconds):
+            return await anyio.to_thread.run_sync(self._alone, work, until, abandon_on_cancel=True, limiter=self._queue)
+        raise TimeoutError
+
+    def _alone[T](self, work: Callable[[float], T], until: float) -> T:
+        if not self._working.acquire(timeout=max(0.0, until - time.monotonic())):
+            raise TimeoutError
+        try:
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            return work(left)
+        finally:
+            self._working.release()
+
+
 class Previews:
     """What approving a waiting proposal would put in the index, for the admin page. It is information, never a gate:
     approve and reject do not look at it, and nothing of it is indexed or logged as a search.
 
-    One preview works at a time, outside the thread pool the other routes share, and each of its two parts has
-    PREVIEW_SECONDS, the wait for its turn included. A thread that hangs past that (a forge or database that does not
-    answer) keeps `_working` until it ends, so the previews after it are refused and no threads pile up."""
+    Reading and searching each have their own turns, so a database that does not answer costs no entry."""
 
     def __init__(self, target: share.Target, get_store: Callable[[], CommonbookStore], min_sim: float):
         self._target, self._get_store, self._min_sim = target, get_store, min_sim
-        self._gate: anyio.CapacityLimiter | None = None
-        self._working = threading.Lock()
+        self._read, self._search = Turns(PREVIEW_READ_SECONDS), Turns(PREVIEW_SEARCH_SECONDS)
 
     async def of(self, number: int, sha: str) -> dict:
-        """{"entry", "problem", "similar"} for one open proposal at commit `sha`. `entry` is None when the indexer
-        makes none, `problem` says what the index cannot use in the text, and `similar` is None when the items like it
-        could not be looked up. ShareError when there is no preview at all."""
+        """{"entry", "problem", "similar"} for one open proposal at commit `sha`. `problem` says what the index cannot
+        use in the text, for which approve refuses it; `entry` is None then, and when the indexer makes none, and
+        `similar` is None when the items like it could not be looked up. ShareError when there is no preview at all."""
         try:
-            proposal, row = await self._turn(lambda: preview_entry(self._target, number, sha))
+            proposal, row = await self._read.run(lambda left: preview_entry(self._target, number, sha, left))
         except share.ShareError:
             raise
         except Exception as e:
             log.warning("no preview of proposal %d: %s", number, type(e).__name__)
             raise share.ShareError(NO_PREVIEW, 503) from None
-        if row is None:
-            return {"entry": None, "problem": proposal.problem or "the indexer makes no entry from it", "similar": None}
+        if proposal.problem or row is None:
+            return {"entry": None, "problem": proposal.problem, "similar": None}
         similar = None
         try:
-            similar = await self._turn(lambda: preview_similar(self._get_store, self._target, proposal, row, self._min_sim))
+            similar = await self._search.run(
+                lambda _: preview_similar(self._get_store, self._target, proposal, row, self._min_sim))
         except Exception as e:  # only the kind of error: its text can hold what was searched for
             log.warning("no similar items for the preview of proposal %d: %s", number, type(e).__name__)
         entry = {k: row[k] for k in ("kind", "name", "summary", "path", "version", "owners", "owner_source")}
         return {"entry": entry, "problem": proposal.problem, "similar": similar}
-
-    async def _turn[T](self, work: Callable[[], T]) -> T:
-        if self._gate is None:
-            self._gate = anyio.CapacityLimiter(1)  # made on first use, inside the running loop
-        with anyio.move_on_after(PREVIEW_SECONDS):
-            return await anyio.to_thread.run_sync(self._alone, work, abandon_on_cancel=True, limiter=self._gate)
-        raise TimeoutError
-
-    def _alone[T](self, work: Callable[[], T]) -> T:
-        if not self._working.acquire(blocking=False):
-            raise TimeoutError
-        try:
-            return work()
-        finally:
-            self._working.release()
 
 
 # ---------- sign-in with an identity provider ----------

@@ -240,6 +240,7 @@ dialog .actions{margin-block-start:var(--s5)}
     <h2 id="list-title"><!--icon:inbox-->Proposals waiting for review</h2>
     <p class="hint">Skills and MCP servers that agents shared. Read the text, then approve or reject it.</p>
     <p class="status" id="status" role="status" aria-live="polite" tabindex="-1"></p>
+    <p class="sr-only" id="preview-status" role="status"></p>
     <p id="loading" class="hint" hidden>Loading proposals...</p>
     <p id="empty" class="none" hidden>No proposals waiting. New ones appear here when an agent shares a skill or an MCP server.</p>
     <p id="list-error" class="error" role="alert" hidden></p>
@@ -299,6 +300,7 @@ dialog .actions{margin-block-start:var(--s5)}
     nav: document.getElementById("section-nav"),
     listView: document.getElementById("list-view"),
     status: document.getElementById("status"),
+    previewStatus: document.getElementById("preview-status"),
     loading: document.getElementById("loading"),
     empty: document.getElementById("empty"),
     listError: document.getElementById("list-error"),
@@ -760,7 +762,9 @@ dialog .actions{margin-block-start:var(--s5)}
 
   function showPreview(box, preview) {
     if (preview.problem) {
-      box.appendChild(make("p", "error", "The index cannot use this text as it is: " + String(preview.problem) + "."));
+      box.appendChild(make("p", "error", "This proposal cannot be approved as it is. The index cannot use its text: " +
+        String(preview.problem) + "."));
+      return;
     }
     var entry = preview.entry;
     if (!entry || typeof entry !== "object") {
@@ -787,23 +791,38 @@ dialog .actions{margin-block-start:var(--s5)}
     }
   }
 
-  // Fill the previews of `waiting` ({proposal, box}) one after another; a new load of the list ends it.
-  function loadPreviews(waiting, serial) {
+  // Fill the previews of `waiting` ({proposal, box}) one after another; a new load of the list ends it. One that was
+  // not ready in time (503) gets a second try after the others. `count` is for the one message at the end.
+  function loadPreviews(waiting, serial, count) {
+    if (serial !== loadSerial || !mode) { return; }
     var next = waiting.shift();
-    if (!next || serial !== loadSerial || !mode) { return; }
-    if (!next.box.isConnected) { loadPreviews(waiting, serial); return; }  // approved or rejected meanwhile
+    if (!next) {
+      if (count.shown + count.failed) {
+        el.previewStatus.textContent = "Previews loaded: " + String(count.shown) +
+          (count.failed ? ". Not available: " + String(count.failed) : "") + ".";
+      }
+      return;
+    }
+    if (!next.box.isConnected) { loadPreviews(waiting, serial, count); return; }  // approved or rejected meanwhile
     function done(preview, why) {
       next.box.textContent = "";
       next.box.removeAttribute("aria-busy");
+      count[preview ? "shown" : "failed"] += 1;
       if (preview) { showPreview(next.box, preview); } else {
         next.box.appendChild(make("p", "none", "The preview is not available: " + why.replace(/\.$/, "") +
           ". You can still approve or reject this proposal."));
       }
-      loadPreviews(waiting, serial);
+      loadPreviews(waiting, serial, count);
     }
     request("GET", API + "/" + encodeURIComponent(String(next.proposal.id)) + "/preview?sha=" +
             encodeURIComponent(String(next.proposal.sha || ""))).then(function (result) {
       if (serial !== loadSerial || handleAuth(result.status, result.body)) { return; }
+      if (result.status === 503 && !next.again) {
+        next.again = true;
+        waiting.push(next);
+        loadPreviews(waiting, serial, count);
+        return;
+      }
       if (result.status === 200 && result.body) { done(result.body, ""); } else { done(null, errorText(result.status, result.body)); }
     }, function (err) { if (serial === loadSerial) { done(null, err.message); } });
   }
@@ -1136,6 +1155,7 @@ dialog .actions{margin-block-start:var(--s5)}
     var serial = ++loadSerial;
     showList(whoText);
     if (!keepStatus) { setStatus("", ""); }
+    el.previewStatus.textContent = "";
     el.listError.hidden = true;
     el.empty.hidden = true;
     el.loading.hidden = false;
@@ -1163,7 +1183,7 @@ dialog .actions{margin-block-start:var(--s5)}
         if (box) { waiting.push({ proposal: proposal, box: box }); }
       });
       updateEmpty();
-      loadPreviews(waiting, serial);
+      loadPreviews(waiting, serial, { shown: 0, failed: 0 });
     }, function (err) {
       if (serial !== loadSerial) { return; }
       loaded();

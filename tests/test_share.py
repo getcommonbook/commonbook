@@ -102,7 +102,8 @@ class FakeGitea:
                 if file in view:
                     kind = view[file][1].replace("exec", "file")  # Gitea: an executable is a file
                     content = view[file][0] if kind == "file" else None
-                    return self._answer(200, {"type": kind, "path": file, "content": content})
+                    points_to = base64.b64decode(view[file][0]).decode() if kind == "symlink" else None
+                    return self._answer(200, {"type": kind, "path": file, "content": content, "target": points_to})
                 inside = sorted({f[len(file) + 1:].split("/")[0] for (b, f) in fake.files
                                  if b == ref and f.startswith(file + "/")})
                 if not inside:
@@ -2386,8 +2387,12 @@ def _index_after_approval(gitea, folder, number):
     """The rows of the shared repository once the proposal is approved, by the indexer's own run on a clone."""
     _approve(gitea, number)
     for path, (content, _) in gitea._files_of("main").items():
-        (folder / "origin" / path).parent.mkdir(parents=True, exist_ok=True)
-        (folder / "origin" / path).write_bytes(base64.b64decode(content))
+        file, raw = folder / "origin" / path, base64.b64decode(content)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if gitea.types.get(("main", path)) == "symlink":
+            file.symlink_to(raw.decode())
+        else:
+            file.write_bytes(raw)
     for args in (["init", "-q", "-b", "main"], ["add", "-A"],
                  ["-c", "user.email=t@example.org", "-c", "user.name=t", "commit", "-qm", "init"]):
         subprocess.run(["git", *args], cwd=folder / "origin", check=True, capture_output=True)
@@ -2424,6 +2429,28 @@ def test_a_preview_is_what_the_index_holds_after_approval(gitea, tmp_path, kind,
         assert shown["entry"]["summary"].startswith("Version 2")
 
 
+@pytest.mark.parametrize(("place", "what", "owners"), [
+    ("CODEOWNERS", "symlink", ["acme"]),  # as Gitea: the path it points to is its text, and the next place does not count
+    (".github/CODEOWNERS", "symlink", ["acme"]),  # skipped
+    ("CODEOWNERS", "folder", ["@garden"]),
+])
+def test_a_preview_has_the_owner_of_the_index_when_codeowners_is_not_a_file(gitea, tmp_path, place, what, owners):
+    share.propose(gitea.target, SKILL)
+    _put(gitea, "main", "team/owners", b"* @linked\n")
+    if what == "folder":
+        _put(gitea, "main", place + "/readme.txt", b"* @folder\n")
+    else:
+        _put(gitea, "main", place, b"../team/owners" if "/" in place else b"team/owners")
+        gitea.types[("main", place)] = "symlink"
+    if not place.startswith("."):
+        _put(gitea, "main", "docs/CODEOWNERS", b".* @garden\n")
+    with _preview_client(gitea, SearchStore) as client:
+        r = _preview(client)
+    assert r.status_code == 200, r.text
+    [row] = [x for x in _index_after_approval(gitea, tmp_path, 7) if x["path"] == "skills/water-garden"]
+    assert r.json()["entry"]["owners"] == row["owners"] == owners
+
+
 def test_a_preview_says_why_the_index_cannot_use_a_text(gitea):
     share.propose(gitea.target, SKILL)
     share.propose(gitea.target, MCP, "mcp")
@@ -2431,9 +2458,10 @@ def test_a_preview_says_why_the_index_cannot_use_a_text(gitea):
     _put(gitea, gitea.pulls[8]["head"]["ref"], "mcps/ticket-search/MCP.md", b"---\nname: Only A Name\n---\nText.\n")
     with _preview_client(gitea, SearchStore) as client:
         skill, mcp = _preview(client, 7).json(), _preview(client, 8).json()
+        refused = client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"})
     assert "not YAML the index can read" in skill["problem"]
-    assert (skill["entry"]["name"], skill["entry"]["path"]) == ("water-garden", "skills/water-garden")  # the indexer's fallback
-    assert "needs a description" in mcp["problem"] and mcp["entry"] is None and mcp["similar"] is None
+    assert "needs a description" in mcp["problem"] and refused.status_code == 409
+    assert [x[k] for x in (skill, mcp) for k in ("entry", "similar")] == [None] * 4  # it cannot be approved as it is
 
 
 def test_a_preview_lists_the_closest_items_with_the_same_name_first(gitea):
@@ -2496,9 +2524,9 @@ def test_without_the_index_or_the_forge_a_preview_says_so_and_the_rest_works(git
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"}).json() == {"ok": True}
 
 
-def test_a_preview_that_hangs_holds_up_nothing_and_no_second_one_starts(gitea, monkeypatch):
+def test_a_search_that_hangs_costs_no_entry_and_no_second_one_starts(gitea, monkeypatch):
     share.propose(gitea.target, SKILL)
-    monkeypatch.setattr(srv, "PREVIEW_SECONDS", 1.0)
+    monkeypatch.setattr(srv, "PREVIEW_SEARCH_SECONDS", 1.0)
     go, started = threading.Event(), []
 
     class Hangs(SearchStore):
@@ -2510,11 +2538,35 @@ def test_a_preview_that_hangs_holds_up_nothing_and_no_second_one_starts(gitea, m
     try:
         with _preview_client(gitea, Hangs) as client:
             before = time.monotonic()
-            assert _preview(client).json()["similar"] is None
-            assert time.monotonic() - before < 5
-            assert _preview(client).status_code == 503 and len(started) == 1  # the first one still hangs
+            for _ in range(3):
+                shown = _preview(client).json()
+                assert shown["entry"]["name"] == "Water Garden" and shown["similar"] is None
+            assert time.monotonic() - before < 8 and len(started) == 1  # the first one still hangs
             assert len(client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"]) == 1
             go.set()
             assert _wait_for(lambda: _preview(client).json().get("similar") == [])
     finally:
         go.set()
+
+
+def test_a_proposal_that_is_too_slow_to_read_does_not_cost_the_next_one_its_preview(gitea, monkeypatch):
+    share.propose(gitea.target, SKILL)
+    monkeypatch.setattr(srv, "PREVIEW_READ_SECONDS", 1.5)
+    real, busy, most = srv.preview_entry, [], []
+
+    def slow_once(*args):
+        first = not most
+        busy.append(1)
+        most.append(len(busy))
+        try:
+            if first:
+                time.sleep(2)
+            return real(*args)
+        finally:
+            busy.pop()
+
+    monkeypatch.setattr(srv, "preview_entry", slow_once)
+    with _preview_client(gitea, SearchStore) as client:
+        assert _preview(client).status_code == 503
+        assert _preview(client).json()["entry"]["name"] == "Water Garden"  # it waits for the thread of the first
+    assert most == [1, 1]

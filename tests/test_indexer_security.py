@@ -218,6 +218,7 @@ def test_a_symlinked_codeowners_in_a_checkout_is_never_followed_or_read_as_githu
     rows, _ = runmod.index_repo(repo, tmp_path / "cache")
     assert [r["owners"] for r in rows if r["kind"] == "skill"] == [[owner]]
 
+
 def test_an_old_clone_with_real_symlinks_is_cloned_again(tmp_path):
     origin = _origin_with_symlink(tmp_path)
     repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
