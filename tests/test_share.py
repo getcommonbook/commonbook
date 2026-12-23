@@ -82,7 +82,11 @@ class FakeGitea:
         self.trees: dict[str, list[dict]] = {}  # tree id -> its entries, for every tree built so far
         self.log: list[dict] = []  # commits of the default branch as record() keeps them, oldest first
         self.commit_page = 50  # Gitea's COMMITS_RANGE_SIZE: the page of a commit list with a path
-        self.before_commit = None  # called when a commit on the default branch comes in, before it is made
+        self.messages: dict[str, str] = {}  # branch -> the message of its commit
+        self.before_merge = None  # called when a merge comes in, before it is made
+        self.checks = 0  # how often a new pull request is read as "mergeable": false, while Gitea still checks it
+        self.checking: dict[int, int] = {}  # pull request -> how many of those are left
+        self.close_status = 0  # answer of a change of a pull request, instead of making it
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -149,26 +153,16 @@ class FakeGitea:
                 if rest == "/contents" and self.command == "POST":  # change files: one commit, a new branch
                     if fake.change_status:
                         return self._answer(fake.change_status, {"message": "refused"})
-                    branch = body.get("new_branch") or body["branch"]
-                    if branch == "main" and fake.before_commit:
-                        fake.before_commit()
-                    if not fake.log and branch == "main":
-                        fake.record("before")
+                    branch = body.get("new_branch")
+                    if not branch or branch == "main":  # the default branch is protected: the account may only merge
+                        return self._answer(403, {"message": "user should have a permission to write to the target branch"})
                     for f in body["files"]:
                         there = fake._files_of("main").get(f["path"])
                         if (f["operation"] == "create") != (there is None) or (
                                 there is not None and f["sha"] != fake.blob_id(there)):
                             return self._answer(422, {"message": "file already exists, is gone or has another sha"})
-                    if branch == "main":  # a commit on the default branch itself
-                        for f in body["files"]:
-                            if f["operation"] == "delete":
-                                fake.files.pop(("main", f["path"]))
-                                fake.types.pop(("main", f["path"]), None)
-                            else:
-                                fake.files[("main", f["path"])] = f["content"]
-                        fake.record(body["message"])
-                        return self._answer(201, {"commit": {}}) if fake.change_answer else None
                     fake.bases[branch] = fake.snapshot()
+                    fake.messages[branch] = body["message"]
                     for f in body["files"]:
                         if f["operation"] == "delete":
                             fake.removed.add((branch, f["path"]))
@@ -216,6 +210,7 @@ class FakeGitea:
                                                    "repo": {"full_name": "acme/skills"}},
                                           "base": {"ref": body["base"]},
                                           "html_url": f"https://git.example/acme/skills/pulls/{number}"}
+                    fake.checking[number] = fake.checks
                     return self._answer(201, fake.pulls[number])
                 if rest == "/pulls" and "state=closed" in query:
                     asked = urllib.parse.parse_qs(query)
@@ -232,6 +227,9 @@ class FakeGitea:
                     return self._answer(200, {"name": "main", "commit": {"id": fake.snapshot()}})
                 if rest.startswith("/branches/"):
                     fake.deleted.append(rest[len("/branches/"):])
+                    for p in fake.pulls.values():  # Gitea closes the pull requests of a branch that is removed
+                        if p["head"]["ref"] == fake.deleted[-1] and p["state"] == "open":
+                            p.update(state="closed", closed_at="2026-12-21T10:00:00Z")
                     self.send_response(204)
                     self.end_headers()
                     return None
@@ -247,21 +245,34 @@ class FakeGitea:
                     return self._answer(200, [{"filename": f, "status": statuses.get(f, pull.get("file_status", "added")),
                                                **pull.get("file_extra", {})} for f in pull.get("files", [])[start:start + size]])
                 if rest.endswith("/merge"):
+                    if fake.before_merge:
+                        fake.before_merge()
                     if fake.merge_status != 200:
                         return self._answer(fake.merge_status, {})
+                    if fake.checking.get(number):
+                        return self._answer(405, {"message": "Please try again later"})
                     if body.get("head_commit_id") != pull["head"]["sha"]:
                         return self._answer(409, {})
+                    ref = pull["head"]["ref"]
+                    if ref.startswith("commonbook/") and fake.conflicts(ref):
+                        return self._answer(409, {"message": "conflict"})
                     pull.update(state="closed", merged=True, merged_at="2026-12-20T10:00:00Z", closed_at="2026-12-20T10:00:00Z")
                     for branch, f in fake.removed:
-                        if branch == pull["head"]["ref"]:
+                        if branch == ref:
                             fake.files.pop(("main", f), None)
+                            fake.types.pop(("main", f), None)
                     for (branch, f), content in list(fake.files.items()):
-                        if branch == pull["head"]["ref"]:
+                        if branch == ref:
                             fake.files[("main", f)] = content
-                    fake.record(pull["title"] if "title" in pull else "merged")
+                    fake.record(fake.messages.get(ref, "merged"))  # git log leaves out the merge commit itself
                     return self._answer(fake.merge_answer, {}) if fake.merge_answer else None
                 if self.command == "PATCH":
+                    if fake.close_status:
+                        return self._answer(fake.close_status, {})
                     pull.update(body, **({"closed_at": "2026-12-21T10:00:00Z"} if body.get("state") == "closed" else {}))
+                elif fake.checking.get(number):
+                    fake.checking[number] -= 1
+                    return self._answer(200, pull | {"mergeable": False})
                 return self._answer(200, pull)
 
             do_GET = do_POST = do_PATCH = do_DELETE = _handle
@@ -285,7 +296,11 @@ class FakeGitea:
         self.snapshots[sha] = files
         return sha
 
-    change_answer = True  # False: a commit on the default branch is made, and its answer is lost
+    def conflicts(self, ref: str) -> bool:
+        """Whether a file that this branch changes is another one on the default branch than when it was made."""
+        now, then = self._files_of("main"), self.snapshots[self.bases[ref]]
+        touched = {f for r, f in self.removed if r == ref} | {f for r, f in self.files if r == ref}
+        return any(now.get(f) != then.get(f) for f in touched)
 
     def record(self, title: str) -> str:
         """Keep the default branch as it is now as a commit in its history; returns its id."""
@@ -1996,7 +2011,7 @@ def test_at_most_fifty_handled_proposals_are_read(gitea):
     gitea.calls.clear()
     found = share.handled(gitea.target)
     assert [p["id"] for p in found] == list(range(79, 29, -1))
-    assert len(gitea.calls) == 3  # the default branch and two pages
+    assert len(gitea.calls) == 4  # the default branch and three pages: the third is the last one
 
 
 def test_the_handled_list_is_for_administrators(gitea):
@@ -2668,9 +2683,13 @@ def test_withdraw_removes_one_folder_in_one_commit_on_top(gitea):
     assert {(s["kind"], s["name"]) for s in share.shelf(gitea.target)["shared"]} == {
         ("skill", "old"), ("skill", "water-garden"), ("mcp", "ticket-search")}
     assert share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)) == ""
-    assert _writes(gitea) == [("POST", "/api/v1/repos/acme/skills/contents")]
+    # the calls of a proposal and its approval, so the same rights are enough
+    assert _writes(gitea) == [("POST", f"/api/v1/repos/acme/skills/{path}") for path in ("contents", "pulls", "pulls/7/merge")]
     sent = next(body for method, _, body, _ in gitea.calls if method == "POST")
-    assert set(sent) == {"branch", "message", "files"} and sent["branch"] == "main"  # no force_push, no other branch
+    assert set(sent) == {"branch", "new_branch", "message", "files"} and sent["branch"] == "main"  # no force_push
+    assert re.fullmatch(r"commonbook/withdraw-[0-9a-f]{16}", sent["new_branch"])
+    merge = next(body for _, path, body, _ in gitea.calls if path.endswith("/merge"))
+    assert merge == {"do": "merge", "delete_branch_after_merge": True, "head_commit_id": gitea.pulls[7]["head"]["sha"]}
     assert sent["message"].splitlines()[0] == "Withdraw skill: water-garden"
     assert all(f["operation"] == "delete" and f["path"].startswith(GARDEN + "/") and f["sha"] for f in sent["files"])
     assert _garden(gitea) == {} and _elsewhere(gitea) == around
@@ -2782,19 +2801,37 @@ def test_an_action_on_what_changed_since_it_was_shown_is_refused(gitea):
     assert _writes(gitea) == [] and _garden(gitea)["reference.md"] == b"# Somebody else\n"
 
 
-def test_a_change_while_the_commit_is_made_is_refused_or_told(gitea):
+def test_a_file_that_appears_before_the_branch_is_made_is_a_refusal(gitea, monkeypatch):
+    first, _ = _garden_history(gitea)
+    call = share._call
+
+    def late(target, method, where, *args, **kwargs):
+        if (method, where) == ("POST", "/contents"):
+            _put(gitea, "main", f"{GARDEN}/new-{len(gitea.pulls)}.md", b"new")  # a file no operation names
+        return call(target, method, where, *args, **kwargs)
+    monkeypatch.setattr(share, "_call", late)
+    for action in (lambda seen: share.withdraw(gitea.target, "skill", "water-garden", seen),
+                   lambda seen: share.restore(gitea.target, "skill", "water-garden", first, seen)):
+        with pytest.raises(share.ShareError, match="changed after you opened it"):
+            action(_now_at(gitea))
+    assert not any(path.endswith("/merge") for _, path, _, _ in gitea.calls)
+    assert {"new-0.md", "new-1.md", "SKILL.md"} <= set(_garden(gitea))
+
+
+def test_a_change_between_the_check_and_the_merge_is_refused_or_told(gitea):
     first, _ = _garden_history(gitea)
     files = len(_garden(gitea))
-    gitea.before_commit = lambda: _put(gitea, "main", f"{GARDEN}/notes.md", b"# Just now\n")
-    seen = _now_at(gitea)
-    with pytest.raises(share.ShareError, match="changed after you opened it"):
-        share.withdraw(gitea.target, "skill", "water-garden", seen)
-    gitea.before_commit = lambda: _put(gitea, "main", f"{GARDEN}/notes.md", b"# And again\n")
-    seen = _now_at(gitea)
-    with pytest.raises(share.ShareError, match="changed after you opened it"):
-        share.restore(gitea.target, "skill", "water-garden", first, seen)
+    actions = (lambda seen: share.withdraw(gitea.target, "skill", "water-garden", seen),
+               lambda seen: share.restore(gitea.target, "skill", "water-garden", first, seen))
+    for i, action in enumerate(actions):
+        gitea.before_merge = lambda i=i: _put(gitea, "main", f"{GARDEN}/notes.md", b"# Just now %d\n" % i)
+        seen = _now_at(gitea)
+        with pytest.raises(share.ShareError, match="nothing was changed: somebody changed it") as e:
+            action(seen)
+        assert e.value.status == 409 and not e.value.made
+        assert gitea.pulls[7 + i]["state"] == "closed" and gitea.pulls[7 + i]["head"]["ref"] in gitea.deleted
     assert len(_garden(gitea)) == files
-    gitea.before_commit = lambda: _put(gitea, "main", f"{GARDEN}/new.md", b"new")  # a file no operation names
+    gitea.before_merge = lambda: _put(gitea, "main", f"{GARDEN}/new.md", b"new")  # a file that git merges with it
     assert "at the same moment" in share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
     assert _garden(gitea) == {"new.md": b"new"}
 
@@ -2824,27 +2861,108 @@ def test_only_a_version_that_was_shared_can_be_put_back(gitea):
             share.restore(gitea.target, "skill", "water-garden", commit, _now_at(gitea))
 
 
-@pytest.mark.parametrize("lost", ["answer", "500"])
-def test_a_commit_whose_answer_got_lost_is_looked_up(gitea, monkeypatch, lost):
+def test_a_merge_whose_answer_got_lost_is_looked_up(gitea, monkeypatch):
     monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0.0)
     _garden_history(gitea)
-    if lost == "answer":
-        gitea.change_answer = False
-        assert share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)) == ""
-        assert _garden(gitea) == {}
-    else:
-        gitea.change_status = 500
-        with pytest.raises(share.ShareError) as e:
-            share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
-        assert e.value.status == 503 and _garden(gitea) != {}
+    gitea.merge_answer = 0
+    assert share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)) == "" and _garden(gitea) == {}
 
 
-def test_a_protected_default_branch_is_a_clear_refusal(gitea):
+def test_a_merge_with_an_unknown_end_is_closed_and_told(gitea, monkeypatch):
+    monkeypatch.setattr(share, "MERGE_LOOK_SECONDS", 0.0)
     _garden_history(gitea)
-    gitea.change_status = 403
-    with pytest.raises(share.ShareError, match="default branch") as e:
+    gitea.merge_status = 500
+    with pytest.raises(share.ShareError, match="did not say in time") as e:
         share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
-    assert e.value.status == 409
+    assert (e.value.status, e.value.made, e.value.unsure) == (503, "water-garden", True)
+    assert gitea.pulls[7]["state"] == "closed" and _garden(gitea)
+
+
+@pytest.mark.parametrize("what, status, answer", [
+    ("change_status", 403, 502), ("change_status", 500, 502), ("change_status", 422, 409), ("pull_status", 500, 502),
+    ("merge_status", 405, 409), ("merge_status", 403, 502)])
+def test_a_refusal_on_the_way_leaves_nothing_behind(gitea, what, status, answer):
+    first, second = _garden_history(gitea)
+    before = gitea._files_of("main")
+    setattr(gitea, what, status)
+    for action in (lambda: share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)),
+                   lambda: share.restore(gitea.target, "skill", "water-garden", first, _now_at(gitea))):
+        with pytest.raises(share.ShareError, match="nothing was changed|changed after you opened it") as e:
+            action()
+        assert (e.value.status, e.value.made) == (answer, "")
+    assert gitea._files_of("main") == before and len(gitea.log) == 2
+    assert all(p["state"] == "closed" for p in gitea.pulls.values())
+    assert len([b for b in gitea.deleted if b.startswith("commonbook/")]) == 2
+
+
+def test_the_merge_waits_until_the_forge_has_checked_the_pull_request(gitea, monkeypatch):
+    monkeypatch.setattr(share, "MERGEABLE_LOOK_SECONDS", 0.01, raising=False)
+    _garden_history(gitea)
+    gitea.checks = 3
+    assert share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea)) == ""
+    _, tip = share._tip(gitea.target)
+    commit = share.versions(gitea.target, "skill", "water-garden")["versions"][0]["commit"]
+    gitea.checks = 10 ** 6
+    monkeypatch.setattr(share, "CHANGE_SECONDS", 0.5, raising=False)
+    with pytest.raises(share.ShareError, match="nothing was changed") as e:
+        share.restore(gitea.target, "skill", "water-garden", commit, "")
+    assert e.value.status == 503 and not e.value.unsure and share._tip(gitea.target)[1] == tip
+    assert gitea.pulls[8]["state"] == "closed"
+
+
+@pytest.mark.parametrize("path", [f"{GARDEN}/extra.md", "skills/old/SKILL.md", "README.md"])
+def test_a_branch_that_somebody_else_changed_is_not_merged(gitea, monkeypatch, path):
+    first, _ = _garden_history(gitea)
+    call = share._call
+
+    def pushed(target, method, where, *args, **kwargs):
+        answer = call(target, method, where, *args, **kwargs)
+        if (method, where) == ("POST", "/pulls"):
+            _put(gitea, answer["head"]["ref"], path, b"smuggled")
+        return answer
+    monkeypatch.setattr(share, "_call", pushed)
+    before = gitea._files_of("main")
+    with pytest.raises(share.ShareError, match="nothing was changed"):
+        share.restore(gitea.target, "skill", "water-garden", first, _now_at(gitea))
+    assert gitea._files_of("main") == before and gitea.pulls[7]["state"] == "closed"
+
+
+def test_the_pull_request_of_a_withdrawal_is_never_a_proposal(gitea):
+    _garden_history(gitea)
+    share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Withdraw Skill Old"), agent="bob")
+    assert gitea.pulls[8]["head"]["ref"].startswith("share/")  # a sender does not choose the branch
+    share.reject(gitea.target, 8)
+    # a crash before the merge: the pull request stays open
+    gitea.pulls[7] |= {"state": "open", "merged": False}
+    assert share.proposals(gitea.target) == [] and [p["id"] for p in share.handled(gitea.target)] == [8]
+    gitea.pulls[7]["body"] += share._sender_mark(gitea.target, gitea.pulls[7]["head"]["ref"], "bob")
+    assert [p["name"] for p in share.proposals_of(gitea.target, "bob")] == ["withdraw-skill-old"]
+    sha = gitea.pulls[7]["head"]["sha"]
+    for action in (lambda: share.approve(gitea.target, 7, sha), lambda: share.reject(gitea.target, 7),
+                   lambda: share.proposal_texts(gitea.target, 7, sha)):
+        with pytest.raises(share.ShareError) as e:
+            action()
+        assert e.value.status == 404
+    assert gitea.pulls[7]["state"] == "open"
+    share.propose(gitea.target, SKILL)  # nor does it keep the name taken
+    assert [p["name"] for p in share.proposals(gitea.target)] == ["water-garden"]
+
+
+def test_a_pull_request_that_cannot_be_closed_changes_nothing_else(gitea):
+    _garden_history(gitea)
+    gitea.merge_status, gitea.close_status = 405, 500
+    with pytest.raises(share.ShareError, match="nothing was changed"):
+        share.withdraw(gitea.target, "skill", "water-garden", _now_at(gitea))
+    assert _garden(gitea) and gitea.pulls[7]["state"] == "closed"  # Gitea closes it with its branch
+
+
+def test_withdrawals_do_not_push_handled_proposals_off_the_list(gitea):
+    share.propose(gitea.target, SKILL)
+    share.reject(gitea.target, 7)
+    for n in range(8, 8 + share.PROPOSALS_MAX):
+        gitea.pulls[n] = gitea.pulls[7] | {"number": n, "head": gitea.pulls[7]["head"] | {"ref": f"commonbook/withdraw-{n:016x}"}}
+    assert [p["id"] for p in share.handled(gitea.target)] == [7]
 
 
 def test_a_waiting_new_version_does_not_bring_a_withdrawn_skill_back(gitea):

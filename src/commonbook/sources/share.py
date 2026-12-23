@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -1078,10 +1078,11 @@ def _unusable(text: str, kind: str) -> str | None:
 def handled(target: Target) -> list[dict]:
     """The proposals that were approved or rejected, newest first, at most PROPOSALS_MAX: id, kind, name, outcome
     ("approved" or "rejected"), whether it was a new version, when, the reason of a rejection when one was given, and the
-    AI review when one was attached. Their texts are not read."""
+    AI review when one was attached. Their texts are not read. Twice as many pull requests are looked through, since those
+    of a withdrawal or restore are among them."""
     base = _default_branch(target)
     found: dict[int, dict] = {}
-    for pull in _pulls(target, "closed", "recentupdate"):
+    for pull in _pulls(target, "closed", "recentupdate", 2 * PROPOSALS_MAX):
         what = _proposal(pull, target, base, "closed") if isinstance(pull, dict) else None
         if what is None or not isinstance(pull.get("number"), int):
             continue
@@ -1092,7 +1093,7 @@ def handled(target: Target) -> list[dict]:
             "update": _is_update(pull), "at": at if isinstance(at, str) else "",
             "reason": "" if merged else _reason_of(target, pull),
             "review": _review_of(target, pull.get("body"), _head_sha(pull))}
-    return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)
+    return sorted(found.values(), key=lambda p: (p["at"], p["id"]), reverse=True)[:PROPOSALS_MAX]
 
 
 @_forge("list your proposals")
@@ -1624,10 +1625,17 @@ def shared_skill(target: Target, name: str) -> str:
 
 
 # ---------- after the approval: withdraw a skill or MCP server, or put back an earlier version (the admin page) ----------
-# Both are one new commit on the default branch, made with the same call as a proposal (POST /contents) but without a
-# branch or pull request of its own. History is never rewritten, so what was withdrawn or replaced can be put back. The
-# commit holds operations on files inside one folder, skills/<name> or mcps/<name>, and each names the object it
-# replaces: the forge refuses it when a file changed in the meantime.
+# Both go the way of a proposal, with the same rights on the forge: one commit on a new branch (POST /contents), a pull
+# request, and its merge, all in one action (_change). History is never rewritten, so what was withdrawn or replaced can
+# be put back. The commit holds operations on files inside one folder, skills/<name> or mcps/<name>, and each names the
+# object it replaces: the forge refuses it when a file changed in the meantime.
+#
+# The branch starts with CHANGE_PREFIX, which no proposal has (_BRANCH), so such a pull request is never listed, approved
+# or rejected as one, also when a crash leaves it open. propose() chooses its own branch names, so a sender cannot make
+# one of these.
+#
+# The merge style is "merge", as for approve(): the commit itself, with its title, becomes part of the default branch,
+# beside a merge commit that repeats it and that `git log -- path` therefore leaves out. shelf() reads those titles.
 #
 # `version` is the id of the folder's git tree, as in get_skill. The admin page sends the one it showed, and an action on
 # another one is refused. An earlier version is named by its commit, which must be one of the commits of the default
@@ -1638,6 +1646,11 @@ def shared_skill(target: Target, name: str) -> str:
 #
 # A folder that holds another SKILL.md or MCP.md deeper inside is several entries of the index under one name. The page
 # would name one of them, so such a folder is not listed, withdrawn or replaced here.
+CHANGE_PREFIX = "commonbook"
+CHANGE_SECONDS = 45.0  # how long everything before the merge may take in total
+MERGEABLE_LOOK_SECONDS = 0.5  # Gitea merges a new pull request only after it checked it for conflicts: how often to look
+CHANGE_BODY = ("An administrator withdrew this or put back an earlier version on Commonbook's admin page. Commonbook merges "
+               "this pull request itself, at once. If it is still open, that did not finish: close it.\n")
 LABELS = {"skill": "skill", "mcp": "MCP server"}
 GONE = "this is no longer in the shared skills repository"
 CHANGED = "it changed after you opened it; refresh and look again"
@@ -1905,51 +1918,129 @@ def changes(target: Target, kind: str, name: str, commit: str) -> dict:
             "unmarked": unmarked, "marked": marked, "problem": plan.problem}
 
 
-def _commit(target: Target, base: str, title: str, name: str, operations: list[dict], done: Callable[[], bool]) -> str:
-    """Make one commit on the default branch. `done` looks whether the folder is as it should be then: for an answer
-    that got lost, and because a file that somebody adds at the same moment is in none of the operations. Returns what
-    the administrator must know beside that it worked, "" for nothing. The caller holds _one_write. ShareError is
-    `unsure` when the forge can still make the commit later."""
+@dataclass
+class _Wanted:
+    """What a withdrawal or restore makes of one folder: the version it is at, and its files afterwards (object id by
+    path, none for a withdrawal)."""
+    kind: str
+    name: str
+    version: str
+    files: dict[str, str]
+
+
+def _change(target: Target, base: str, message: str, what: _Wanted, operations: list[dict]) -> str:
+    """Make one commit on a branch of its own, open a pull request for it and merge that. Returns what the
+    administrator must know beside that it worked, "" for nothing. The caller holds _one_write. When it does not come to
+    a merge the pull request is closed, its branch removed and the default branch as it was. ShareError is `unsure` when
+    the forge did not say whether it merged."""
+    branch = f"{CHANGE_PREFIX}/{message.split()[0].lower()}-{secrets.token_hex(8)}"
+    before = _within(target, CHANGE_SECONDS)
+    number = 0
     try:
-        _call(target, "POST", "/contents", {"branch": base, "message": title, "files": operations}, kind=None)
-    except urllib.error.HTTPError as e:
-        if e.code == 403:
-            raise ShareError("the storage repository does not let Commonbook commit to its default branch; allow its "
-                             "account to push there", 409) from None
-        if e.code in (404, 409, 422):  # a file is gone, is there already, or is another object than the operation names
-            raise ShareError(CHANGED, 409) from None
-        if e.code < 500:
+        try:
+            _call(before, "POST", "/contents", {"branch": base, "new_branch": branch, "message": message,
+                                                "files": operations}, kind=None)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 409, 422):  # a file is gone, is there already, or is another object than it names
+                raise ShareError(CHANGED, 409) from None
             raise
-    except (OSError, ValueError, http.client.HTTPException):
-        pass  # no answer in time, or half of one: look below
-    else:
-        try:
-            whole = done()
-        except (OSError, ValueError, http.client.HTTPException, ShareError):
-            whole = True  # the commit is there; only the look afterwards failed
-        return "" if whole else "Somebody changed its folder at the same moment: refresh and look at what is there now."
-    for _ in range(MERGE_LOOKS):
-        time.sleep(MERGE_LOOK_SECONDS)
-        try:
-            if done():
-                return ""
-        except (OSError, ValueError, http.client.HTTPException):
-            continue
-    raise ShareError("the storage repository did not say in time whether this was done; refresh in a moment to see", 503,
-                     name, unsure=True)
+        pull = _call(before, "POST", "/pulls", {"base": base, "head": branch, "title": message.split("\n")[0],
+                                                "body": CHANGE_BODY})
+        if not isinstance(pull.get("number"), int):
+            raise ValueError("no pull request")
+        number = pull["number"]
+        sha = _mergeable(before, number, what)
+        if (_folder_id(before, _tip(before)[1], SHARED[what.kind][0], what.name, {}) or "") != what.version:
+            raise ShareError(CHANGED, 409)
+    except Exception as e:
+        _drop(target, number, branch)
+        if isinstance(e, urllib.error.HTTPError):
+            raise ShareError(f"the shared skills repository refused this (HTTP {e.code}); nothing was changed") from None
+        if isinstance(e, (OSError, ValueError, http.client.HTTPException)):
+            raise ShareError("the shared skills repository did not answer in time or as expected; nothing was changed, try "
+                             "again later", 503) from None
+        raise
+    return _merge_change(target, number, branch, sha, what)
 
 
-def _ids_now(target: Target, folder: str, name: str) -> dict[str, str]:
-    """The object id of every file in the folder at this moment, by path."""
+def _mergeable(target: Target, number: int, what: _Wanted) -> str:
+    """The head commit of our own pull request, once the forge can merge it. The commit must be the one we asked for:
+    on top of the default branch, and changing only this folder, from the version shown into the wanted files."""
+    while (pull := _call(target, "GET", f"/pulls/{number}")).get("mergeable") is False:
+        time.sleep(MERGEABLE_LOOK_SECONDS)  # the deadline of `target` ends this
+    sha, base = _head_sha(pull), pull.get("merge_base")
+    if not sha or not isinstance(base, str) or not _SHA.fullmatch(base):
+        raise ValueError("unexpected pull request")
+    parents = _call(target, "GET", f"/git/commits/{sha}?stat=false&verification=false&files=false").get("parents")
+    if not isinstance(parents, list) or [p.get("sha") if isinstance(p, dict) else None for p in parents] != [base]:
+        raise ValueError("unexpected commit")
+    folder = SHARED[what.kind][0]
     cache: dict = {}
-    tree = _folder_id(target, _tip(target)[1], folder, name, cache)
+    if (_folder_id(target, base, folder, what.name, cache) or "") != what.version:
+        raise ShareError(CHANGED, 409)
+    top, old_top = _tree(target, sha, cache), _tree(target, base, cache)
+    if top is None or old_top is None or _changed(top, old_top) != {folder}:
+        raise ValueError("unexpected change")
+    inside, old_inside = (_tree(target, t[folder][2], cache) if folder in t else {} for t in (top, old_top))
+    if inside is None or old_inside is None or _changed(inside, old_inside) != {what.name} \
+            or _ids_at(target, sha, what, cache) != what.files:
+        raise ValueError("unexpected change")
+    return sha
+
+
+def _merge_change(target: Target, number: int, branch: str, sha: str, what: _Wanted) -> str:
+    """The merge of _change() and a look at what came of it."""
+    try:
+        _call(target, "POST", f"/pulls/{number}/merge",
+              {"do": "merge", "delete_branch_after_merge": True, "head_commit_id": sha})
+    except urllib.error.HTTPError as e:
+        if e.code < 500:
+            _drop(target, number, branch)
+            if e.code in (405, 409):
+                raise ShareError("the storage repository did not merge this, so nothing was changed: somebody changed it at "
+                                 "the same moment, or the repository does not let Commonbook merge. Refresh and look "
+                                 "again", 409) from None
+            raise ShareError(f"the shared skills repository refused to merge this (HTTP {e.code}); nothing was "
+                             "changed") from None
+        merged = _merged_after_all(target, number, sha)
+    except (OSError, ValueError, http.client.HTTPException):  # no answer in time, or half of one
+        merged = _merged_after_all(target, number, sha)
+    else:
+        merged = True
+    if not merged:
+        _drop(target, number, branch)  # so it is not merged later, unless the forge is doing that now
+    try:
+        whole = _ids_at(target, _tip(target)[1], what, {}) == what.files
+    except (OSError, ValueError, http.client.HTTPException, ShareError):
+        whole = merged  # merged, only the look afterwards failed
+    if merged or whole:
+        return "" if whole else "Somebody changed its folder at the same moment: refresh and look at what is there now."
+    raise ShareError("the storage repository did not say in time whether this was done; refresh in a moment to see", 503,
+                     what.name, unsure=True)
+
+
+def _drop(target: Target, number: int, branch: str) -> None:
+    """Close a pull request of _change() that was not merged and remove its branch. Without a number the answer to
+    making it was lost: Gitea closes a pull request whose branch is removed. One that stays open is no proposal, so a
+    failure is only logged."""
+    if number:
+        try:
+            _call(target, "PATCH", f"/pulls/{number}", {"state": "closed"}, kind=None)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            log.warning("pull request %d of the shared repository could not be closed (%s)", number, type(e).__name__)
+    _delete_branch(target, branch)
+
+
+def _ids_at(target: Target, sha: str, what: _Wanted, cache: dict) -> dict[str, str]:
+    """The object id of every file in the folder at commit `sha`, by path."""
+    tree = _folder_id(target, sha, SHARED[what.kind][0], what.name, cache)
     return {path: entry[2] for path, entry in _files_in(target, tree, cache, WITHDRAW_ENTRIES_MAX).items()}
 
 
 @_forge("withdraw it", GONE)
 def withdraw(target: Target, kind: str, name: str, version: str) -> str:
     """Remove every file of one shared skill or MCP server in one commit, when it is still at `version`. Returns the
-    note of _commit."""
+    note of _change."""
     folder, file = _place(kind, name)
     with _one_write():
         base, tip = _tip(target)
@@ -1966,14 +2057,13 @@ def withdraw(target: Target, kind: str, name: str, version: str) -> str:
             raise ShareError("its folder holds a submodule; remove it in the storage repository", 409)
         operations = [{"operation": "delete", "path": f"{folder}/{name}/{path}", "sha": entry[2]}
                       for path, entry in sorted(files.items())]
-        return _commit(target, base, f"Withdraw {LABELS[kind]}: {name}", name, operations,
-                       lambda: not _ids_now(target, folder, name))
+        return _change(target, base, f"Withdraw {LABELS[kind]}: {name}", _Wanted(kind, name, version, {}), operations)
 
 
 @_forge("put it back", GONE)
 def restore(target: Target, kind: str, name: str, commit: str, version: str) -> str:
     """Make the folder of one skill or MCP server what it was at `commit`, in one commit on top, when it is still at
-    `version` ("" for one that is withdrawn). Returns the note of _commit. The files are read before its turn to write."""
+    `version` ("" for one that is withdrawn). Returns the note of _change. The files are read before its turn to write."""
     folder, _ = _place(kind, name)
     plan = _plan(_within(target, PLAN_SECONDS), kind, name, commit)
     if plan.current != version:
@@ -1994,9 +2084,9 @@ def restore(target: Target, kind: str, name: str, commit: str, version: str) -> 
         operations.append(operation)
     if not operations:
         raise ShareError("nothing to put back: it already has exactly these files", 409)
-    after = {path: entry[2] for path, entry in plan.after.items()}
+    wanted = _Wanted(kind, name, version, {path: entry[2] for path, entry in plan.after.items()})
     with _one_write():
         if (_folder_id(target, _tip(target)[1], folder, name, {}) or "") != version:
             raise ShareError(CHANGED, 409)
-        return _commit(target, plan.base, f"Restore {LABELS[kind]}: {name}\n\nThe version of commit {commit}.", name,
-                       operations, lambda: _ids_now(target, folder, name) == after)
+        return _change(target, plan.base, f"Restore {LABELS[kind]}: {name}\n\nThe version of commit {commit}.", wanted,
+                       operations)

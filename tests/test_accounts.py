@@ -360,7 +360,7 @@ def test_an_action_without_an_answer_is_in_the_audit_as_unknown(gitea, store, mo
     where = f"{srv.ADMIN_SHARED}/skill/water-garden/withdraw"
     with client:
         version = {"version": client.get(srv.ADMIN_SHARED, headers=_as(ALICE)).json()["shared"][0]["version"]}
-        gitea.change_status = gitea.merge_status = 500
+        gitea.merge_status = 500
         assert client.post(where, headers=_as(ALICE), json=version).status_code == 503
         sha = {"sha": gitea.pulls[7]["head"]["sha"]}
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json=sha).status_code == 502
@@ -370,7 +370,7 @@ def test_an_action_without_an_answer_is_in_the_audit_as_unknown(gitea, store, mo
         lost = client.post(where, headers=_as(ALICE), json=version)
         assert lost.status_code == 503 and "could not be written to the audit trail" in lost.json()["error"]
         store.down = False
-        gitea.change_status = 403  # a clear refusal: nothing was done
+        gitea.merge_status = 405  # a clear refusal: nothing was done
         assert client.post(where, headers=_as(ALICE), json=version).status_code == 409 and len(store.entries) == 2
     assert "withdraw skill water-garden (outcome unknown)" in _log(caplog)
 
