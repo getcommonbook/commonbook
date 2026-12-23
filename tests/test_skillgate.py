@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -211,7 +212,7 @@ def pull_request(tmp_path, capsys):
 ])
 def test_every_changed_path_under_skills_is_judged(pull_request, files, shown):
     code, out = pull_request(lambda root: make_repo(root, {}, None, files))
-    assert code == 1 and shown in out and "No skills changed" not in out
+    assert code == 1 and shown in out and "No skills to check" not in out
 
 
 def test_a_removed_skill_md_with_its_scripts_left_fails(pull_request):
@@ -228,6 +229,15 @@ def test_a_skill_that_is_removed_or_renamed_as_a_whole_is_fine(pull_request):
 
     code, out = pull_request(rename)
     assert code == 0 and "`invoice-sum` | pass" in out and "invoice-total" not in out
+
+
+def test_removing_the_only_changed_skill_is_not_called_no_change(pull_request):
+    def remove(root):
+        shutil.rmtree(root / "skills/invoice-total")
+        (root / "evals/invoice-total.json").unlink()
+
+    code, out = pull_request(remove)
+    assert code == 0 and "No skills to check" in out and "No skills changed" not in out
 
 
 def test_a_folder_without_a_skill_md_fails_when_all_skills_are_checked(tmp_path, capsys):
