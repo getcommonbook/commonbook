@@ -13,6 +13,7 @@
   server does.
 - Skill gate: a pull request that only removes a skill is reported as "No skills to check" and no longer as "No skills
   changed".
+
 ### Admin page
 
 - Each waiting proposal shows what approving it would put in the index: name, kind, owner, summary and path, made by the
