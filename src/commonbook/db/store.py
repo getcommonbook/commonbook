@@ -10,18 +10,22 @@ Adapted from an earlier internal knowledge-base prototype, where this layout was
 - Rescue: the best vector hit, when its cosine similarity is at least COMMONBOOK_RESCUE_SIM (0.50), counts as if
   both lists ranked it first. Without it a strong match that BM25 misses (a Dutch question against an English
   summary) loses to items that sit low in both lists. Measured with evals/retrieval (2026-12-06).
-cb_meta pins the models and the dimension; a different model needs a fresh database.
+cb_meta pins the models and the dimension: ensure() and search() refuse another model. Changing it means dropping the
+four tables of the index, never the rest (docs-site, guides/production.md, "Change the embedding model").
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
 
 from ..search import embed
+
+log = logging.getLogger("commonbook.store")
 
 RRF_K = int(os.environ.get("COMMONBOOK_RRF_K", "60"))
 RESCUE_SIM = float(os.environ.get("COMMONBOOK_RESCUE_SIM", "0.50"))  # above 1 turns the rescue off
@@ -438,6 +442,10 @@ def _may_exist(unknown: object, key: str, version: int | None) -> bool:
     return key in among if isinstance(among, list) else isinstance(gone, list) and key not in gone
 
 
+class OtherModel(RuntimeError):
+    """The index was built with other embedding models than this process uses. The text names models only."""
+
+
 class Store:
     def __init__(self, dsn: str = DSN, open_wait: float = 60.0, wait: float = 30.0):
         """`open_wait`: seconds to wait for the first connection; `wait`: for one of the pool, on each query."""
@@ -467,7 +475,8 @@ class Store:
             row = c.execute("SELECT dense_model, sparse_model, dim FROM cb_meta").fetchone()
             if tuple(row) != (embed.DENSE_MODEL, embed.SPARSE_MODEL, d):
                 raise SystemExit(f"database was built with {row[0]}/{row[1]} ({row[2]}-dim), not {embed.DENSE_MODEL}/"
-                                 f"{embed.SPARSE_MODEL} ({d}-dim): use a fresh database for another model")
+                                 f"{embed.SPARSE_MODEL} ({d}-dim): set the old model again, or follow \"Change the "
+                                 "embedding model\" in the docs (Running it for a team)")
             s.execute("""CREATE TABLE IF NOT EXISTS repos (
                 key text PRIMARY KEY, commit_sha text NOT NULL, loaded_at timestamptz NOT NULL DEFAULT now())""")
             s.execute(f"""CREATE TABLE IF NOT EXISTS artifacts (
@@ -1257,7 +1266,10 @@ class Store:
         takes the place of something above it, and when nothing passes, the first row has the best score there is.
 
         With `aside` (folder names, lower case) the artifacts below such a folder are ranked and cut to k on their own,
-        after the others, and every row says in `aside` which of the two it is. They take no places from the others."""
+        after the others, and every row says in `aside` which of the two it is. They take no places from the others.
+
+        OtherModel when the index was built with other models: the similarities would mean nothing. It is looked up on
+        each search, because the sync can rebuild the index while this process runs."""
         dq, sq = embed.embed_query(q)
         kind_where = "WHERE kind = ANY(%(kinds)s)" if kinds else ""
         # The folders above the item: the path without its last part.
@@ -1303,6 +1315,13 @@ class Store:
         cols = ["score", "repo", "kind", "path", "name", "summary", "owners", "owner_source", "version",
                 "last_commit", "commit_sha", "web_url", "sim", "aside"]
         with self.pool.connection() as c:
+            built = c.execute("SELECT dense_model, sparse_model FROM cb_meta").fetchone()
+            if built is not None and tuple(built[:2]) != (embed.DENSE_MODEL, embed.SPARSE_MODEL):
+                why = (f"the index was built with {built[0]}/{built[1]} and this process uses {embed.DENSE_MODEL}/"
+                       f"{embed.SPARSE_MODEL}: give the server and the sync the same COMMONBOOK_DENSE_MODEL and "
+                       "COMMONBOOK_SPARSE_MODEL")
+                log.error("search refused: %s", why)  # the callers log the kind of error only
+                raise OtherModel(why)
             rows = c.execute(sql, args).fetchall()
         out = []
         for r in rows:

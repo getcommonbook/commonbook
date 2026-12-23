@@ -33,7 +33,7 @@ in `.env`** (any valid token then works, so give your Prometheus its own), **or 
 What `/metrics` reveals to anyone who can read it:
 
 - the names of your agent tokens (people, teams, bots), each with how many searches it ran, through the hook or the
-  tool, how many outcomes it reported, and how many hook hits were shown and used for it;
+  tool, how many outcomes it reported, and how many hook hits were shown, used and held back for it;
 - how many artifacts of each kind are indexed;
 - the latest eval scores, how many tasks the gold set holds and how many it missed.
 
@@ -51,8 +51,41 @@ container: loading the models a second time there can push it over a memory limi
 
 ## Backups
 
-Everything important is rebuilt from git. Postgres holds the index (rebuilt by the next sync) and the outcomes and
-searches (not rebuilt). Back up the `pgdata` volume if you want to keep the measurements.
+Back up the database. Only the index is rebuilt from git by the next sync. Everything else exists only in Postgres:
+agent tokens made on the admin page, people and their roles, guideline confirmations, the AI review settings, the audit,
+searches, reuse signals and outcomes. [What is stored](#what-is-stored) has the whole list.
+
+```sh
+docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook.dump
+```
+
+## Change the embedding model
+
+The index belongs to the models it was built with. With another `COMMONBOOK_DENSE_MODEL` or `COMMONBOOK_SPARSE_MODEL` the
+sync fails with "database was built with", and a server that uses other models than the index refuses to search: agents
+hear that Commonbook is unavailable, and the server log names both models. Set the old model again and it all works as
+before.
+
+To move to another model:
+
+1. Back up the database, as above.
+2. In `compose.yaml`, add `COMMONBOOK_DENSE_MODEL` with a model that
+   [fastembed supports](https://qdrant.github.io/fastembed/examples/Supported_Models/) to the shared `environment:` at the
+   top, so that `sync` and `mcp` both get it.
+3. Drop the four tables of the index. Tokens, people, searches and the other tables stay.
+
+   ```sh
+   docker compose stop sync mcp
+   docker compose exec postgres psql -U commonbook -d commonbook \
+     -c 'DROP TABLE artifact_terms, artifacts, repos, cb_meta'
+   docker compose up -d
+   ```
+
+The first sync cycle makes the tables again and embeds every item with the new model. It does not read unchanged
+repositories again. Until it is done, searches fail or miss items.
+
+Another model can give other similarities for the same texts. Check `COMMONBOOK_FIND_MIN_SIM`, `COMMONBOOK_RESCUE_SIM`,
+`COMMONBOOK_SKILL_SIMILAR_MIN_SIM` and the hook's `COMMONBOOK_HINT_MIN_SIM` with [your gold set](../search-quality/).
 
 ## Who sees what
 
