@@ -38,7 +38,8 @@ class FakeStore:
         self.logged = []
         self.closed = False
 
-    def search(self, q, k=5, kinds=None, min_sim=0.0, names=()):
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=(), aside=()):
+        self.asides = [*getattr(self, "asides", []), aside]
         self.searches.append((q, k, kinds))
         self.floors.append((min_sim, names))
         return list(self.hits)
@@ -49,10 +50,11 @@ class FakeStore:
                                 agent=agent))
         return len(self.events)
 
-    def record_search(self, intent, k, kinds, hits, ms, agent=None):
+    def record_search(self, intent, k, kinds, hits, ms, agent=None, held=None, left_out=()):
         if getattr(self, "fail_search_log", False):
             raise RuntimeError("db down")
-        self.logged.append(dict(intent=intent, k=k, kinds=kinds, hits=hits, ms=ms, agent=agent))
+        self.logged.append(dict(intent=intent, k=k, kinds=kinds, hits=hits, ms=ms, agent=agent, held=held,
+                                left_out=list(left_out)))
         return len(self.logged)
 
     def record_hint_signals(self, event, session, hits, via=None, agent=None):
@@ -849,7 +851,8 @@ class MetricsStore(FakeStore):
         return {"artifacts": {"tool": 165, "skill": 75},
                 "searches": {"alice": 3, "alice:hook": 9, "bob:hook": 1, "": 2},
                 "outcomes": [("alice", "reused", 2), ("", "built", 1)],
-                "hint_signals": [("alice", "shown", 12), ("alice", "used", 3), ("", "shown", 1)]}
+                "hint_signals": [("alice", "shown", 12), ("alice", "used", 3), ("", "shown", 1)],
+                "held": [("alice:hook", "go_ahead", 4), ("hook", "test_folder", 2)]}
 
     def last_eval(self):
         return self._last
@@ -878,6 +881,8 @@ def test_metrics_needs_no_token_and_carries_scores_and_usage():
     assert 'commonbook_hint_hits_total{agent="alice",event="used"} 3' in text
     assert 'commonbook_hint_hits_total{agent="unknown",event="shown"} 1' in text
     assert "# TYPE commonbook_hint_hits_total counter" in text
+    assert 'commonbook_hints_held_total{agent="alice",reason="go_ahead"} 4' in text
+    assert 'commonbook_hints_held_total{agent="unknown",reason="test_folder"} 2' in text
 
 
 def test_metrics_before_the_first_eval_has_no_eval_series():
@@ -1411,7 +1416,8 @@ def test_hint_report_shapes_ratio_and_top_list():
     pool = FakePool(fetchall=[])
     st = _store_with(pool)
 
-    calls = iter([[("alice", 8, 2), ("", 2, 0)], [("git.example/a/t", "tool", "scripts/x.sh", 2, 3)]])
+    calls = iter([[("alice", 8, 2), ("", 2, 0)], [("git.example/a/t", "tool", "scripts/x.sh", 2, 3)],
+                  [("agent_message", 6), ("go_ahead", 1)]])
 
     class Conn:
         def __enter__(self):
@@ -1432,8 +1438,9 @@ def test_hint_report_shapes_ratio_and_top_list():
                                  {"agent": "unknown", "shown": 2, "used": 0, "ratio": 0.0}],
                       "total": {"shown": 10, "used": 2, "ratio": 0.2},
                       "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
-                                    "shown": 3}]}
-    assert pool.executed[0][1] == (7,) and pool.executed[1][1] == (7, 5)
+                                    "shown": 3}],
+                      "held": [{"reason": "agent_message", "prompts": 6}, {"reason": "go_ahead", "prompts": 1}]}
+    assert [params for _, params in pool.executed] == [(7,), (7, 5), (7,)]
 
 
 @pytest.mark.parametrize("days, top", [(0, 5), (7, 0), (True, 5), (7, "3"), (-1, 1)])
@@ -1444,7 +1451,7 @@ def test_hint_report_rejects_bad_arguments(days, top):
 
 def test_hint_report_ratio_is_none_without_shown_hits():
     from commonbook.cli import format_report
-    report = {"days": 7, "agents": [], "total": {"shown": 0, "used": 0, "ratio": None}, "top_used": []}
+    report = {"days": 7, "agents": [], "total": {"shown": 0, "used": 0, "ratio": None}, "top_used": [], "held": []}
     text = format_report(report)
     assert "total" in text and " -" in text and "none in this period" in text
 
@@ -1454,9 +1461,11 @@ def test_format_report_lists_agents_and_most_used():
     text = format_report({"days": 7, "agents": [{"agent": "alice", "shown": 8, "used": 2, "ratio": 0.25}],
                           "total": {"shown": 8, "used": 2, "ratio": 0.25},
                           "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
-                                        "shown": 3}]})
+                                        "shown": 3}],
+                          "held": [{"reason": "agent_message", "prompts": 6}]})
     assert "last 7 days" in text and "alice" in text and "0.25" in text
     assert "2 used /    3 shown  [tool] git.example/a/t/scripts/x.sh" in text
+    assert "Held back by the server, prompts per reason:\n     6 agent_message" in text
 
 
 def test_ensure_creates_the_signal_tables(monkeypatch):
@@ -1744,6 +1753,187 @@ def test_hint_is_not_floored_by_find_existing():
     assert r.status_code == 200, r.text
     assert [h["name"] for h in r.json()["hits"]] == ["weak.sh"]  # the hook applies its own COMMONBOOK_HINT_MIN_SIM
     assert "min_sim" not in r.json()  # only a hook that sends its floor is told that the server applied it
+
+
+# ---------- the hint gate ----------
+@pytest.mark.parametrize("intent", [
+    "yes, carry out the plan", "Go ahead with all steps please", "work in parallel where possible",
+    "use as many agents as needed", "ja, voer het plan maar uit", "werk zoveel mogelijk parallel met meerdere agents",
+    "1. yes 2. no 3. yes", "yes to 1 and 3, no to 2", "ja op alle vier", "akkoord, ga maar door met stap 2",
+    "make no assumptions", "stel vragen waar nodig"])
+def test_a_go_ahead_gets_no_hint(intent):
+    assert results.hold_reason(intent) == results.HELD_GO
+
+
+@pytest.mark.parametrize("intent", [
+    "[from billing-agent] The export is done, 214 invoices, no errors.",
+    "[relay van facturen-agent, pane 2] Ter info, geen actie nodig: de export draait weer. Heb je dat al gezien?",
+    "[relay from ops, session 4] The exporter on db-2 runs again. You don't need to do anything.",
+    "[Cross-session idle notice] The session you follow is idle now.",
+    "[from ops] Update: the export runs again.", "[from ops] Done: review-hook installed.",
+    "[from ops] Rotated the token. All the exports run again, in the new bucket.",
+    "[van ops] Ik heb de exporter herstart. Alle facturen staan in het archief, ook de oude.",
+    "[from ops] Thanks for the report.", "[van ops] Dank voor de melding, het is opgelost.",
+    # a sentence without a small word in front can be a report too
+    "[from ops] Migration of db-2 completed. Exporter runs on db-3 again.", "[from ops] Tests passed on db-2 and db-3",
+    "[van ops] Exporter staat weer aan op db-2. Back-up van gisteren teruggezet op db-3.",
+    "[van ops] Antwoord op je bericht: exporter draait weer op db-2.",
+    "[van ops] De back-up (van db-2) draait op db-3; exporter 0.4 op db-2, versie 18 op db-3.",
+    "[van ops] Daarna herstart exporter 2 op db-3. Morgen meld ik de uitkomst.", "[van ops] Finance wil het overzicht zelf maken.",
+    # the words of a request, in passing
+    "[from ops] The export runs again. The script that finance needed is in the archive. No restart was needed.",
+    "[van ops] De export draait weer. Het script dat finance nodig had staat in het archief. Finance moet nog kijken.",
+    "[van ops] Wijzig zelf niets aan de exporter op db-2",
+    '<pasted_content id="1"> [van ops:2] De migratie is klaar.',
+    "<task-notification> <status>completed</status> The background job ended."])
+def test_a_report_from_another_agent_gets_no_hint(intent):
+    assert results.hold_reason(intent) == results.HELD_AGENT
+
+
+@pytest.mark.parametrize("intent", [
+    # work, or perhaps work
+    "write a script that rotates the logs", "does the plan work?", "why does the export fail", "fix the date in the log",
+    "yes, and also clean up the invoices", "yes, build an exporter for the invoices", "ja, maak een script voor de back-up",
+    "ja, maar controleer eerst de facturen", "no, skills belong in the shared repository", "no not yet, use the exporter",
+    "yes " + "and then the invoices of the other departments have to move to the new bucket too",
+    "ok now the invoices of last year", "1. yes 2. rotate the logs",
+    "yes, check why the export fails", "ja, zoek uit waarom de export faalt", "yes, merge the invoice branch",
+    "akkoord. Herstart daarna de exporter", "yes to 1, for 2 rename the bucket",
+    "make an agent for this", "make a plan with all steps", "yes, use this plan and make an agent for each step",
+    "stel een plan op voor de volgende stappen", "werk het plan uit in stappen", "plan the work for the next ten steps",
+    # another agent asks for something
+    "[from billing-agent] Can you check why the export stopped?", "[from billing-agent] Check the export of last night",
+    "[van facturen-agent] Taak: lees het exportlog", "[from ops] No action needed except: rotate the token",
+    "[from ops] Rotate the token of the exporter", "[from ops] The export is done. Archive the invoices of last year.",
+    "[from ops] Approved, now rotate the token", "[from ops] You must move the invoices first",
+    "[van ops] Herstart de exporter op db-2", "[van ops] Akkoord. Verplaats daarna alle facturen naar het archief.",
+    # ... with a verb the server does not know
+    "[from ops] Investigate why the export fails", "[from ops] Deploy exporter 0.4 to db-2",
+    "[from ops] Rotate tokens on db-2 and db-3", "[from ops] Move exporter 2 to db-2",
+    "[from ops] Next: migrate db-2 to version 18", "[from ops] Set up monitoring for the exporter",
+    "[from ops] Explain how the exporter handles VAT", "[from ops] Bring the exporter back up on db-2",
+    "[van ops] Onderzoek waarom de export faalt", "[van ops] Migreer db-2 naar versie 18",
+    "[van ops] Stuur finance een overzicht van facturen", "[van ops] Genereer een rapport van de facturen",
+    "[van ops] Onderzoek of de exporter op db-2 draait", "[from ops] 1) Migrate db-2 to version 18 2) Archive invoices of May",
+    "[from ops] FYI, rotate the token of db-2", "[from ops] I want this fixed",
+    "[from ops] Thanks, move exporter 2 to db-2", "[from ops] The export is done. Archive invoices of last year.",
+    # ... by saying what is needed, or whether you can
+    "[from ops] We need a script that rotates the logs", "[from ops] I need a dashboard for the invoice export",
+    "[from ops] Your task is to migrate db-2 to version 18", "[van ops] Ik heb een script nodig dat logs roteert",
+    "[van ops] We hebben een dashboard nodig voor de facturen", "[van ops] Er moet een back-up komen van db-2",
+    "[van ops] Kunnen jullie de export nakijken", "[van ops] Wil jij de export nakijken",
+    # ... next to "no action needed"
+    "[from ops] No action needed for the export. Can you rotate the token of db-2?",
+    "[from ops] No action needed. Move exporter 2 to db-2",
+    "[van ops] Voor de export is geen actie nodig. Maak wel een script voor de back-up.",
+    "[from ops] We need a script that rotates the logs. No action needed for now.",
+    # a person shows something, or an alert that is the work
+    "[Request from finance] an overview with two rates", "[Bug report from staging] the menu is too wide", "[Mail van finance] de totalen kloppen niet, dank",
+    "[from the manual](https://docs.example) it is done with a token", "[from Finance] the totals are done by hand",
+    "[Notes from the meeting] the export is done", "[from:me] the export is done",
+    "[Image #1] the header overlaps the menu", "[Screenshot from staging] the header overlaps the menu",
+    "[Alert from monitoring] disk almost full on db-2", "<pasted_content id=\"1\"> Traceback, most recent call last",
+    "the message [from billing-agent] says the export is done", ""])
+def test_in_doubt_the_hint_is_shown(intent):
+    assert results.hold_reason(intent) is None
+
+
+def test_a_message_that_was_cut_off_may_still_ask_for_something():
+    text = "[from billing-agent] " + "The export is done. " * 60
+    assert results.hold_reason(text) == results.HELD_AGENT
+    assert results.hold_reason(text[:1000], cut_at=1000) is None
+    assert results.hold_reason(("[from a] No action needed. " + text)[:1000], cut_at=1000) == results.HELD_AGENT
+
+
+def test_the_gate_takes_little_time_on_the_longest_prompt():
+    for text in ("[" * 1000, "[from " + "van " * 250, "<a> " * 250, "<" * 1000, "yes " * 250, "no action needed " * 60,
+                 "[from a] " + "the export is done. " * 50, "[from a] " + "ge" * 480, "[from a] " + ". and " * 160,
+                 "[from a] " + "no action needed. " * 55, "[cross-session " + "session " * 120, "werk " * 200):
+        started = time.perf_counter()
+        results.hold_reason(text[:1000], ("agent>",), 1000)
+        assert time.perf_counter() - started < 0.1
+
+
+def test_hint_holds_a_prompt_that_asks_for_nothing_and_logs_what_it_held(monkeypatch):
+    st = FakeStore(hits=MIXED_HITS)
+    r = _hint_post(st, k=3, min_sim=0.45, intent="yes, carry out the plan")
+    assert r.status_code == 200 and r.json()["hits"] == [] and r.json()["min_sim"] == 0.45
+    [entry] = st.logged
+    assert entry["hits"] == [] and entry["held"] == "go_ahead" and entry["agent"] == "alice:hook"
+    assert [h["name"] for h in entry["left_out"]] == ["good-1.sh", "good-2.sh", "good-3.sh"]
+    monkeypatch.setenv(results.GATE_ENV, "0")
+    st = FakeStore(hits=MIXED_HITS)
+    assert len(_hint_post(st, k=3, min_sim=0.45, intent="yes, carry out the plan").json()["hits"]) == 3
+    assert st.logged[0]["held"] is None and st.asides == [()]
+
+
+def test_a_go_ahead_without_hits_counts_as_nothing_held():
+    for body in ({"min_sim": 0.4}, {}):
+        st = FakeStore(hits=[_floor_hit("weak.sh", 0.2)])
+        assert _hint_post(st, k=3, intent="yes, carry out the plan", **body).json()["hits"] == []
+        assert st.logged[0]["held"] is None and st.logged[0]["left_out"] == []
+
+
+def test_the_operator_can_name_what_agent_messages_start_with(monkeypatch):
+    text = "Relay>> billing: the export is done"
+    assert results.hold_reason(text) is None
+    monkeypatch.setenv(results.AGENT_PREFIXES_ENV, " relay>>, ,Bot:")
+    assert results.agent_prefixes() == ("relay>>", "bot:")
+    assert _hint_post(FakeStore(hits=MIXED_HITS), k=3, min_sim=0.45, intent=text).json()["hits"] == []
+    assert _hint_post(FakeStore(hits=MIXED_HITS), k=3, min_sim=0.45, intent="Relay>> can you check the export?").json()["hits"]
+
+
+def _aside(hit):
+    return {**hit, "aside": True}
+
+
+@pytest.mark.parametrize("body", [{"min_sim": 0.4}, {}])  # {}: an older hook
+def test_hint_leaves_out_items_from_test_folders_and_says_so_in_the_log(body):
+    trial = _aside(_floor_hit("check-logs.sh", 0.7, "notes/attachments/check-logs.sh"))
+    weak = _aside(_floor_hit("old.sh", 0.41, "tests/old.sh"))
+    st = FakeStore(hits=[_floor_hit("a.sh", 0.61), _floor_hit("b.sh", 0.5), trial, weak])
+    r = _hint_post(st, k=2, **body)
+    assert [h["name"] for h in r.json()["hits"]] == ["a.sh", "b.sh"] and set(r.json()["hits"][0]) == HINT_KEYS
+    assert st.asides == [results.HINT_SKIP_FOLDERS]
+    assert st.logged[0]["held"] == "test_folder"
+    assert [h["name"] for h in st.logged[0]["left_out"]] == ["check-logs.sh"]  # old.sh would have had no place
+
+
+def test_hint_shows_an_item_from_a_test_folder_that_the_prompt_names_or_that_has_a_copy_elsewhere():
+    named = _aside(_floor_hit("check-logs.sh", 0.2, "tests/check-logs.sh"))
+    st = FakeStore(hits=[_floor_hit("a.sh", 0.61), named])
+    r = _hint_post(st, k=1, min_sim=0.4, intent="why does check-logs.sh fail")
+    assert [h["name"] for h in r.json()["hits"]] == ["check-logs.sh"] and st.logged[0]["held"] is None
+    st = FakeStore(hits=[_floor_hit("a.sh", 0.61), _aside(_floor_hit("a.sh", 0.61, "samples/a.sh"))])
+    r = _hint_post(st, k=3, min_sim=0.4)
+    assert [h["path"] for h in r.json()["hits"]] == ["scripts/a.sh"] and st.logged[0]["held"] is None
+
+
+@pytest.mark.anyio
+async def test_find_existing_has_no_gate():
+    st = FakeStore(hits=[_floor_hit("check-logs.sh", 0.7, "tests/check-logs.sh")])
+    async with Client(srv.build_server(lambda: st)) as client:
+        r = await client.call_tool("find_existing", {"intent": "yes, carry out the plan"})
+    assert "tests/check-logs.sh" in _text(r) and st.asides == [()] and st.logged[0]["held"] is None
+
+
+def test_the_search_log_names_the_new_column_only_for_a_held_hint():
+    pool = FakePool(fetchone=(1,))
+    st = _store_with(pool)
+    st.record_search("x", 3, None, [_floor_hit("a.sh", 0.6)], 5)
+    st.record_search("x", 3, None, [], 5, held="test_folder", left_out=[_floor_hit("b.sh", 0.6)])
+    (plain, params), (sql, held_params) = pool.executed
+    assert "held" not in plain and len(params) == 6
+    assert "held" in sql and held_params[-1] == "test_folder"
+    assert json.loads(held_params[4]) == [{"repo": "git.example/acme/tools", "kind": "tool", "path": "scripts/b.sh",
+                                           "name": "b.sh", "score": 0.03, "held": True}]
+
+
+def test_ensure_signal_tables_adds_the_reason_to_a_search_log_that_is_there():
+    pool = FakePool(fetchall=[("relation", "searches")])
+    _store_with(pool).ensure_signal_tables()
+    assert "ALTER TABLE searches ADD COLUMN IF NOT EXISTS held text" in _ddl(pool)
+    assert any(s.startswith("CREATE TABLE IF NOT EXISTS search_held_totals") for s in _ddl(pool))
 
 
 # Good hits that rank below weak ones: a cut to k before the floor would lose them.
@@ -2112,7 +2302,9 @@ async def test_compare_skills_tool_groups_the_answer_and_stores_nothing():
     assert "## Not in the index (0)" in text
     assert "- netbox-lookup ~ netbox-query (0.812) git.example/acme/skills/skills/netbox-query" in text
     assert "- pdf-tools: https://git.example/acme/skills/src/branch/main/skills/pdf-invoices" in text
-    assert "Nothing was uploaded or shared" in text
+    assert "Nothing was uploaded or shared" in text and "get_skill" not in text  # sharing is not set up
+    assert "names, not texts" in srv.skills_markdown([{"name": "pdf", "status": "indexed", "match": srv.skill_match(INDEXED_PDF)}],
+                                                     0.75, True)
     assert f"## Not in the index (1)\n{results.FENCE_BEGIN}\n- garden\n{results.FENCE_END}" in _text(new)
     assert st.logged == [] and st.events == []  # no search log, no outcome
     assert st.searches == [("netbox-lookup: Look up devices in NetBox", srv.SKILL_K, ["skill"])]

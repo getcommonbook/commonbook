@@ -2,6 +2,39 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.3.0 to 0.4.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.3.0.dump`.
+2. Check out the tag `v0.4.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Install the hook again on every machine that has it, as described below.
+
+### Fewer hints
+
+The server no longer gives a hint on a prompt that asks for no new work, and leaves out items from test and attachment
+folders. This works for every hook that is already installed. What it holds back and how to turn it off is in
+[When you get no hint](../../guides/claude-code/#when-you-get-no-hint). If your agents send each other messages, check in the
+search log that they are recognised, and set `COMMONBOOK_HINT_AGENT_PREFIXES` if they are not.
+
+The retrieval eval follows the same rules, so "shown by hook" and the false alarms can drop without a change in the search.
+
+### One new column and one new table
+
+The server makes the column `searches.held` and the table `search_held_totals` when it first opens the database. Version
+0.3.0 ignores both, so you can go back. Held hints that 0.3.0 deletes after the retention are not added to
+`commonbook_hints_held_total`.
+
+### Install the hook once more
+
+Install the hook again on every machine that has it, [as for 0.3.0](#install-the-hook-again). Its skills scan then also says
+whether a local skill [differs from the shared version](../../guides/claude-code/#does-my-copy-differ-from-the-shared-version).
+
+The order does not matter. An old hook works with the new server as it did. A new hook with a 0.3.0 server says
+nothing about differences.
+
+Files in a `node_modules` folder can no longer be shared, and `get_skill` no longer returns them. The hook
+already left them out. Reject a waiting proposal that has such a file and have it proposed again.
+
 ## From 0.2.0 to 0.3.0
 
 1. Back up the database. For example:

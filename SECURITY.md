@@ -28,7 +28,7 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.3
+## Known limitations in v0.4
 
 - **Static bearer tokens, no rate limiting.** Use long random tokens (`openssl rand -hex 32`); the server refuses
   shorter ones. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond one host, a firewall
@@ -63,7 +63,8 @@ blocks removed) to `POST /hint`, with your bearer token, which names the agent, 
 (`COMMONBOOK_HINT_MIN_SIM`) and the version of the hook (12
 characters of a hash of its own files; the server keeps the latest per token). Slash commands and text that starts with a
 tag are not sent. The hook does not scan that text for
-secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits) and deletes it after
+secrets. The server stores it as a search (time, agent name with `:hook`, the text, the top hits, and why a hint was
+held back, if it was) and deletes it after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days: default 30, `0` keeps it forever, `1` is the shortest. Anyone who can read the
 database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or `install.sh --uninstall`. Without a
 `hint.json` (install without `--url`) it calls no server and shows only the plain hint. For reuse signals (`POST /signal`) it sends only the id of each hit it showed or that the agent
@@ -74,7 +75,9 @@ outside that shape. Locally the hook keeps the hits it showed per session in `~/
 600, at most 20 hits, deleted after 24 hours); those are the same names, paths and links the agent already saw.
 `COMMONBOOK_HINT_SIGNALS=0` turns the signals and that record off. Every 7 days the hook has the agent run the skills
 scan, which sends the name, description and folder name of the local skills to `POST /skills/compare`, except those on
-the user's skip list; `COMMONBOOK_HINT_SCAN_DAYS=0` stops it. No skill's text is sent without the user's yes. More in the docs:
+the user's skip list; `COMMONBOOK_HINT_SCAN_DAYS=0` stops it. The server answers
+with digests of the shared skills of the same name, and the scan compares the local files with them on the machine itself.
+It never changes a skill. No skill's text is sent without the user's yes. More in the docs:
 `docs-site/src/content/docs/guides/claude-code.md`, section "What leaves your machine".
 
 ## Image scanning in CI

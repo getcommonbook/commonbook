@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.0 (2026-12-23)
+
+Upgrade note, from 0.3.0: run `integrations/claude-code/install.sh` again from a normal terminal, on every machine with
+the hook, to compare your skills with the shared ones. Fewer hints work without that. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+### Hints
+
+- The server gives no hint on an approval or on words about how to work. When it is not sure, it gives the hint.
+- A message from another agent gets a hint only when it asks for work. An order in the middle of a sentence, or of two
+  words, can be missed. `COMMONBOOK_HINT_GATE=0` turns this and the rule above off.
+- Items in test, trial, sample, fixture and attachment folders are left out of hints. `find_existing` still finds them.
+- `COMMONBOOK_HINT_AGENT_PREFIXES` names what messages between your agents start with, when the server does not
+  recognise them.
+- The search log keeps why a hint was held back, and which hits (new column `searches.held`, new table
+  `search_held_totals`). `commonbook-report` and `commonbook_hints_held_total` count them per reason.
+- The retrieval eval follows the same rules, so "shown by hook" and the false alarms can drop. It lists the tasks whose
+  hint was held.
+
+### Shared skills
+
+- The skills scan says whether your copy of a shared skill is the same as the shared version or differs from it, and in
+  which files. The agent shows the difference and asks what to do: take the shared version, propose yours, or leave it.
+  The scan and the hook change nothing themselves.
+- `commonbook_skills.py --leave NAME` keeps a difference and stops the question until either side changes. `--json` has
+  a new field `shared` per skill.
+- API: `POST /skills/compare` also answers with a digest per file of the shared skill. The comparison is made on your
+  machine, and the scan sends nothing it did not send before. Old hooks keep working.
+- When several indexed skills have the same name, the comparison shows the one in the shared repository.
+- Files in `node_modules` can no longer be shared, and `get_skill` leaves them out. Reject a waiting proposal that has
+  them.
+- `--skip`, `--exclude` and `--bundle` look for the name of a skill first, and for the name of its folder only when no
+  skill has that name. `--exclude NAME` no longer also leaves out another skill whose folder has that name. A name that
+  still fits two skills is refused.
+
 ## 0.3.0 (2026-12-22)
 
 Upgrade note, from 0.2.0: run `integrations/claude-code/install.sh` again on every machine with the hook, and copy `skillgate.py`

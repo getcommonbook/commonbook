@@ -6,8 +6,9 @@ last part of the repo URL); any match counts, also on a copy of the artifact in 
 expected means the intent has nothing to find: any hit the hook shows is then a false alarm. Lines starting with #
 are comments.
 
-Every task is searched twice through results.find_above(), the path of find_existing and the hook: once with
-find_existing's floor and default number of results (recall, MRR), once with the hook's (shown by hook, false alarms).
+Every task is searched twice: once through results.find_above(), the path of find_existing, with its floor and default
+number of results (recall, MRR), and once through results.find_hint(), the path of the hook with its hint gate (shown by
+hook, false alarms). A task that the gate held something back of is listed with the reason.
 Nothing is written to the searches log.
 """
 from __future__ import annotations
@@ -51,16 +52,24 @@ def _short(repo: str | None) -> str:
     return (repo or "").rstrip("/").rsplit("/", 1)[-1]
 
 
-def query(store, gold: list[tuple[str, str, list[str]]], find_floor: float, hook_floor: float) -> tuple[Hits, Hits]:
+def query(store, gold: list[tuple[str, str, list[str]]], find_floor: float,
+          hook_floor: float) -> tuple[Hits, Hits, dict[str, str]]:
     """What an agent gets for each gold id: from find_existing (its default of K results), and from the hook (HOOK_K
-    results). Per hit: repo, path, similarity and the copies merged into it."""
-    def ask(intent: str, k: int, floor: float) -> list[dict]:
+    results), with the hint gate as the environment sets it. Per hit: repo, path, similarity and the copies merged into
+    it. Last, per gold id, why the gate held something back."""
+    def short(groups: list[dict]) -> list[dict]:
         return [{"repo": _short(g.get("repo")), "path": g.get("path"), "sim": g.get("sim"),
-                 "also": [f"{_short(a.get('repo'))}:{a.get('path')}" for a in g.get("also_in") or []]}
-                for g in results.find_above(store, intent, k, floor)[0]]
+                 "also": [f"{_short(a.get('repo'))}:{a.get('path')}" for a in g.get("also_in") or []]} for g in groups]
 
-    return ({qid: ask(intent, K, find_floor) for qid, intent, _ in gold},
-            {qid: ask(intent, HOOK_K, hook_floor) for qid, intent, _ in gold})
+    gate, prefixes = results.gate_on(), results.agent_prefixes()
+    found, shown, held = {}, {}, {}
+    for qid, intent, _ in gold:
+        found[qid] = short(results.find_above(store, intent, K, find_floor)[0])
+        groups, reason, _ = results.find_hint(store, intent, HOOK_K, hook_floor, gate=gate, prefixes=prefixes)
+        shown[qid] = short(groups)
+        if reason:
+            held[qid] = reason
+    return found, shown, held
 
 
 def _matches(hit: dict, expected: list[str]) -> bool:
@@ -107,6 +116,9 @@ def run(store, path: Path, min_sim: float = MIN_SIM) -> dict:
     COMMONBOOK_FIND_MIN_SIM as in the server. The report carries the gold set's hash."""
     text = Path(path).read_text(encoding="utf-8")
     gold = read_gold(text)
-    report = score(gold, *query(store, gold, results.find_min_sim(), min_sim))
+    found, shown, held = query(store, gold, results.find_min_sim(), min_sim)
+    report = score(gold, found, shown)
+    # Only tasks with something to find: there the gate can be wrong.
+    report["held_by_gate"] = [{"id": q, "intent": i, "reason": held[q]} for q, i, expected in gold if expected and q in held]
     report["gold_sha"] = gold_sha(text)
     return report

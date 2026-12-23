@@ -71,6 +71,9 @@ Any other field is refused, so the content of a skill cannot be sent along. It r
 not in the index, a similar skill is in the index (with its name, similarity and link), and a skill of this name is
 in the index (with its link). The server stores no text of the call.
 
+It compares names, not texts, so it does not say whether a local copy differs from the shared skill. For that, fetch the
+skill with [`get_skill`](#get_skill) and compare the files.
+
 Unlike the [scan script](../../guides/claude-code/#which-of-my-skills-are-not-in-commonbook-yet), the agent decides
 what it sends: there is no `--dry-run`. The tool description tells the agent to show the user the names and descriptions
 first, to wait for their OK, and to leave out what the user does not want compared.
@@ -174,6 +177,7 @@ Paths of the other files:
 - Each part 1 to 100 characters long, starting with a letter or digit and holding only letters, digits, `.`, `_` and
   `-`. So there is no hidden part (a name that starts with a dot), no `..` and no empty part (`//` or a `/` at the
   end).
+- No part named `node_modules`: such a folder holds generated files, and the hook leaves it out.
 - Not `SKILL.md` itself, in any case: that text goes in `skill_md`.
 - No two paths that differ only in upper and lower case, and no path that is both a file and a folder, case ignored.
 - No part named `SKILL.md`, `MCP.md`, `package.json` or `pyproject.toml`, in any case and at any depth, and no
@@ -522,7 +526,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /healthz` | no | `ok` when the server process is up |
-| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`); 503 when the database is unreachable or a query fails |
+| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`), prompts of which a hint was held back per agent and reason (`commonbook_hints_held_total`); 503 when the database is unreachable or a query fails |
 
 `POST /hint` and `POST /signal` are meant for the hook, not for browsers, and are strict:
 
@@ -534,6 +538,10 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 `POST /hint` also takes `min_sim`, the least cosine similarity a hit needs. The server then returns up to `k` hits that
 pass, with the same exception for a literal name as `find_existing`, and repeats `min_sim` in the answer. Without it
 nothing is dropped, and hits of 0.40 or more come first. Anything but a number is a 400.
+
+`hits` is an empty list when nothing passes, and also for a prompt that asks for no new work. Items in test and
+attachment folders are left out. The rules are in
+[When you get no hint](../../guides/claude-code/#when-you-get-no-hint).
 
 The `POST /signal` body has exactly these fields; anything else is a 400:
 
@@ -561,7 +569,22 @@ data, `similar_min_sim` is the threshold the server used, and `skills` has one e
 | `similar` | no skill of that name, but the closest indexed skill has a cosine similarity of at least `COMMONBOOK_SKILL_SIMILAR_MIN_SIM` (default 0.75) | that skill, with `sim` |
 | `new` | neither | `null` |
 
-`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`. The server stores no text of this request:
+`match` has `name`, `repo`, `path`, `web_url`, `summary` and `sim`.
+
+An `indexed` skill also has `shared` when `get_skill` gives the skill of that name. When several indexed skills have the name,
+`match` is then the one in the shared repository. `shared` has:
+
+| Field | Value |
+|---|---|
+| `same_description` | whether the description you sent is the one in the index; of a long one the first 400 characters count |
+| `files` | per path the git object id (SHA-1 or SHA-256 blob id) of each file `get_skill` gives, so a client can compare its own copy without sending it |
+| `problem` | in place of `files`: why there is nothing to compare with, such as a skill that is too large to give whole, or a forge that did not answer in time |
+
+The ids are read from the forge on each request, so a change counts as soon as it is approved. That takes two small calls to
+the forge per request. After a change the server also lists the shared skills again and reads the files it does not know
+yet. It spends at most about 6 seconds on this; the rest of the answer does not depend on it.
+
+The server stores no text of this request:
 no search is logged and no signal is written. It keeps a count per agent (`commonbook_skill_compare_requests_total`
 and `commonbook_skill_compare_skills_total` on `/metrics`, in memory, from zero at each start) and writes one log line
 with the agent name and the number of skills. One comparison runs at a time, because a request searches once per

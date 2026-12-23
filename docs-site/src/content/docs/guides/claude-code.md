@@ -41,12 +41,18 @@ the body of a skill, not other files, not full paths. Run it with `--dry-run` fi
 sent. The server stores no text of that request: it keeps a count per agent and logs the agent name and the number
 of skills.
 
+For a skill of the same name in the shared skills, the server answers with a digest per file of the shared version. The scan
+compares your copy with those [on your machine](#does-my-copy-differ-from-the-shared-version). No text or digest of your
+files is sent.
+
 To see whether `share_skill` could take a skill, the skills scan and the `Stop` hook also read the other files of
 each skill folder on your machine. They send none of it. Files leave your machine only when the agent shares a
 skill, after you have seen every file and said yes.
 
 **What the server keeps:** each `/hint` call is stored as a search: the time, the agent name with `:hook` added, the
-prompt text as sent, the top hits and the time taken. Signals are stored without any text. Both are deleted after
+prompt text as sent, the top hits, the time taken and, when the server [held a hint back](#when-you-get-no-hint), the
+reason and the hits it held. A prompt that gets no hint is stored too. Signals are stored without any text. Both are
+deleted after
 `COMMONBOOK_SEARCH_RETENTION_DAYS` days, 30 by default. Anyone who can read your Postgres or a backup of it can read
 the stored prompts (see [What is stored](../production/#what-is-stored)).
 
@@ -95,7 +101,8 @@ The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only
 
 - **Every task prompt** of four words or more: it asks the server's `/hint` endpoint (at most 2 seconds in total) and adds
   the closest existing tools, skills, scripts and docs to the agent's context, one quoted line each. Only hits with a
-  similarity of at least 0.40 count, and each hit is shown once per session.
+  similarity of at least 0.40 count, and each hit is shown once per session. Some prompts
+  [get no hint](#when-you-get-no-hint).
 - **A build prompt** ("write a script that…") also gets a reminder to call `find_existing`. The hook does not ask
   the agent to call `report_outcome`; that tool stays available and is optional.
 - **A new reusable file** (a script, a `SKILL.md`, or a file under `scripts/`, `tools/`, `bin/`, `skills/`,
@@ -116,6 +123,26 @@ The endpoint accepts at most 16 KiB of `application/json` and refuses requests t
 
 Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../../reference/environment/).
 
+### When you get no hint
+
+A prompt that asks for no new work gets no hint. The server decides this from the words of the prompt, in English and
+Dutch, without a language model. When it is not sure about the prompt of a person, it shows the hint. A message from
+another agent gets a hint only when it asks for work. The server holds back:
+
+| Reason in the search log | What |
+|---|---|
+| `agent_message` | a message from another agent or a program, unless it asks for work. It asks for work with an order ("Rotate the tokens on db-2"), a request ("can you check…"), a question, or by saying what is needed ("We need a script that…"). A message that only reports gets no hint, and neither does one that says that no action is needed and asks for nothing else. The server reads the form of the sentences, so it can miss an order in other words. A message of 1000 characters or more that does not say that no action is needed gets the hint: the server does not see how it ends. A message counts as one from another agent when it starts with `[from billing-agent]` (one name, with a small first letter), with `[relay van ops, pane 2]` (a name and a pane or session), with `[Cross-session idle notice]`, or with a tag such as `<task-notification>`. A title that a person writes, such as `[Request from Finance]`, does not count |
+| `go_ahead` | a prompt of only approval, choices and words on how to work ("go ahead with all steps", "yes to 1 and 3, no to 2", "work in parallel where possible"). A question, a yes with anything else next to it ("yes, check why the export fails") and a prompt that asks to make something ("make an agent for this") still get the hint |
+| `test_folder` | hits below a folder named `test`, `tests`, `testing`, `testen`, `__tests__`, `testdata` (also `test-data` and `test_data`), `testgegevens`, `trial`, `trials`, `proef`, `proeven`, `sample`, `samples`, `voorbeeldbestanden`, `fixture`, `fixtures`, `__fixtures__`, `attachment`, `attachments`, `bijlage` or `bijlagen`. The next best hits take their places. Only the whole name of a folder counts, so `tools/test-runner/run.sh` stays, and so does a file that the prompt names |
+
+`find_existing` has none of these rules and still finds everything.
+
+If your agents send each other messages that start in another way, name those starts in
+`COMMONBOOK_HINT_AGENT_PREFIXES` on the server, separated by commas: `Relay>>,Bot:`. `COMMONBOOK_HINT_GATE=0` on the server
+turns all of this off, so that every message from an agent gets its hint too. Both need a restart of the server; nothing changes on the machines with the hook.
+
+A build prompt still gets the hook's own reminder, because the hook adds that without the server.
+
 ## Sharing the skills you make
 
 A skill on your machine does not reach Commonbook by itself. The hook makes sure you are asked:
@@ -124,7 +151,8 @@ A skill on your machine does not reach Commonbook by itself. The hook makes sure
   matter how the skill was made: the hook compares the folder names in `~/.claude/skills` with the ones it saw before.
   A new skill that no tool call of this session names is left to the session that made it for 15 minutes.
 - **Every 7 days** (`COMMONBOOK_HINT_SCAN_DAYS`), and the first time after the install, the agent runs the skills scan
-  below, lists the skills that are not in Commonbook, and asks which may be shared.
+  below, lists the skills that are not in Commonbook, and asks which may be shared. For a skill that
+  [differs from the shared version](#does-my-copy-differ-from-the-shared-version) it asks what to do.
 
 For each skill you can say:
 
@@ -250,13 +278,68 @@ and descriptions first and to wait for your OK.
 "Indexed" means a skill with that name is in the index. Follow its link before you conclude it is yours: a common
 name such as `deploy` can belong to another team's skill.
 
-To keep a skill out of what is sent, pass `--exclude NAME` (repeatable; the skill's name or its folder name). An
+To keep a skill out of what is sent, pass `--exclude NAME` (repeatable; the skill's name, or its folder name when no skill has that name). An
 excluded skill is listed as excluded and is not in the request.
 
 A skill whose frontmatter cannot be read is listed as skipped with the reason. A description longer than 1000
 characters is cut for the comparison, and the output says for which skills. `--json` prints one JSON object instead.
 Nothing is uploaded or shared: the scan only reports. The body and the answer of the request are in
 [HTTP endpoints](../../reference/mcp/#http-endpoints).
+
+### Does my copy differ from the shared version
+
+The scan compares each local skill with the shared skill of the same name, and says one of these behind it:
+
+| The scan says | Meaning |
+|---|---|
+| `same as the shared version` | every file is the same |
+| `differs from the shared version` | a file has other text, is only in the shared version, or is only on your machine; the report names the files |
+| `not compared with the shared version` | with the reason, for example that the server could not read the shared skills in time. When a file or folder of the skill is a symlink on your machine (or a folder where the shared version has a file), it says not to write the shared version over it |
+
+It says nothing when the skill of that name is in another repository than the shared one, when sharing is not set up, or when
+the server is older than this check. Skills carry no version, so the scan cannot say which of the two is newer.
+
+A name alone does not prove that your skill is a copy. The report says how sure it is: the two were the same in an earlier
+scan, some files are the same, the description is the same, or only the name is.
+
+The agent then shows you the lines that differ and asks what to do:
+
+| Your answer | What happens |
+|---|---|
+| Take the shared version | the agent runs the scan again and asks again when something changed since it showed you the difference. Then it removes the files the scan names as only yours and writes the ones it names as different or missing. **Your own changes in those files are lost**. A file the scan did not name stays as it is |
+| Propose mine | your copy goes to the administrator as [a new version](../share-skills/#a-new-version-of-a-shared-skill), after you have seen every file |
+| Leave it | nothing changes, and you are not asked again until your copy or the shared version changes |
+| No answer | nothing; it is in the next scan again |
+
+The hook and the scan never change a skill themselves. "Leave it" is this command, which sends nothing:
+
+```sh
+python3 ~/.claude/commonbook/hooks/commonbook_skills.py --leave pdf-invoices   # after a scan that reported the difference
+```
+
+The name is the one the scan prints. The name of the skill's folder works too, when no skill has that name. `--skip`,
+`--exclude` and `--bundle` read a name the same way. When two folders of that name fit (with `--skills-dir`), nothing changes
+and the message says which names to use.
+
+Of a file of more than 256 KiB the scan looks only at the size and the time it was
+last changed, so touching it is enough to be asked again.
+
+The report names at most 60 files of each kind; `--json` has them all.
+
+These do not count as a difference:
+
+- line endings (Windows or Unix);
+- hidden files and folders, `__pycache__`, `node_modules` and symlinks;
+- a local file that `share_skill` leaves out or refuses, such as an image. If the shared version has a file at that path, it
+  does count, and so does a local file whose name differs from a shared one only in upper and lower case.
+
+With `--json` each skill has the field `shared`, or `null` when there was nothing to compare with. It holds `result` (`same`,
+`differs` or `unknown`), the paths in `changed`, `missing` (only in the shared version) and `extra` (only yours),
+`same_files` and `shared_files` (how many), `likeness` (`earlier`, `files`, `description` or `name`), `left`, `linked` (your skill
+folder is a symlink) and `problem`.
+
+With only the MCP connection there is no such check: ask the agent to fetch the skill with `get_skill` and compare it with
+yours.
 
 ## Was the hit used?
 
@@ -288,6 +371,7 @@ numbers lie.
 |---|---|---|
 | Your machine: `~/.claude/commonbook/state/<session>.json` (mode 600, folder 700) | per hit shown in the session: repository, kind, path, name, link, when it was shown, whether it was reported | at most 20 hits per session, each for 24 hours; files older than 24 hours are deleted |
 | Your machine: `skills-known`, `skills-scanned` and `skills-scan-asked` in the same folder | the folder names of your skills, and when the last scan was done and asked for | until `install.sh --uninstall` |
+| Your machine: `skills-copies` in the same folder (mode 600) | per skill that has a shared version: its folder, whether the two were ever the same, and a hash of the difference last reported and of the one you chose to leave | until the skill folder is gone, or `install.sh --uninstall` |
 | Your machine: `~/.claude/commonbook/skills-skip.json` (mode 600) | the skills you never want to be asked about | until you take them off |
 | The server: `hint_signals` | `shown` or `used`, the token name, a 16-character sha256 prefix of the session id, repository, kind and path, and for `used` the tool family and the seconds since it was shown | `COMMONBOOK_SEARCH_RETENTION_DAYS` (default 30 days); pruned rows stay counted in `hint_signal_totals` |
 
@@ -301,9 +385,18 @@ keep the hints, or `COMMONBOOK_HINT_STATE_DIR` to move the state folder.
 
 `GET /metrics` has `commonbook_hint_hits_total{agent, event="shown"|"used"}`; divide the two `rate()`s for a
 used/shown ratio per agent. A use only counts when it is unambiguous, so the ratio is a floor, not a total. This is
-how you check, on your own team and your own work, whether agents reuse what Commonbook shows them. On the server, `commonbook-report` prints the last 7 days:
+how you check, on your own team and your own work, whether agents reuse what Commonbook shows them.
+`commonbook_hints_held_total{agent, reason}` counts the prompts of which the server
+[held something back](#when-you-get-no-hint). On the server, `commonbook-report` prints the last 7 days:
 
 ```sh
-docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts
+docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts, prompts held per reason
 docker compose exec mcp commonbook-report --days 30 --top 20 --json
+```
+
+To read what was held back, and see whether you agree, look in the search log. The held hits are marked `"held": true`:
+
+```sh
+docker compose exec postgres psql -U commonbook -d commonbook -c \
+  "SELECT at, agent, held, left(intent, 80) AS prompt, hits FROM searches WHERE held IS NOT NULL ORDER BY id DESC LIMIT 20"
 ```

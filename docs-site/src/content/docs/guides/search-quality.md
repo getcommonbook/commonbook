@@ -36,6 +36,10 @@ It reports:
 Recall and MRR use the floor of `find_existing`. If you changed `COMMONBOOK_FIND_MIN_SIM` for the server, set the same
 value for the container that runs the eval.
 
+"Shown by hook" and the false alarms follow the rules for [when you get no hint](../claude-code/#when-you-get-no-hint), with
+`COMMONBOOK_HINT_GATE` and `COMMONBOOK_HINT_AGENT_PREFIXES` as that container has them. A task with something to find that
+was held back, whole or in part, is listed as `held` with the reason (`held_by_gate` in the JSON).
+
 `--min-recall5 0.8` makes it exit with status 1 below that score, so it can gate a deploy. `--json` gives the full
 report.
 
@@ -56,7 +60,8 @@ volumes:
 `GET /metrics` on the MCP server gives Prometheus text, without a token unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`
 (see [Running it for a team](../production/#metrics-and-who-can-read-it)): the latest eval scores and their age,
 artifacts per kind, searches per agent, outcomes per agent (only from agents that call the optional `report_outcome`),
-and the hook's hits shown and used per agent (`commonbook_hint_hits_total`, see
-[Claude Code](../claude-code/#was-the-hit-used)). It holds counts and scores only, never a search text or a token.
+the hook's hits shown and used per agent (`commonbook_hint_hits_total`, see
+[Claude Code](../claude-code/#was-the-hit-used)), and the prompts of which a hint was held back, per reason
+(`commonbook_hints_held_total`). It holds counts and scores only, never a search text or a token.
 Scrape it and alert when `commonbook_eval_score{metric="recall_at_5"}` drops, or when
 `commonbook_eval_last_run_timestamp_seconds` gets old.

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import re
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import anyio
 import pytest
@@ -273,8 +275,9 @@ class FakeGitea:
                 entries.append({"path": name, "mode": "040000", "type": "tree", "sha": self.build({})})
             else:
                 mode, kind = _MODES[value[1]]
+                size = {} if self.no_sizes else {"size": len(base64.b64decode(value[0]))}  # as Gitea lists a file
                 entries.append({"path": name, "mode": mode, "type": kind,
-                                "sha": self.blob_id(value)})
+                                "sha": self.blob_id(value), **size})
         entries += [{"path": name, "mode": "040000", "type": "tree", "sha": self.build(sub)}
                     for name, sub in inside.items()]
         entries.sort(key=lambda e: e["path"])
@@ -2158,3 +2161,190 @@ async def test_the_tool_proposes_a_new_version_of_an_indexed_skill(gitea):
     assert reviewer.seen_files == [[("notes.md", "# Notes\n")]]  # the unchanged files are named, not sent
     assert json.loads(reviewer.updates[0]) == {"changed": ["SKILL.md"], "added": ["notes.md"], "removed": [],
                                                "unchanged": ["reference.md", "scripts/run.sh", "zones.png"]}
+
+
+# ---------- a local copy against the shared version ----------
+def _git_id(text: str) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(text.encode()) + text.encode()).hexdigest()
+
+
+def _garden_row(name="Water Garden", folder="water-garden", summary="x"):
+    return {"kind": "skill", "name": name, "repo": "git.example/acme/skills", "path": f"skills/{folder}", "web_url": "",
+            "summary": summary}
+
+
+def _compare(client, *names, description="d"):
+    r = client.post(srv.SKILLS_PATH, json={"skills": [{"name": n, "description": description} for n in names]}, headers=_as(ALICE))
+    assert r.status_code == 200, r.text
+    return r.json()["skills"]
+
+
+def _compare_client(gitea, rows):
+    server = srv.build_server(lambda: FakeStore(rows), share_target=gitea.target)
+    return TestClient(srv.http_app(server, "0.0.0.0", srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}")))
+
+
+@pytest.mark.parametrize("files", [FILES, FORGED_FILES, {}], ids=["files", "forged", "one file"])
+def test_the_digests_are_of_exactly_the_files_get_skill_gives(gitea, files):
+    _shared_with(gitea, files)
+    _put(gitea, "main", "skills/water-garden/zones.png", IMAGE)
+    _put(gitea, "main", "skills/water-garden/big.txt", b"x" * (share.FILE_MAX + 1))
+    _put(gitea, "main", "skills/water-garden/odd.txt", "a\u202eb".encode())
+    main, extra, _ = share.shared_files(gitea.target, "skill", "water-garden")
+    assert share.SharedDigests(gitea.target).of(["water-garden", "not-there"]) == {
+        "water-garden": {"SKILL.md": _git_id(main), **{path: _git_id(text) for path, text in extra}}}
+
+
+def test_a_skill_get_skill_cannot_give_whole_has_no_digests(gitea):
+    _put(gitea, "main", "skills/long/SKILL.md", b"x" * (share.SKILL_MD_MAX + 1))
+    for i in range(share.FILES_MAX + 1):
+        _put(gitea, "main", f"skills/many/f{i}.txt", b"x")
+    for i in range(9):
+        _put(gitea, "main", f"skills/heavy/f{i}.txt", b"%d" % i + b"x" * (share.FILE_MAX - 1))
+    _put(gitea, "main", "skills/many/SKILL.md", SKILL.encode())
+    _put(gitea, "main", "skills/heavy/SKILL.md", SKILL.encode())
+    assert set(share.SharedDigests(gitea.target).of(["long", "many", "heavy"]).values()) == {share.NOT_WHOLE}
+
+
+def test_a_compare_asks_the_forge_once_for_all_skills_and_sees_a_change_at_once(gitea):
+    rows = [_garden_row(f"garden {i}", f"garden-{i}") for i in range(50)]
+    for i in range(50):
+        _put(gitea, "main", f"skills/garden-{i}/SKILL.md", _named(i).encode())
+        _put(gitea, "main", f"skills/garden-{i}/run.sh", b"echo %d\n" % i)
+    names = [r["name"] for r in rows]
+    with _compare_client(gitea, rows) as client:
+        first = _compare(client, *names)
+        assert all(set(a["shared"]["files"]) == {"SKILL.md", "run.sh"} for a in first)
+        assert len([c for c in gitea.calls if "/contents/" not in c[1]]) == 4  # repository, branch, top folder, skills/
+        gitea.calls.clear()
+        assert _compare(client, *names) == first and len(gitea.calls) == 2  # the repository and the branch
+        _put(gitea, "main", "skills/garden-3/run.sh", b"echo new\n")
+        gitea.calls.clear()
+        again = _compare(client, *names)
+        assert again[3]["shared"]["files"]["run.sh"] == _git_id("echo new\n") and len(gitea.calls) == 5
+        del gitea.files[("main", "skills/garden-3/SKILL.md")]
+        assert "shared" not in _compare(client, "garden 3")[0]  # it is no longer in the shared repository
+
+
+@pytest.mark.parametrize("row", [
+    _garden_row() | {"repo": "git.example/other/skills"}, _garden_row(folder="other"),
+    _garden_row() | {"path": "tools/water-garden"}, _garden_row() | {"path": "skills/water-garden/deeper"}])
+def test_a_skill_of_that_name_elsewhere_is_not_compared(gitea, row):
+    _shared_garden(gitea)
+    with _compare_client(gitea, [row]) as client:
+        assert "shared" not in _compare(client, "water garden")[0]
+        both = _compare_client(gitea, [row, _garden_row()])
+    assert gitea.calls == []
+    with both as client:
+        answer = _compare(client, "water garden")[0]
+    assert answer["match"]["path"] == "skills/water-garden" and "SKILL.md" in answer["shared"]["files"]
+
+
+def test_the_answer_says_whether_the_description_is_the_shared_one(gitea):
+    _shared_garden(gitea)
+    with _compare_client(gitea, [_garden_row(summary="Water it. " * 39 + "Water it.")]) as client:
+        assert _compare(client, "water garden", description="Water  it. " * 60)[0]["shared"]["same_description"] is False
+        assert _compare(client, "water garden", description="Water  it. " * 40)[0]["shared"]["same_description"] is True
+
+
+def test_a_forge_that_fails_or_is_slow_costs_only_the_digests(gitea, monkeypatch):
+    _shared_garden(gitea)
+    with _compare_client(gitea, [_garden_row()]) as client:
+        gitea.status = 500
+        answer = _compare(client, "water garden")[0]
+        assert answer["status"] == "indexed" and answer["shared"]["problem"] == share.NOT_NOW
+        gitea.status = None
+        monkeypatch.setattr(share, "LOOK_SECONDS", 0.2)
+        real = share._text_at
+        monkeypatch.setattr(share, "_text_at", lambda *a: (time.sleep(1), real(*a))[1])
+        started = time.monotonic()
+        assert _compare(client, "water garden")[0]["shared"]["problem"] == share.NOT_NOW
+        assert time.monotonic() - started < 0.9
+        monkeypatch.setattr(share, "_text_at", real)
+        assert set(_compare(client, "water garden")[0]["shared"]["files"]) == {"SKILL.md", *FILES}
+
+
+def test_a_hanging_forge_does_not_hold_up_the_hints(gitea, monkeypatch):
+    """45 compares wait for a forge that does not answer: more than the 40 threads all other routes share."""
+    release, store = threading.Event(), FakeStore([_garden_row()])
+    store.search = lambda *a, **kw: []
+    store.record_search = lambda *a, **kw: 1
+    monkeypatch.setattr(share, "_default_branch", lambda target: (release.wait(20), "main")[1])
+    server = srv.build_server(lambda: store, share_target=gitea.target)
+    with TestClient(srv.http_app(server, "0.0.0.0", srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}"))) as client:
+        answers = []
+        callers = [threading.Thread(target=lambda: answers.append(_compare(client, "water garden")[0])) for _ in range(45)]
+        for caller in callers:
+            caller.start()
+        assert _wait_for(lambda: len(store.asked) >= 40)  # without a bound of its own the 41st finds no thread
+        time.sleep(0.3)  # the last ones reach the forge part
+        started = time.monotonic()
+        assert client.post("/hint", json={"intent": "water the garden", "k": 1}, headers=_as(ALICE)).status_code == 200
+        took = time.monotonic() - started
+        for caller in callers:
+            caller.join(15)
+        release.set()
+    assert took < 1.5
+    assert [a["shared"]["problem"] for a in answers] == [share.NOT_NOW] * 45
+
+
+def test_generated_files_in_the_shared_repository_are_not_served(gitea):
+    _shared_with(gitea, FILES | {"node_modules/a.js": "lib\n", "scripts/__pycache__/x.txt": "x"})
+    assert dict(share.shared_files(gitea.target, "skill", "water-garden")[1]) == FILES
+    assert set(share.SharedDigests(gitea.target).of(["water-garden"])["water-garden"]) == {"SKILL.md", *FILES}
+    version = _version(gitea)
+    share.propose(gitea.target, NEW_SKILL, files=FILES, update=version)
+    assert gitea.removed == set()  # a new version leaves them where they are
+
+
+@pytest.mark.anyio
+async def test_a_skill_installed_from_get_skill_is_the_same_until_a_side_changes(gitea, tmp_path, monkeypatch, capsys):
+    hooks = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks" / "commonbook_skills.py"
+    spec = importlib.util.spec_from_file_location("commonbook_skills_round_trip", hooks)
+    scan = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scan)
+    (tmp_path / "token").write_text(ALICE)
+    (tmp_path / "hint.json").write_text(json.dumps({"url": "http://127.0.0.1:1/hint", "token_file": str(tmp_path / "token")}))
+    monkeypatch.setenv("COMMONBOOK_HINT_CONFIG", str(tmp_path / "hint.json"))
+    maker, user = tmp_path / "maker" / "skills" / "garden", tmp_path / "user" / "skills" / "water-garden"
+    (maker / "scripts").mkdir(parents=True)
+    (maker / "SKILL.md").write_bytes(SKILL.encode())
+    (maker / "scripts" / "run.sh").write_bytes("#!/bin/sh\r\necho caf\u00e9 \U0001f331\r\n".encode())  # Windows line endings
+    (maker / "empty.txt").write_bytes(b"")
+    (maker / "logo.png").write_bytes(IMAGE)
+    (maker / ".env").write_text("X=1")
+    (maker / "__pycache__").mkdir()
+    (maker / "__pycache__" / "a.txt").write_text("generated")
+    rows = [_garden_row(summary="Use when the user asks to water the garden or check the soil sensors.")]
+
+    def run(who, *args):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / who))
+        monkeypatch.setenv("COMMONBOOK_HINT_STATE_DIR", str(tmp_path / who / "state"))
+        with _compare_client(gitea, rows) as client:
+            monkeypatch.setattr(scan, "post_batch", lambda url, token, body, timeout: client.post(
+                srv.SKILLS_PATH, json=body, headers=_as(token)).content)
+            assert scan.main(list(args)) == 0
+        return capsys.readouterr().out
+
+    bundle = json.loads(run("maker", "--bundle", "garden"))
+    assert [f["path"] for f in bundle["left_out"]] == [".env", "__pycache__", "logo.png"]
+    async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
+        shared = await client.call_tool("share_skill", {"skill_md": bundle["skill_md"], "files": bundle["files"]})
+        assert not shared.is_error, _text(shared)
+        _approve(gitea, 7)
+        got = _fenced_json(_text(await client.call_tool("get_skill", {"name": "Water Garden"})))
+    for path, text in {"SKILL.md": got["skill_md"], **got["files"]}.items():
+        (user / path).parent.mkdir(parents=True, exist_ok=True)
+        (user / path).write_bytes(text.encode())
+    assert "(same as the shared version)" in run("maker") and "(same as the shared version)" in run("user")
+    (user / "scripts" / "run.sh").write_bytes(got["files"]["scripts/run.sh"].replace("\r\n", "\n").encode())
+    assert "(same as the shared version)" in run("user")  # an editor changed the line endings only
+
+    (user / "notes.md").write_text("mine")
+    out = run("user")
+    assert "Differs from the shared version (1):\n  - Water Garden: only here: notes.md\n    a copy: in an earlier scan" in out
+    assert " older" not in out and (user / "notes.md").read_text() == "mine"
+    (user / "notes.md").unlink()
+    _put(gitea, "main", "skills/water-garden/empty.txt", b"no longer")
+    _put(gitea, "main", "skills/water-garden/new.md", b"new")
+    assert "  - Water Garden: other text: empty.txt; only in the shared version: new.md" in run("user")

@@ -17,7 +17,7 @@ recall, so do not tune against differences smaller than that.
 |---|---|
 | recall@1, recall@5 | the expected artifact (or a copy of it) is first, or in the 5 results of `find_existing`, above its floor (`COMMONBOOK_FIND_MIN_SIM`) |
 | MRR@5 | mean of 1/rank over the tasks |
-| shown by hook | in the 3 results of the hook, above its floor (0.40, `--min-sim`) |
+| shown by hook | in the 3 results of the hook, above its floor (0.40, `--min-sim`) and after its rules for prompts that ask for no new work and for test folders (`COMMONBOOK_HINT_GATE`) |
 | false alarms | prompts with nothing to find that still get a hit from the hook |
 
 ```sh

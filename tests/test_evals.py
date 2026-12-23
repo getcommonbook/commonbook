@@ -61,7 +61,7 @@ class FakeStore:
     def __init__(self, hits=(), last=None):
         self.hits, self.last, self.calls, self.recorded, self.closed = list(hits), last, [], [], False
 
-    def search(self, q, k=5, kinds=None, min_sim=0.0, names=()):
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=(), aside=()):
         self.calls.append((q, k, kinds))
         return list(self.hits)
 
@@ -85,10 +85,11 @@ COPY_HITS = [
 
 def test_query_merges_copies_and_drops_what_the_agent_does_not_get():
     st = FakeStore(COPY_HITS)
-    found, shown = evals.query(st, [("q", "charging plan", ["charging:skills/charger"])], 0.0, 0.40)
+    found, shown, held = evals.query(st, [("q", "charging plan", ["charging:skills/charger"])], 0.0, 0.40)
     assert st.calls == [("charging plan", evals.K, None), ("charging plan", evals.HOOK_K, None)]
     first = {"repo": "charging", "path": "skills/charger", "sim": 0.43, "also": ["charging:skills/charger/charger"]}
     assert found["q"] == [first, {"repo": "ops", "path": "x.py", "sim": 0.2, "also": []}] and shown["q"] == [first]
+    assert held == {}
 
 
 def _tools(*sims):
@@ -111,6 +112,17 @@ def test_each_number_follows_the_path_it_is_named_after(tmp_path, monkeypatch, e
     p.write_text(f"q\tdo a thing\tops:{expected}\n", encoding="utf-8")
     r = evals.run(FakeStore(_tools(*sims)), p)
     assert (r["recall_at_5"], r["shown_by_hook"]) == (recall, shown)
+
+
+def test_the_hook_side_goes_through_the_hint_gate(tmp_path, monkeypatch):
+    p = tmp_path / "gold.tsv"
+    p.write_text("q\tyes, all steps\tops:t0\nn\tyes, carry out the plan\t\n", encoding="utf-8")
+    r = evals.run(FakeStore(_tools(0.6)), p)
+    assert (r["recall_at_5"], r["shown_by_hook"], r["false_alarms"]) == (1.0, 0.0, 0)
+    assert r["held_by_gate"] == [{"id": "q", "intent": "yes, all steps", "reason": "go_ahead"}]
+    monkeypatch.setenv(results.GATE_ENV, "0")
+    r = evals.run(FakeStore(_tools(0.6)), p)
+    assert (r["shown_by_hook"], r["false_alarms"], r["held_by_gate"]) == (1.0, 1, [])
 
 
 def test_run_adds_the_gold_hash(tmp_path):

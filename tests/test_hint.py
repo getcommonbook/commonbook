@@ -601,6 +601,15 @@ def test_task_prompt_gets_close_new_hits(transcript, hint_server):
                            "min_sim": hint.DEFAULT_MIN_SIM, "hook": hint.hook_id()}
 
 
+def test_an_empty_list_from_the_server_shows_nothing_and_is_not_no_answer(transcript, hint_server):
+    hint_server["answer"].update(hits=[], min_sim=0.4)
+    assert run_hook(task_event("yes, carry out the plan", transcript), hint_server["env"]) is None
+    assert len(hint_server["seen"]) == 1
+    hint_server["answer"].update(hits=None)  # no usable answer: the plain hint
+    out = run_hook(task_event("yes, carry out the plan", transcript), hint_server["env"])
+    assert out == hint.prompt_output(hint.TASK_HINT)
+
+
 def test_the_hook_id_is_short_and_changes_with_either_file(tmp_path):
     for name in ("commonbook_hint.py", "commonbook_skills.py"):
         (tmp_path / name).write_bytes(SCRIPT.with_name(name).read_bytes())

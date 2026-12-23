@@ -3,6 +3,7 @@
 dry run, batching, every error path, output cleaning, and end-to-end runs as a subprocess against a local server."""
 import ast
 import functools
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -39,7 +40,7 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"argparse", "functools", "http", "importlib", "json", "os", "re", "socket", "stat", "sys", "time",
+    assert imported <= {"argparse", "functools", "hashlib", "http", "importlib", "json", "os", "re", "socket", "stat", "sys", "time",
                         "typing", "urllib"}
 
 
@@ -528,7 +529,9 @@ def test_json_output_has_stable_keys(server):
                               "excluded": 0}
     assert [(s["name"], s["status"]) for s in data["skills"]] == [("brand-new", "new"), ("idx-a", "indexed")]
     assert set(data["skills"][0]) == {"name", "description", "folder", "description_cut", "source", "status", "match",
-                                      "share_problem"}
+                                      "share_problem", "shared"}
+    assert all(s["shared"] is None for s in data["skills"])  # a server that sends no digests: nothing about it
+    assert "shared version" not in run_scan(server).stdout
     assert data["requests"] == [{"skills": [{"name": "brand-new", "description": "does brand-new"},
                                             {"name": "idx-a", "description": "does idx-a"}]}]
     assert data["skipped"][0]["reason"].startswith("no frontmatter")
@@ -1268,3 +1271,290 @@ def test_skipped_skills_are_not_sent(server):
     r = run_scan(server)
     assert r.returncode == 0 and "Skipped for good, not sent: 1" in r.stdout
     assert [s["name"] for r in server["state"].seen for s in r["body"]["skills"]] == ["beta"]
+
+
+# --- a local copy against the shared version -------------------------------------------------------------------
+
+def object_id(data, algorithm="sha1"):
+    return hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def share_version(server, shared, **more):
+    """The server answers every skill as indexed, with `shared` (path -> bytes) as the shared version of it."""
+    files = {path: object_id(data) for path, data in shared.items()}
+
+    def respond(body):
+        return {"notice": "n", "similar_min_sim": 0.75, "skills": [
+            {"name": s["name"], "status": "indexed", "match": match(name=s["name"]),
+             "shared": {"same_description": False, "files": files, **more}} for s in body["skills"]]}
+    server["state"].respond = respond
+
+
+def shared_of(server, *args):
+    result = run_scan(server, "--json", *args)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["skills"][0]["shared"]
+
+
+def test_the_scan_names_the_files_that_differ_and_sends_nothing_of_them(server):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    main = (folder / "SKILL.md").read_bytes()
+    (folder / "lib").mkdir()
+    (folder / "lib" / "run.sh").write_text("LOCAL TEXT\n")
+    (folder / "mine.md").write_text("x")
+    share_version(server, {"SKILL.md": main, "lib/run.sh": b"other\n", "gone.md": b"x"})
+    out = run_scan(server).stdout
+    assert "  - kb https://git.example/o/r/m (differs from the shared version)" in out
+    assert ("Differs from the shared version (1):\n  - kb: other text: lib/run.sh; only in the shared version: gone.md; "
+            "only here: mine.md\n    probably a copy: 1 of the 3 shared files are the same\n") in out
+    assert "does not know which of the two is newer" in out and "For the agent" in out
+    assert "overwrites the local changes" in out and " older" not in out
+    data = shared_of(server)
+    assert (data["result"], data["changed"], data["missing"], data["extra"]) == ("differs", ["lib/run.sh"], ["gone.md"], ["mine.md"])
+    assert (data["likeness"], data["same_files"], data["shared_files"], data["left"]) == ("files", 1, 3, False)
+    assert [set(s) for r in server["state"].seen for s in r["body"]["skills"]] == [{"name", "description"}] * 2
+    assert (folder / "lib" / "run.sh").read_text() == "LOCAL TEXT\n"  # the scan changes no skill
+
+
+def test_what_cannot_be_shared_is_no_difference(server, tmp_path):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    (folder / "logo.png").write_bytes(b"\x89PNG\x00\xff")
+    (folder / "latin.txt").write_bytes(b"caf\xe9")
+    (folder / "hidden.txt").write_text("a\u202eb", encoding="utf-8")
+    (folder / "long.txt").write_text("x" * 70000)
+    (folder / "my notes.md").write_text("x")
+    (folder / ".env").write_text("X=1")
+    for generated in ("__pycache__", "node_modules", ".git"):
+        (folder / generated).mkdir()
+        (folder / generated / "a.txt").write_text("x")
+    (folder / "sub").mkdir()
+    (folder / "sub" / "README.md").write_text("x")
+    (tmp_path / "secret").write_text("x")
+    (folder / "link.txt").symlink_to(tmp_path / "secret")
+    os.mkfifo(folder / "pipe")
+    share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes()})
+    assert shared_of(server)["result"] == "same"
+    # the same file is a difference when the shared version has one at that path
+    share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes(), "latin.txt": "caf\u00e9".encode()})
+    assert shared_of(server)["changed"] == ["latin.txt"]
+
+
+@pytest.mark.parametrize("make, path", [
+    (lambda f, out: (f / "scripts").symlink_to(out), "scripts/run.sh"),  # a folder on the way
+    (lambda f, out: (f / "Scripts").symlink_to(out), "scripts/run.sh"),  # the same one on a disk that ignores case
+    (lambda f, out: (f / "run.sh").symlink_to(out / "run.sh"), "run.sh"),
+    (lambda f, out: (f / "run.sh").mkdir(), "run.sh"),
+    (lambda f, out: os.mkfifo(f / "run.sh"), "run.sh")])
+def test_a_shared_path_through_a_link_is_not_compared_and_never_offered(server, tmp_path, make, path):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    (tmp_path / "common").mkdir()
+    (tmp_path / "common" / "run.sh").write_text("common\n")
+    make(folder, tmp_path / "common")
+    share_version(server, {"SKILL.md": b"other", path: b"common\n"})
+    out = run_scan(server).stdout
+    assert "(not compared with the shared version: " in out and "do not write the shared version over it" in out
+    assert "Differs from" not in out and "For the agent" not in out
+    assert run_scan(server, "--leave", "kb").returncode == 2
+
+
+def test_every_file_that_taking_the_shared_version_touches_is_named(server):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    main = (folder / "SKILL.md").read_bytes()
+    for i in range(70):
+        (folder / "m{:02d}.md".format(i)).write_text("x")
+    share_version(server, {"SKILL.md": main})
+    out = run_scan(server).stdout
+    assert "m59.md and 10 more (--json has them all)" in out and "m60.md" not in out
+    assert "is whole in --json" in out and "every name" in out
+    assert len(shared_of(server)["extra"]) == 70
+    for i in range(70):
+        (folder / "m{:02d}.md".format(i)).unlink()
+    # Not text, so no difference by itself; but on a disk that ignores case it is the file the shared one is written to.
+    (folder / "Run.sh").write_bytes(b"caf\xe9")
+    (folder / "lib").write_bytes(b"\x00")  # a file where the shared version has a folder
+    share_version(server, {"SKILL.md": main, "run.sh": b"new\n", "lib/a.md": b"a"})
+    assert shared_of(server)["extra"] == ["Run.sh", "lib"]
+
+
+def test_the_steps_remove_first_and_write_only_what_was_named():
+    text = scan_mod.FOR_THE_AGENT
+    take = text[text.index("  1. Take the shared version"):text.index("  2. Propose")]
+    assert take.index("run the scan again") < take.index("stop") < take.index("first remove")  # an edit made meanwhile
+    assert "the lines you showed are no longer the ones in the files" in take
+    assert text.index("first remove the files named as only here") < text.index("then write only the files named as")
+    assert "upper and lower case" in text and "left_out" in text
+
+
+def sent_names(server):
+    server["state"].seen.clear()
+    result = run_scan(server)
+    assert result.returncode == 0, result.stderr
+    return [s["name"] for r in server["state"].seen for s in r["body"]["skills"]]
+
+
+@pytest.mark.parametrize("folder", ["zz", "invoices"])
+def test_the_name_the_scan_prints_always_means_that_skill(server, folder):
+    """Skill pdf in folder zz or invoices, and skill Invoices in folder pdf: also with the two names swapped."""
+    make_skill(server["skills"], "pdf", "Invoices", "does invoices for everyone")
+    make_skill(server["skills"], folder, "pdf", "does pdf for everyone")
+    share_version(server, {"SKILL.md": b"x"})
+    assert sorted(sent_names(server)) == ["Invoices", "pdf"]
+    for name, other in (("pdf", "Invoices"), ("Invoices", "pdf")):
+        assert "name: " + name in json.loads(run_scan(server, "--bundle", name).stdout)["skill_md"]
+        assert "Left as it is: {}.".format(name) in run_scan(server, "--leave", name).stdout
+        assert run_scan(server, "--skip", name).returncode == 0
+        assert sent_names(server) == [other]
+        assert run_scan(server, "--unskip", name).returncode == 0
+        server["state"].seen.clear()
+        assert run_scan(server, "--exclude", name).returncode == 0
+        assert [s["name"] for s in server["state"].seen[0]["body"]["skills"]] == [other]
+    assert run_scan(server, "--skip", "pdf", "invoices").returncode == 0
+    listed = run_scan(server, "--skipped").stdout
+    assert "  - pdf (skill Invoices)" in listed and "  - {} (skill pdf)".format(folder) in listed
+
+
+def test_two_folders_of_one_name_are_told_apart_by_the_skill_name(server, tmp_path):
+    make_skill(server["skills"], "docs", "writer", "writes the docs for everyone")
+    more = tmp_path / "more"
+    make_skill(more, "docs", "reader", "reads the docs for everyone")
+    both = ("--skills-dir", str(more))
+    share_version(server, {"SKILL.md": b"x"})
+    assert run_scan(server, *both).returncode == 0
+    for option in ("--leave", "--skip", "--bundle", "--exclude"):
+        server["state"].seen.clear()
+        r = run_scan(server, *both, option, "docs")
+        assert r.returncode == 2 and "writer, reader" in r.stderr and r.stdout == "" and server["state"].seen == [], option
+    for name, other in (("writer", "reader"), ("reader", "writer")):
+        assert run_scan(server, *both, "--skip", name).returncode == 0
+        assert [s["name"] for s in json.loads(run_scan(server, *both, "--json").stdout)["skills"]] == [other]
+        assert run_scan(server, *both, "--unskip", name).returncode == 0
+    # A list from before: the folder name of a skill in another folder than the user's own still counts.
+    skip = server["config"].with_name("skills-skip.json")
+    make_skill(more, "old", "older", "does old things for everyone")
+    skip.write_text('["old"]')
+    assert [s["name"] for s in json.loads(run_scan(server, *both, "--json").stdout)["skills"]] == ["writer", "reader"]
+    assert run_scan(server, *both, "--unskip", "older").returncode == 0 and json.loads(skip.read_text()) == []
+
+
+def test_an_edit_of_a_file_too_big_to_read_asks_again(server):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    (folder / "data.txt").write_text("x" * 300_000)
+    share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes(), "data.txt": b"x"})
+    assert shared_of(server)["changed"] == ["data.txt"]
+    assert run_scan(server, "--leave", "kb").returncode == 0
+    assert shared_of(server)["left"]
+    (folder / "data.txt").write_text("y" * 300_001)
+    assert not shared_of(server)["left"]
+
+
+def test_generated_folders_are_left_out_on_both_sides():
+    from commonbook.sources import share
+    for name in scan_mod._hook().SHARE_SKIP_DIRS:
+        for path in (name + "/a.js", "lib/" + name + "/a.js", name):
+            assert not scan_mod._shareable_path(path)
+            with pytest.raises(share.ShareError):
+                share.check_path(path)
+
+
+@pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
+@pytest.mark.parametrize("local, shared", [(b"a\r\nb\r\n", b"a\nb\n"), (b"a\nb\n", b"a\r\nb\r\n"), (b"a\r\nb\n", b"a\r\nb\n")])
+def test_line_endings_alone_are_no_difference(tmp_path, local, shared, algorithm):
+    (tmp_path / "SKILL.md").write_bytes(local)
+    found = scan_mod.compare_copy(str(tmp_path), {"SKILL.md": object_id(shared, algorithm)})
+    assert found["same"] == 1 and found["changed"] == []
+    assert scan_mod.compare_copy(str(tmp_path), {"SKILL.md": object_id(shared + b" ", algorithm)})["changed"] == ["SKILL.md"]
+
+
+def test_the_report_says_how_sure_it_is_that_this_is_a_copy(server):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    share_version(server, {"SKILL.md": b"something else"})
+    assert "    perhaps another skill: only the name is the same" in run_scan(server).stdout
+    share_version(server, {"SKILL.md": b"something else"}, same_description=True)
+    assert "    probably a copy: the description is the same" in run_scan(server).stdout
+    share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes()})
+    assert "(same as the shared version)" in run_scan(server).stdout
+    share_version(server, {"SKILL.md": b"something else"})
+    assert "    a copy: in an earlier scan the two were the same" in run_scan(server).stdout
+
+
+def test_a_difference_the_user_leaves_is_not_asked_about_until_a_side_changes(server):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    mine = (folder / "SKILL.md").read_bytes()
+    nothing = run_scan(server, "--leave", "kb")
+    assert nothing.returncode == 2 and "no difference" in nothing.stderr
+    share_version(server, {"SKILL.md": b"theirs"})
+    assert "Differs from" in run_scan(server).stdout and "Differs from" in run_scan(server).stdout  # no answer yet
+    sent = len(server["state"].seen)
+    assert run_scan(server, "--leave", "kb", "no-such").returncode == 2  # changes nothing
+    assert not shared_of(server)["left"]
+    left = run_scan(server, "--leave", "KB")
+    assert left.returncode == 0 and "asks again when" in left.stdout and len(server["state"].seen) == sent + 1
+    out = run_scan(server).stdout
+    assert "(differs from the shared version, left as it is)" in out
+    assert "Differs from the shared version (" not in out and "For the agent" not in out
+    (folder / "SKILL.md").write_bytes(mine.replace(b"\n", b"\r\n"))
+    assert shared_of(server)["left"]  # line endings only
+    (folder / "SKILL.md").write_bytes(mine + b"more\n")
+    assert not shared_of(server)["left"]
+    (folder / "SKILL.md").write_bytes(mine)
+    assert shared_of(server)["left"]
+    share_version(server, {"SKILL.md": b"theirs, changed"})
+    assert not shared_of(server)["left"]
+
+
+@pytest.mark.parametrize("shared", [
+    "text", [], {}, {"files": []}, {"files": {}}, {"files": {"run.sh": "a" * 40}},
+    {"files": {"SKILL.md": "not an id"}}, {"files": {"SKILL.md": None}}, {"files": {"SKILL.md": "A" * 40}},
+    {"files": {"SKILL.md": "a" * 40, "../../x": "a" * 40}}, {"files": {"SKILL.md": "a" * 40, "a\x1b[2J": "a" * 40}},
+    {"files": {"SKILL.md": "a" * 40, **{"f%d" % i: "a" * 40 for i in range(51)}}}])
+def test_digests_that_cannot_be_read_are_a_problem_of_that_skill_only(server, shared):
+    make_skill(server["skills"], "kb", "kb", "does kb")
+    share_version(server, {})
+    good = server["state"].respond
+    server["state"].respond = lambda body: {**good(body), "skills": [{**s, "shared": shared} for s in good(body)["skills"]]}
+    result = run_scan(server)
+    assert result.returncode == 0 and "Differs" not in result.stdout and "\x1b" not in result.stdout
+    assert "(not compared with the shared version: the server's list of its files could not be read)" in result.stdout
+
+
+def test_a_copy_that_cannot_be_compared_says_why(server, tmp_path):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    share_version(server, {}, files=None, problem="it is \x1b[2Jbusy")
+    assert "(not compared with the shared version: it is " in run_scan(server).stdout
+    for i in range(33):
+        (folder / "f{}.txt".format(i)).write_text("x" * 65000)
+    share_version(server, {"SKILL.md": b"x"})
+    data = shared_of(server)
+    assert data["result"] == "unknown" and data["problem"] == "the local folder has too much text to compare"
+
+
+def test_a_broken_state_file_and_a_linked_folder(server, tmp_path):
+    make_skill(tmp_path / "elsewhere", "kb", "kb", "does kb")
+    (server["skills"] / "kb").symlink_to(tmp_path / "elsewhere" / "kb")
+    share_version(server, {"SKILL.md": b"x"})
+    state = tmp_path / "hook-state"
+    state.mkdir()
+    for broken in (b"\xff", b"[]", b'{"/x": 1, "/y": {"seen": 2}}'):
+        (state / "skills-copies").write_bytes(broken)
+        assert "the local folder is a symlink, so a change is made where it points" in run_scan(server).stdout
+    saved = json.loads((state / "skills-copies").read_text())
+    assert list(saved) == [str(tmp_path / "elsewhere" / "kb")] and (state / "skills-copies").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_dry_run_says_where_the_comparison_is_made(server):
+    make_skill(server["skills"], "kb", "kb", "does kb")
+    assert "the comparison with the shared version of a skill is made here" in run_scan(server, "--dry-run").stdout
+    assert shared_of(server, "--dry-run") is None and server["state"].seen == []
+
+
+def test_a_hundred_skills_take_two_requests_and_little_time(server):
+    text = b"line of text\n" * 200
+    for i in range(100):
+        folder = make_skill(server["skills"], "s%03d" % i, "s%03d" % i, "does it")
+        for f in range(5):
+            (folder / "f{}.md".format(f)).write_bytes(text)
+    share_version(server, {"SKILL.md": b"x", **{"f%d.md" % f: text for f in range(5)}})
+    started = time.monotonic()
+    result = run_scan(server)
+    assert "Differs from the shared version (100):" in result.stdout and len(server["state"].seen) == 2
+    assert time.monotonic() - started < 10  # about half a second; the bound is for a busy test machine

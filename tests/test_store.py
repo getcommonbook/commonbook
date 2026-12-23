@@ -29,7 +29,7 @@ def store():
         c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_hooks, "
                   "agent_tokens, "
                   "person_roles, people CASCADE")
-        c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_totals, searches, events, "
+        c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_held_totals, search_totals, searches, events, "
                   "artifact_terms, "
                   "artifacts, repos, cb_meta CASCADE")
     s.ensure()
@@ -516,6 +516,54 @@ def test_weak_hits_and_copies_take_no_places_from_good_ones(store, tmp_path, mon
     assert [g["name"] for g in groups][-1] == "talk.sh" and len(groups) == 5
     assert results.find_above(store, "invoice", 3, 0.9) == ([], 0.8)
     assert len(results.find(store, "invoice", 30)) == 25  # without a floor: every distinct artifact there is
+
+
+def test_items_in_test_folders_take_no_places_in_a_hint_and_are_still_found(store, tmp_path, monkeypatch):
+    import numpy as np
+
+    from commonbook.db import store as store_mod
+    from commonbook.search import embed, results
+
+    dim = embed.dim()
+
+    def vector(sim):
+        return [sim, (1 - sim * sim) ** 0.5] + [0.0] * (dim - 2)
+
+    paths = [f"notes/Attachments/{i:02d}/try.sh" for i in range(30)] + [
+        "tests/run.sh", "tools/test-runner/run.sh", "skills/attachments", "scripts/latest/run.sh", "samples.sh"]
+    rows = [_row("tool", p, f"item {i}", f"Item number {i}.") for i, p in enumerate(paths)]
+    sims = [0.9] * 31 + [0.6, 0.55, 0.5, 0.45]
+    real = embed.embed_passages
+    monkeypatch.setattr(store_mod.embed, "embed_passages", lambda texts: ([vector(s) for s in sims], real(texts)[1]))
+    _load(tmp_path, "a" * 40, rows)
+    assert store.sync(tmp_path)["artifacts"] == len(rows)
+    sparse = embed.embed_query("item")[1]
+    monkeypatch.setattr(store_mod.embed, "embed_query", lambda q: (np.array(vector(1.0)), sparse))
+
+    groups, held, left_out = results.find_hint(store, "item", 4, 0.40)
+    assert [g["path"] for g in groups] == ["tools/test-runner/run.sh", "skills/attachments", "scripts/latest/run.sh", "samples.sh"]
+    assert held == "test_folder" and len(left_out) == 4 and all(g["path"] in paths[:31] for g in left_out)
+    groups, held, left_out = results.find_hint(store, "item", 4, 0.40, gate=False)
+    assert all(g["path"] in paths[:31] for g in groups) and held is None and left_out == []
+    found, _ = results.find_above(store, "item", 40, 0.40)
+    assert len(found) == len(rows) and "aside" not in found[0]
+
+
+def test_held_hints_are_kept_counted_and_an_older_server_still_writes(store, tmp_path):
+    hit = {"repo": "r", "kind": "tool", "path": "tests/x.sh", "name": "x.sh", "score": 0.03}
+    store.record_search("yes, carry out the plan", 3, None, [], 4, agent="alice:hook", held="go_ahead", left_out=[hit])
+    store.record_search("q", 3, None, [], 4, agent="alice:hook", held="test_folder", left_out=[hit])
+    with store.pool.connection() as c:
+        # The insert of the release before this one.
+        c.execute("INSERT INTO searches (agent, intent, k, kinds, hits, ms) VALUES ('alice', 'q', 3, NULL, '[]'::jsonb, 1)")
+        rows = c.execute("SELECT held, hits FROM searches ORDER BY id").fetchall()
+        c.execute("UPDATE searches SET at = now() - interval '40 days' WHERE held = 'go_ahead'")
+    assert rows == [("go_ahead", [{**hit, "held": True}]), ("test_folder", [{**hit, "held": True}]), (None, [])]
+    assert store.hint_report(7)["held"] == [{"reason": "test_folder", "prompts": 1}]
+    before = sorted(store.usage()["held"])
+    assert before == [("alice:hook", "go_ahead", 1), ("alice:hook", "test_folder", 1)]
+    assert store.prune_searches(30) == 1
+    assert sorted(store.usage()["held"]) == before
 
 
 def test_rows_from_before_item_dates_lose_their_date(store, tmp_path):
