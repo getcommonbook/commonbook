@@ -619,3 +619,12 @@ def test_who_handled_a_proposal(store):
         c.execute("DELETE FROM people WHERE subject = 'u-9'")
     assert store.proposal_handlers([9]) == {(9, "old-tool"): "a removed person"}
     store.ensure_account_tables()  # once more on tables that have the column
+
+
+def test_a_withdrawal_and_a_restore_are_in_the_audit(store):
+    uma = {"issuer": ISSUER, "subject": "u-9", "name": "Uma"}
+    store.record_shared("shared_withdraw", "skill water-garden", uma)
+    store.record_shared("shared_restore", "skill water-garden (version of commit 0123456789ab)", ALICE)
+    assert [(e["action"], e["actor"], e["target"]) for e in store.audit()][:2] == [
+        ("shared_restore", "token alice", "skill water-garden (version of commit 0123456789ab)"),
+        ("shared_withdraw", "Uma", "skill water-garden")]
