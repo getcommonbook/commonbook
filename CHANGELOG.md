@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- A server with another embedding model than the index refuses to search and names both models in its log. It used to
+  compare vectors of two models, which gives wrong hits, or a database error that did not say why. Give the server and
+  the sync the same `COMMONBOOK_DENSE_MODEL` and `COMMONBOOK_SPARSE_MODEL`.
+- Docs: how to change the embedding model and keep tokens, people and searches, under "Running it for a team". The advice
+  was a fresh database, which loses them.
+- Docs: what a backup of the database is for. The page said that only searches and outcomes are lost without one, but so
+  are agent tokens, roles, guideline confirmations and the audit.
+- `SECURITY.md`: the known limitations on tokens, metrics, the portal, the database role and `get_skill` match what the
+  server does.
+- Skill gate: a pull request that only removes a skill is reported as "No skills to check" and no longer as "No skills
+  changed".
+
 ## 0.4.0 (2026-12-23)
 
 Upgrade note, from 0.3.0: run `integrations/claude-code/install.sh` again from a normal terminal, on every machine with
