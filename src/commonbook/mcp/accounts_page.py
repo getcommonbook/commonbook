@@ -143,8 +143,8 @@ SECTIONS: str = r"""
   </section>
   <section id="audit-view" class="section" aria-labelledby="audit-title" hidden>
     <h2 id="audit-title">""" + _LIST + r"""Audit trail</h2>
-    <p class="hint">Every token created or revoked, every role given or taken away, every proposal approved or rejected
-      and every change of the AI review, newest first.</p>
+    <p class="hint">Every token created or revoked, every role given or taken away, every proposal approved or rejected,
+      everything withdrawn or put back and every change of the AI review, newest first.</p>
     <div class="filter" id="audit-filter-box" hidden>
       <div><label class="lab" for="audit-filter">Show</label>
         <select id="audit-filter" name="audit-filter">
@@ -158,6 +158,8 @@ SECTIONS: str = r"""
           <option value="review_off">Turned off AI review</option>
           <option value="proposal_approve">Approved proposal</option>
           <option value="proposal_reject">Rejected proposal</option>
+          <option value="shared_withdraw">Withdrew</option>
+          <option value="shared_restore">Put back an earlier version</option>
         </select></div>
     </div>
     <p class="hint" id="audit-shown" role="status"></p>
@@ -991,7 +993,9 @@ SCRIPT: str = r"""
     review_set: "Set AI review",
     review_off: "Turned off AI review",
     proposal_approve: "Approved proposal",
-    proposal_reject: "Rejected proposal"
+    proposal_reject: "Rejected proposal",
+    shared_withdraw: "Withdrew",
+    shared_restore: "Put back an earlier version"
   };
 
   function renderAudit(body, target) {

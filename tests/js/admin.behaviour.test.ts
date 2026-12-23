@@ -70,6 +70,7 @@ function adminRoutes(extra: Record<string, Route> = {}, config: Record<string, b
     "GET /admin/api/config": () => ({ status: 200, body: config }),
     "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [PROPOSAL] } }),
     "GET /admin/api/proposals/handled": () => ({ status: 200, body: { proposals: [] } }),
+    "GET /admin/api/shared": () => ({ status: 200, body: { shared: [], withdrawn: [] } }),
     "GET /admin/api/tokens": () => ({ status: 200, body: { can_create: true, database: true, tokens: [
       { name: "ci-bot", source: "database", created_at: "2026-12-01T08:00:00+00:00", last_used: null },
     ] } }),
@@ -796,5 +797,127 @@ describe("answers that come late, fail or stand alone", () => {
     expect(named.map((n) => n.textContent)).toContain("Download as CSV");
     const wrong = named.filter((n) => !n.getAttribute("aria-label")!.startsWith(n.textContent!.trim()));
     expect(wrong.map((n) => [n.textContent, n.getAttribute("aria-label")])).toEqual([]);
+  });
+});
+
+describe("what is shared", () => {
+  const GARDEN = "/admin/api/shared/skill/water-garden";
+  const OLD = "89abcdef0123456789abcdef0123456789abcdef";
+  const VERSIONS = { current: SHA, versions: [{ commit: OLD, at: "2026-12-01T10:00:00Z", title: "Share skill: water-garden" }] };
+  const button = (root: ParentNode, text: string) =>
+    [...root.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement;
+  const open = async (d: Document, index = 0) => {
+    (d.querySelectorAll("#shared details.handled")[index] as HTMLDetailsElement).open = true;
+    await settle(40);
+  };
+
+  test("withdraw asks first, names the skill, sends the version shown and refreshes the list", async () => {
+    let listed: unknown = { shared: [{ kind: "skill", name: "water-garden", version: SHA }], withdrawn: [] };
+    const { $, d, calls } = page(adminRoutes({
+      "GET /admin/api/shared": () => ({ status: 200, body: listed }),
+      ["POST " + GARDEN + "/withdraw"]: () => {
+        listed = { shared: [], withdrawn: [{ kind: "skill", name: "water-garden", at: "2026-12-22T10:00:00Z" }] };
+        return { status: 200, body: { ok: true, note: "" } };
+      },
+    }), "t");
+    await settle();
+    button($("#shared"), "Withdraw").click();
+    expect($("#confirm-title").textContent).toBe("Withdraw water-garden?");
+    expect($("#confirm-reason-box").hidden).toBe(true);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    $("#confirm-yes").click();
+    await settle();
+    const sent = calls.find((c) => c.method === "POST")!;
+    expect(JSON.parse(sent.body!)).toEqual({ version: SHA });
+    expect($("#shared-status").textContent).toContain("Withdrew water-garden");
+    expect(d.activeElement?.id).toBe("shared-status");
+    expect($("#shared").textContent).toContain("withdrawn 22 Dec 2026, 10:00 UTC");
+    expect(button($("#shared"), "Withdraw")).toBeUndefined();
+  });
+
+  test("an earlier version shows its differences per file before it can be put back", async () => {
+    const { $, d, calls } = page(adminRoutes({
+      "GET /admin/api/shared": () => ({ status: 200, body: { shared: [{ kind: "skill", name: "water-garden", version: SHA }], withdrawn: [] } }),
+      ["GET " + GARDEN + "/versions"]: () => ({ status: 200, body: VERSIONS }),
+      ["GET " + GARDEN + "/changes?commit=" + OLD]: () => ({ status: 200, body: { current: SHA, problem: "", same: ["reference.md"],
+        unmarked: ["run.sh"], changes: [{ path: "SKILL.md", change: "changed", old: "new <b>text</b>\n", new: "old text\n" },
+          { path: "zones.png", change: "added", old: "", new: null }] } }),
+      ["POST " + GARDEN + "/restore"]: () => ({ status: 409, body: { error: "it changed after you opened it; refresh and look again" } }),
+    }), "t");
+    await settle();
+    await open(d);
+    expect(button($("#shared"), "Put back this version")).toBeUndefined();
+    button($("#shared"), "Show differences").click();
+    await settle();
+    const text = $("#shared").textContent!;
+    expect(text).toContain("new <b>text</b>");
+    expect($("#shared").querySelector("pre b")).toBeNull();
+    expect(text).toContain("This file is not text, or too long");
+    expect(text).toContain("Not changed: reference.md");
+    expect(text).toContain("without its mark as an executable file: run.sh");
+    const restore = button($("#shared"), "Put back this version");
+    restore.click();
+    expect($("#confirm-title").textContent).toBe("Put back this version of water-garden?");
+    $("#confirm-yes").click();
+    await settle();
+    expect(JSON.parse(calls.find((c) => c.method === "POST")!.body!)).toEqual({ commit: OLD, version: SHA });
+    expect($("#shared-status").textContent).toBe("it changed after you opened it; refresh and look again");
+    expect(d.activeElement).toBe(restore);
+  });
+
+  test("a version that fails the checks says why and has no button; an audit that failed is told", async () => {
+    let problem = "it holds private details: SKILL.md line 9: e-mail address";
+    const { $, d } = page(adminRoutes({
+      "GET /admin/api/shared": () => ({ status: 200, body: { shared: [], withdrawn: [{ kind: "skill", name: "water-garden", at: "" }] } }),
+      ["GET " + GARDEN + "/versions"]: () => ({ status: 200, body: { ...VERSIONS, current: "" } }),
+      ["GET " + GARDEN + "/changes?commit=" + OLD]: () => ({ status: 200, body: { current: "", problem, same: [], unmarked: [],
+        changes: [{ path: "SKILL.md", change: "added", old: "", new: "old text\n" }] } }),
+      ["POST " + GARDEN + "/restore"]: (init) => ({ status: JSON.parse(init.body!).version === "" ? 200 : 400,
+        body: { ok: true, note: "It could not be written to the audit trail; the server log has it." } }),
+    }), "t");
+    await settle();
+    await open(d);
+    button($("#shared"), "Show differences").click();
+    await settle();
+    expect($("#shared").textContent).toContain("cannot be put back: it holds private details: SKILL.md line 9");
+    expect(button($("#shared"), "Put back this version")).toBeUndefined();
+    problem = "";
+    button($("#shared"), "Show differences").click();
+    await settle();
+    button($("#shared"), "Put back this version").click();
+    $("#confirm-yes").click();
+    await settle();
+    expect($("#shared-status").textContent).toContain("could not be written to the audit trail");
+  });
+
+  test("signing out clears it", async () => {
+    const { $ } = page(adminRoutes({ "GET /admin/api/shared": () => ({ status: 200, body: {
+      shared: [{ kind: "mcp", name: "ticket-search", version: SHA }], withdrawn: [] } }) }), "t");
+    await settle();
+    expect($("#shared").textContent).toContain("ticket-search");
+    $("#signout").click();
+    expect($("#shared-view").hidden).toBe(true);
+    expect($("#shared").textContent).toBe("");
+  });
+
+  test("a reason typed on rejecting goes along, is shown in the handled list, and does not stay in the dialog", async () => {
+    const { $, d, calls } = page(adminRoutes({
+      "GET /admin/api/proposals/handled": () => ({ status: 200, body: { proposals: [{ id: 5, kind: "skill", name: "old-one",
+        outcome: "rejected", at: "2026-12-20T10:00:00Z", by: "Ada", review: null, reason: "We have <i>one</i>" }] } }),
+      ["POST /admin/api/proposals/" + PROPOSAL.id + "/reject"]: () => ({ status: 200, body: { ok: true } }),
+    }), "t");
+    await settle();
+    expect($("#handled").textContent).toContain("Reason: We have <i>one</i>");
+    const reject = button(d.querySelector("article.proposal")!, "Reject");
+    reject.click();
+    expect($("#confirm-reason-box").hidden).toBe(false);
+    ($("#confirm-reason") as HTMLInputElement).value = "typed, then cancelled";
+    $("#confirm-cancel").click();
+    reject.click();
+    expect(($("#confirm-reason") as HTMLInputElement).value).toBe("");
+    ($("#confirm-reason") as HTMLInputElement).value = " Too broad ";
+    $("#confirm-yes").click();
+    await settle();
+    expect(JSON.parse(calls.find((c) => c.method === "POST")!.body!)).toEqual({ sha: SHA, reason: "Too broad" });
   });
 });
