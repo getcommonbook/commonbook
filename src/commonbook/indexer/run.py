@@ -138,6 +138,17 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
     """
     path, sha = checkout(repo, cache)
     deadline = Deadline(timeout)  # starts after the checkout: its git commands have their own timeouts
+    items, rows = read_tree(repo, path, sha, deadline, symlinks(path), notes)
+    for row, when in zip(rows, _item_dates(repo, cache, path, sha, items, notes)):
+        row["last_commit"] = when
+    return rows, sha
+
+
+def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozenset[str] = frozenset(),
+              notes: list[str] | None = None) -> tuple[list[Artifact], list[dict]]:
+    """The artifacts in the files of `repo` at commit `sha`, which stand in the folder `path`, and their rows with
+    owners, without the change dates. The preview of a proposal (Previews in mcp/server.py) uses this too, so it shows what the
+    index will hold. `skip`: see detect. `notes`: see index_repo."""
     rules = codeowners.load(path, repo.forge)
     left_out = rules.note()
     if left_out and notes is not None:
@@ -146,7 +157,7 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
     budget = codeowners.Budget()
     rows = []
     unknown = 0
-    items = detect(path, skip=symlinks(path), deadline=deadline)
+    items = detect(path, skip=skip, deadline=deadline)
     for a in items:
         deadline.check()
         folder = a.kind in ("skill", "mcp")  # named by its folder: a rule for /skills/foo/ is about it
@@ -163,12 +174,10 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None,
         web = f"{tree}/{urllib.parse.quote(a.path, safe='/@')}"  # a # or ? in a name would cut the link short
         row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha)
         rows.append(row)
-    for row, when in zip(rows, _item_dates(repo, cache, path, sha, items, notes)):
-        row["last_commit"] = when
     if unknown and notes is not None:
         notes.append(f"{repo.key}: CODEOWNERS lookups stopped after {budget.steps} NFA steps; "
                      f"{unknown} artifacts name the repository owner instead")
-    return rows, sha
+    return items, rows
 
 
 def _kinds(target: Path) -> Counter | None:
