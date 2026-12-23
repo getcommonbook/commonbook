@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -34,7 +35,8 @@ from ..sources import share
 from ..sources.checkout import cached_head, checkout, last_changes, remove_copies, symlinks
 from ..sources.forges import Repo, SourcesFailed, check_sources, list_repos
 from . import codeowners
-from .detect import Artifact, Deadline, clean_line, clean_owners, clean_text, detect, read_text
+from .detect import (DOT_DIRS, PATH_CHARS, Artifact, Deadline, Unreadable, clean_line, clean_owners, clean_text, detect,
+                     read_text)
 
 # Bump when detection or the output format changes: a run with a new version re-reads every repository.
 # 3: no symlinks followed, text fields cleaned (an index written by 2 may hold content from outside a repository).
@@ -44,7 +46,8 @@ from .detect import Artifact, Deadline, clean_line, clean_owners, clean_text, de
 #    Also: skills in folders named build, dist, vendor and the like, MCP servers on current SDKs, CODEOWNERS as each forge
 #    reads it, escaped links, and the joiners and emoji selectors that belong in a text stay in it.
 # 8: only what an administrator approved unless index_found says more (Scope), and nothing with a secret (_secrets).
-INDEX_VERSION = 8  # 6 and 7 were never released
+# 9: a skill whose frontmatter cannot be read no longer has that frontmatter as its summary, and such files are reported.
+INDEX_VERSION = 9  # 6 and 7 were never released
 # The first version that never follows a symlink: rows from an older one may hold content from outside a repository.
 NO_SYMLINKS_VERSION = 3
 TIMEOUT_ENV = "COMMONBOOK_INDEX_REPO_TIMEOUT"
@@ -211,6 +214,70 @@ def _named(path: str) -> str:
     return clean_line(share.redacted(path)[0], 300)
 
 
+def _unreadable_line(repo: str, u: Unreadable, held_back: bool) -> str:
+    """What the log says about frontmatter that cannot be read: where, and what it means for the index."""
+    if u.kind == "mcp":
+        so = ", so it is not indexed as an MCP server"
+    elif held_back:
+        so = "; the skill is not indexed, because it holds a secret"
+    else:
+        so = ", so the skill is indexed under the name of its folder, without its own name and description"
+    return f"{repo}: {_named(u.file)}{f' line {u.line}' if u.line else ''}: the frontmatter cannot be read{so}"
+
+
+def _left_out(root: Path, skip: frozenset[str], known: set[tuple[str, str]], deadline: Deadline) -> list[str]:
+    """Why a folder directly in skills/ or mcps/ of the shared repository is not indexed, a line for each that is not in
+    `known`: what is indexed, and what another line is about. A folder that only groups others gets none when one of
+    those is known."""
+    lines = []
+    for kind, (folder, _, _) in share.SHARED.items():
+        top = root / folder
+        for place in sorted(top.iterdir()) if top.is_dir() and not top.is_symlink() else ():
+            deadline.check()
+            path = clean_line(f"{folder}/{place.name}", PATH_CHARS)  # as detect() has it
+            if (kind, path) not in known and (why := _why_left_out(root, place, kind, path, skip, known, deadline)):
+                lines.append(f"{_named(path)} is not indexed: {why}")
+    return lines
+
+
+def _why_left_out(root: Path, place: Path, kind: str, path: str, skip: frozenset[str], known: set[tuple[str, str]],
+                  deadline: Deadline) -> str:
+    """The reason for one entry of skills/ or mcps/, in words that help to repair it; "" when there is nothing to say."""
+    main = share.SHARED[kind][1]
+    if place.relative_to(root).as_posix() in skip:  # a symlink, which the checkout has as a file with its target
+        target = posixpath.normpath(posixpath.join(place.parent.name, read_text(root, place)))
+        inside = not target.startswith(("/", "../"))
+        return "" if inside and (root / target).is_file() else "it is a symbolic link, and those are not followed"
+    if place.is_symlink() or not place.is_dir():
+        return ""
+    if place.name == "node_modules" or (place.name.startswith(".") and place.name not in DOT_DIRS):
+        return "a folder with this name is never read"  # detect() skips these whatever is in them
+    here = {p.name for p in place.iterdir()}
+    if not here:  # git keeps no empty folders
+        return "it is a git submodule, and those are not read"
+    if main in here:
+        file = place / main
+        if file.is_symlink() or file.relative_to(root).as_posix() in skip:
+            return f"its {main} is a symbolic link, and those are not followed"
+        if file.is_file():  # a SKILL.md always makes a skill, so this is an MCP.md
+            return f"its {main} has no frontmatter with both a name and a description"
+    if other := next((name for name in sorted(here) if name.lower() == main.lower() and name != main), None):
+        return f"its {other} must be called {main}, with exactly these capitals"
+    misplaced = []  # the main files of others in it, and where the index takes them
+    for at, dirs, files in os.walk(place):
+        deadline.check()
+        dirs.sort()
+        for name in sorted(files):
+            for to, right, _ in share.SHARED.values():
+                if name.lower() == right.lower():
+                    file = Path(at, name).relative_to(root).as_posix()
+                    misplaced.append(f"{_named(file)} must be {_named(f'{to}/{Path(at).name}/{right}')}")
+    if misplaced and any(p.startswith(f"{path}/") for _, p in known):
+        return ""
+    more = [f"{len(misplaced) - REFUSED_SHOWN} more like that"] if len(misplaced) > REFUSED_SHOWN else []
+    return "; ".join([f"it has no {main}", *misplaced[:REFUSED_SHOWN], *more])
+
+
 def repo_timeout() -> float:
     """Seconds to read one repository, from COMMONBOOK_INDEX_REPO_TIMEOUT (default 120). A bad value raises."""
     raw = os.environ.get(TIMEOUT_ENV, "").strip()
@@ -252,18 +319,20 @@ def _item_dates(repo: Repo, cache: Path, root: Path, sha: str, items: list[Artif
 
 
 def index_repo(repo: Repo, cache: Path, timeout: float | None = None, notes: list[str] | None = None,
-               scope: Scope | None = None, refused: list[str] | None = None) -> tuple[list[dict], str]:
+               scope: Scope | None = None, refused: list[str] | None = None,
+               unreadable: list[str] | None = None) -> tuple[list[dict], str]:
     """Check out one repository and return its rows and head commit.
 
     `timeout`: seconds for reading the checkout (detect and CODEOWNERS); past it IndexTimeout is raised and no rows
     are returned. `notes`: receives a line when a part of CODEOWNERS was not read, when its lookups ran out of budget
     (some owners are unknown then), when the change dates are unknown because there is no history, and when items name
     private details. `scope`: what to take; None takes everything. `refused`: receives a line for every item that is
-    left out because it holds a secret.
+    left out because it holds a secret. `unreadable`: receives a line for every skill and MCP server whose frontmatter
+    cannot be read, and for every other folder in skills/ and mcps/ of the shared repository that is not indexed.
     """
     path, sha = checkout(repo, cache)
     deadline = Deadline(timeout)  # starts after the checkout: its git commands have their own timeouts
-    items, rows = read_tree(repo, path, sha, deadline, symlinks(path), notes, scope, refused)
+    items, rows = read_tree(repo, path, sha, deadline, symlinks(path), notes, scope, refused, unreadable)
     for row, when in zip(rows, _item_dates(repo, cache, path, sha, items, notes)):
         row["last_commit"] = when
     return rows, sha
@@ -271,11 +340,12 @@ def index_repo(repo: Repo, cache: Path, timeout: float | None = None, notes: lis
 
 def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozenset[str] = frozenset(),
               notes: list[str] | None = None, scope: Scope | None = None,
-              refused: list[str] | None = None) -> tuple[list[Artifact], list[dict]]:
+              refused: list[str] | None = None,
+              unreadable: list[str] | None = None) -> tuple[list[Artifact], list[dict]]:
     """The artifacts in the files of `repo` at commit `sha`, which stand in the folder `path`, and their rows with
     owners, without the change dates. The preview of a proposal (Previews in mcp/server.py) uses this too, so it shows what the
-    index will hold. `skip`: the symlinks, see detect and codeowners.load. `notes`, `scope` and `refused`:
-    see index_repo."""
+    index will hold. `skip`: the symlinks, see detect and codeowners.load. `notes`, `scope`, `refused` and
+    `unreadable`: see index_repo."""
     rules = codeowners.load(path, repo.forge, skip)
     left_out = rules.note()
     if left_out and notes is not None:
@@ -285,7 +355,9 @@ def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozen
     rows = []
     unknown = private = 0
     items: list[Artifact] = []
-    for a in detect(path, skip=skip, deadline=deadline):
+    broken: list[Unreadable] = []
+    held_back: set[tuple[str, str]] = set()
+    for a in detect(path, skip=skip, deadline=deadline, unreadable=broken):
         deadline.check()
         if scope is not None and not scope.takes(repo.key, a.kind, a.path):
             continue
@@ -300,6 +372,7 @@ def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozen
         a.owners = owners
         secrets, count, details = _secrets(path, a, deadline)
         if secrets:
+            held_back.add((a.kind, a.path))
             if refused is not None:
                 more = f", and {count - len(secrets)} more" if count > len(secrets) else ""
                 refused.append(f"{repo.key}: {_named(a.path)} is not indexed, it holds a secret: {', '.join(secrets)}{more}")
@@ -312,6 +385,12 @@ def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozen
         web = f"{tree}/{urllib.parse.quote(a.path, safe='/@')}"  # a # or ? in a name would cut the link short
         row.update(repo=repo.key, web_url=clean_line(web, 2048), commit_sha=sha)
         rows.append(row)
+    if unreadable is not None:
+        broken = [u for u in broken if scope is None or scope.takes(repo.key, u.kind, u.path)]
+        unreadable += [_unreadable_line(repo.key, u, (u.kind, u.path) in held_back) for u in broken]
+        if scope is not None and scope.reads_shared(repo.key):
+            known = {(r["kind"], r["path"]) for r in rows if r["kind"] in share.SHARED} | held_back | {(u.kind, u.path) for u in broken}
+            unreadable += [f"{repo.key}: {line}" for line in _left_out(path, skip, known, deadline)]
     if private and notes is not None:
         notes.append(f"{repo.key}: {private} lines of indexed items hold a private detail (a private IP address, an e-mail "
                      "address or a home folder)")
@@ -443,8 +522,9 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     source listed last time is not taken for removed. "unknown" is there after state.json was lost, while the database
     can hold repositories this file does not name and that may still exist (_unknown). "found" and "shared" are the Scope
     of this run: Store.sync removes what it does not take. "read_with" is the Scope.stamp each repository was read with:
-    another one means reading it again at the same commit. "refused" keeps the lines about items with a secret, so that
-    every run lists them until they are gone.
+    another one means reading it again at the same commit. "refused" keeps the lines about items with a secret and
+    "unreadable" those about files that cannot be read as a skill or MCP server, so that every run lists them until they
+    are gone.
 
     What the settings do not take leaves the index files and the cache twice: before the forges are asked, as far as that
     is certain without them, and after they answered. A setting that is wrong or missing raises and changes nothing.
@@ -459,6 +539,7 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     listed_by = saved["sources"] if isinstance(saved.get("sources"), dict) else {}
     read_with = dict(saved["read_with"]) if isinstance(saved.get("read_with"), dict) else {}
     refused: dict[str, list[str]] = dict(saved["refused"]) if isinstance(saved.get("refused"), dict) else {}
+    unreadable: dict[str, list[str]] = dict(saved["unreadable"]) if isinstance(saved.get("unreadable"), dict) else {}
     before = [k for name in ("repos", "kept", "sources") if isinstance(saved.get(name), dict) for k in saved[name]]
     if scope.known(before):
         _tidy(scope, cache, out, scope.reads, before)
@@ -494,8 +575,8 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     listed = {r.key for r in repos}
     if only:
         repos = [r for r in repos if only in r.key]
-    stats: dict = {"repos": len(repos), "indexed": 0, "unchanged": 0, "failed": [], "refused": [], "kept": [], "notes": [],
-                   "kinds": Counter()}
+    stats: dict = {"repos": len(repos), "indexed": 0, "unchanged": 0, "failed": [], "refused": [], "unreadable": [],
+                   "kept": [], "notes": [], "kinds": Counter()}
     stats["failed"] += [redact(f"{source}: could not list its repositories, so they stay as they were: {why}", secret_envs)
                         for source, why in down.items()]
 
@@ -520,8 +601,9 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
         # Decided before the checkout, which may replace the cached clone the decision reads.
         keep = _keep_old_rows(r.key, old[r.key][0], old_version, old[r.key][1], cache) if r.key in old else None
         held_back: list[str] = []
+        broken: list[str] = []
         try:
-            rows, sha = index_repo(r, cache, timeout, stats["notes"], scope, held_back)
+            rows, sha = index_repo(r, cache, timeout, stats["notes"], scope, held_back, broken)
         except Exception as e:  # one bad repo must not stop the run
             line = f"{r.key}: {e}"
             if keep is not None:
@@ -536,6 +618,7 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
         state[r.key] = sha
         read_with[r.key] = scope.stamp(r.key)
         refused[r.key] = held_back
+        unreadable[r.key] = broken
         kept.pop(r.key, None)
         stats["indexed"] += 1
         stats["kinds"].update(x["kind"] for x in rows)
@@ -552,9 +635,10 @@ def run(config: Path, cache: Path, out: Path, force: bool = False, only: str | N
     stats["kept"] = sorted(kept)
     doc: dict = {"_version": INDEX_VERSION, "repos": state, "found": list(scope.found), "shared": scope.shared,
                  "read_with": {k: v for k, v in read_with.items() if k in state}}
-    if left_out := {k: v for k, v in refused.items() if v and k in state}:
-        doc["refused"] = left_out
-    stats["refused"] = [redact(line, secret_envs) for key in sorted(left_out) for line in left_out[key]]
+    for name, lines in (("refused", refused), ("unreadable", unreadable)):
+        if said := {k: v for k, v in lines.items() if v and k in state}:
+            doc[name] = said
+        stats[name] = [redact(line, secret_envs) for key in sorted(said) for line in said[key]]
     if kept:
         doc["kept"] = kept
     held = {*state, *kept}

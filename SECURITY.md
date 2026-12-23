@@ -28,7 +28,7 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.6
+## Known limitations in v0.7
 
 - **Static bearer tokens, no limit on how often an agent asks.** Use long random tokens (`openssl rand -hex 32`). The
   server refuses a `COMMONBOOK_MCP_TOKEN` under 32 characters, and so does `commonbook-mcp --hash-token`, but it cannot
@@ -65,6 +65,9 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
 - **Approved means: on the default branch of the shared repository.** Whoever can push to that branch can skip the
   administrator, so protect it.
+- **No check says what a proposal does.** The automatic checks on the admin page look for known patterns, and the AI review
+  can be wrong. The page names the scripts, the executable files and what an MCP server connects to or starts, but it can
+  miss one. The administrator has to read every file.
 - **The check for secrets in indexed items looks for known patterns.** An item with a hit is not indexed. A secret in a form
   the check does not know, or in another file of a found skill, is not noticed.
 - **The skill gate is a lint, not a security boundary.** `skill-gate` checks that a skill is findable and well formed.

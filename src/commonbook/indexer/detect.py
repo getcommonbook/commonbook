@@ -149,6 +149,15 @@ class Artifact:
     sources: list[str] = field(default_factory=list, repr=False)
 
 
+@dataclass(frozen=True)
+class Unreadable:
+    """A SKILL.md, or an MCP.md that is meant as an MCP server, whose frontmatter cannot be read. Never its text."""
+    kind: str
+    path: str  # the directory, as in Artifact
+    file: str  # the file as it is called in the repository
+    line: int | None = None  # where reading stopped, when known
+
+
 def read_inside(root: Path, p: Path, limit: int = MAX_BYTES) -> str | None:
     """Read a regular file below `root` without following any symlink. None when it is absent or refused.
 
@@ -237,6 +246,35 @@ def _frontmatter(text: str) -> tuple[dict, str]:
         return {}, text
 
 
+# A line that sets the name or description a listing needs, whatever else is wrong with it.
+_LISTING_KEY = re.compile(r"^[ \t{\"']*(?:name|description)[\"']?[ \t]*:", re.I | re.M)
+
+
+def _declared(text: str | None, skill: bool) -> tuple[dict, str, FrontmatterError | None]:
+    """The frontmatter of a SKILL.md or MCP.md, the text after it, and the error when it is there and cannot be read.
+    What it was meant to say is not guessed, and the text is then only what follows a proper closing line, so that no
+    summary is made from the frontmatter itself. None is a file that read_inside does not give.
+
+    A --- after empty lines, spaces or characters that do not show starts no frontmatter, but was meant to when a name or
+    description follows. Without those it is an ordinary line in a document, except at the very start of a SKILL.md."""
+    if text is None:
+        return {}, "", FrontmatterError()
+    try:
+        return *read_frontmatter(text), None
+    except FrontmatterError as e:
+        first = text.startswith("---")
+        cleaned = clean_text(text)
+        block = text if first else cleaned.lstrip()
+        if not block.startswith("---"):
+            return {}, text, None
+        end = block.find("\n---", 3, FRONTMATTER_CHARS)
+        if not (first and skill) and not _LISTING_KEY.search(block, 3, end if end >= 0 else FRONTMATTER_CHARS):
+            return {}, text, None
+        closing, _, body = block[end + 4 :].partition("\n") if end >= 0 else ("", "", "")
+        error = e if first else FrontmatterError(cleaned.count("\n", 0, len(cleaned) - len(block)) + 1)
+        return {}, "" if closing.strip() else body, error
+
+
 def _first_paragraph(md: str) -> str:
     para: list[str] = []
     in_code = False
@@ -279,30 +317,47 @@ def _walk(root: Path, deadline: Deadline):
             yield here / f
 
 
+def _text_of(root: Path, p: Path) -> str | None:
+    """The text of a file as read_inside gives it, without a byte order mark, as some Windows editors write."""
+    text = read_inside(root, p)
+    return None if text is None else text.removeprefix("\ufeff")
+
+
 def read_text(root: Path, p: Path) -> str:
     """The text of a file as read_inside gives it, "" when it gives none."""
-    return (read_inside(root, p) or "").removeprefix("\ufeff")  # a byte order mark, as some Windows editors write
+    return _text_of(root, p) or ""
 
 
 def _list(v: object) -> list:
     return v if isinstance(v, list) else []
 
 
-def _skill(root: Path, p: Path) -> Artifact:
-    text = read_text(root, p)  # too large or unreadable: still a skill, named after its directory
-    meta, body = _frontmatter(text)
+def _unreadable(kind: str, root: Path, p: Path, error: FrontmatterError) -> Unreadable:
+    path = _rel(root, p.parent) if p.parent != root else "."
+    return Unreadable(kind, clean_line(path, PATH_CHARS) or ".", _rel(root, p), error.line)  # the path as sanitize() has it
+
+
+def _skill(root: Path, p: Path, unreadable: list[Unreadable]) -> Artifact:
+    text = _text_of(root, p)
+    meta, body, error = _declared(text, skill=True)
+    if error is not None:  # still a skill, named after its directory
+        unreadable.append(_unreadable("skill", root, p, error))
+    text = text or ""
     d = p.parent
     name = _scalar(meta.get("name"), NAME_CHARS) or d.name
     summary = _scalar(meta.get("description"), SUMMARY_CHARS) or _first_paragraph(body)
     return Artifact("skill", _rel(root, d) if d != root else ".", name, summary, _scalar(meta.get("version"), VERSION_CHARS), body=text[:BODY_CHARS])
 
 
-def _mcp_listing(root: Path, p: Path) -> Artifact | None:
+def _mcp_listing(root: Path, p: Path, unreadable: list[Unreadable]) -> Artifact | None:
     """A directory with MCP.md: an MCP server described for others (what it does, how to connect), without the code.
     Only with a name and a description in its frontmatter: a file that merely is called MCP.md (notes about MCP) is
-    an ordinary document."""
-    text = read_text(root, p)
-    meta, body = _frontmatter(text)
+    an ordinary document. One that sets a name or description in frontmatter that cannot be read goes in `unreadable`."""
+    text = _text_of(root, p)
+    meta, _, error = _declared(text, skill=False)
+    if error is not None:
+        unreadable.append(_unreadable("mcp", root, p, error))
+        return None
     d = p.parent
     name = _scalar(meta.get("name"), NAME_CHARS)
     summary = _scalar(meta.get("description"), SUMMARY_CHARS)
@@ -476,11 +531,14 @@ def clean_owners(owners: list[str]) -> list[str]:
     return [o for o in out if o][:MAX_OWNERS]
 
 
-def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | None = None) -> list[Artifact]:
+def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | None = None,
+           unreadable: list[Unreadable] | None = None) -> list[Artifact]:
     """All artifacts below root. `skip`: repo-relative paths to leave out (the checkout's symlinks, stored as files).
 
     `deadline` is checked before every directory and file; past it, IndexTimeout is raised and nothing is returned.
+    `unreadable`: receives every skill and MCP server whose frontmatter cannot be read.
     """
+    unreadable = [] if unreadable is None else unreadable
     deadline = deadline or Deadline(None)
     root = root.resolve()
     found: list[Artifact] = []
@@ -499,7 +557,7 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
         if p.name in ("package.json", "pyproject.toml") and p.parent in mcp_dirs:
             continue  # this directory is already an MCP server
         if p.name == "SKILL.md":
-            add(_skill(root, p), p)
+            add(_skill(root, p, unreadable), p)
             owned_dirs.add(p.parent)
             if p.parent != root:  # a SKILL.md at the top: the repository keeps its tools and docs
                 skill_dirs.add(p.parent)
@@ -513,7 +571,7 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
             mcp_dirs.add(p.parent)
     for p in files:  # a description counts only where the code did not already make the directory an MCP server
         deadline.check()
-        if p.name == "MCP.md" and p.parent not in mcp_dirs and (a := _mcp_listing(root, p)):
+        if p.name == "MCP.md" and p.parent not in mcp_dirs and (a := _mcp_listing(root, p, unreadable)):
             add(a, p)
             mcp_dirs.add(p.parent)
             listings.add(p)

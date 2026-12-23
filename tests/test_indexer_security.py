@@ -346,7 +346,7 @@ def test_yaml_alias_bomb_is_refused_quickly(repo):
     t0 = time.time()
     arts = {a.path: a for a in detect(repo)}
     assert time.time() - t0 < 5
-    assert arts["skills/bomb"].name == "bomb" and arts["skills/bomb"].summary.startswith("name: bomb")  # no frontmatter
+    assert arts["skills/bomb"].name == "bomb" and arts["skills/bomb"].summary == "The body."  # no frontmatter
     assert len(arts["skills/bomb"].body) < 2000
     assert arts["skills/deep"].name == "deep"
     assert arts["skills/alias"].name == "alias"  # aliases refused: the whole frontmatter is ignored

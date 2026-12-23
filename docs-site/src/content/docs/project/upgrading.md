@@ -2,6 +2,23 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.6.0 to 0.7.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.6.0.dump`.
+2. Check out the tag `v0.7.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Read `index.unreadable` in the sync log after the first cycle: `docker compose logs sync`. It names what people cannot
+   find, or find without its description, because a file cannot be read.
+   [Frontmatter that cannot be read](../../guides/production/#frontmatter-that-cannot-be-read) says how to repair it.
+4. If you have your own portal repository, compare `connect/claude-code.md` and `faq/what-does-the-portal-store.md` in
+   `integrations/portal-starter` with your copies, and take over what they say about the Claude Code hook.
+
+Installed hooks and the tables of the database stay the same. The first sync reads every repository again, once. Search keeps
+answering meanwhile.
+
+The search in the portal can now find nothing. It uses the same limit as `find_existing`, `COMMONBOOK_FIND_MIN_SIM`. To show
+a list for every question, as before, set it to `0`. That also removes the limit from `find_existing`.
+
 ## From 0.5.1 to 0.6.0
 
 1. Back up the database. For example:

@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.0 (2026-12-24)
+
+Upgrade note: the first sync reads every repository again, once. Search keeps answering meanwhile. Installed hooks need no
+change, and neither does the database. If you have your own portal repository, two starter pages have a better text about
+privacy. See `docs-site/src/content/docs/project/upgrading.md`.
+
+- The sync log names every skill and MCP server whose frontmatter cannot be read, with the path and the line, in
+  `index.unreadable`. An MCP server with a colon in an unquoted description used to stay out of the search without a word.
+- The sync log also says why a folder in `skills/` or `mcps/` of the shared repository is not in the index, and what to
+  rename or move.
+- A skill with frontmatter that cannot be read no longer shows that frontmatter as its summary.
+- API: each item in `GET /admin/api/shared` has `indexed`: `true`, `false`, or `null` when the database cannot be read.
+
+### Admin page
+
+- A proposal no longer says "No findings". The page says which patterns the automatic checks look for, and that nobody
+  checked what the proposal does.
+- A proposal names its scripts, its files marked as executable, and what an MCP server connects to or starts. The question
+  before you approve repeats this.
+- A new version of an MCP server that keeps a `server.json` that breaks a rule can no longer be approved. The page says
+  which rule. A version that repairs or removes the file can be approved.
+- Files are shown in full height, with their number of lines.
+- A shared item that is not in the index has a warning.
+- The advice of the AI review is no longer green, and the page says that the AI can be wrong.
+
+### Portal
+
+- The search shows only items that are close enough to the question, by the same limit as `find_existing`
+  (`COMMONBOOK_FIND_MIN_SIM`), and says so when it finds nothing. It used to call its first result the best match, whatever
+  you typed. A name with a typing error is still found, with "Did you mean this?".
+- A page past the last one shows the last page.
+- The page of a shared skill or MCP server has a sentence to copy to your assistant, which then fetches it.
+- After you confirm a guideline, the button to the next one is readable and "Confirmed" stays out of its circle.
+- The starter pages about privacy and Claude Code say what the hook and the weekly skills scan send, how long the server
+  keeps it, and that secrets in a question are not filtered out.
+
 ## 0.6.0 (2026-12-23)
 
 Upgrade note: the first sync removes everything from the index that no administrator approved. To keep it, put

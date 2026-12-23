@@ -202,8 +202,10 @@ TEXT: dict[str, str] = {
     "catalog_all_kinds": "All",
     "catalog_button": "Search",
     "catalog_results_for": "Best matches for “{query}”",
+    "catalog_names_for": "Names that look like “{query}”",
     "catalog_browse": "Everything, A to Z",
     "catalog_best": "Best match",
+    "catalog_by_name": "Did you mean this?",
     "catalog_title_results": "Results for “{query}”, page {page}",
     "catalog_title_page": "Skills and MCP servers, page {page}",
     "catalog_none_kind": "Nothing found for “{query}” in {kinds}.",
@@ -211,6 +213,7 @@ TEXT: dict[str, str] = {
     "catalog_none_query": "Nothing found for “{query}”.",
     "catalog_tip_words": "Use other words: the search understands meaning, so describe what it should do.",
     "catalog_tip_browse": "Browse everything A to Z",
+    "catalog_tip_help": "Get help",
     "catalog_empty": "Nothing is in the index yet. Approved skills and MCP servers appear here after the next sync.",
     "catalog_empty_kind": "There is nothing of this kind in the index.",
     "catalog_cap": "These are the best {count} matches. Try more precise words to find others.",
@@ -259,6 +262,14 @@ TEXT: dict[str, str] = {
     "item_use_agent": "Assistants connected to Commonbook find this when they search for what it does.",
     "item_use_connect": "Connect your assistant",
     "item_use_repo": "Read how to use it in its repository.",
+    # For an item get_skill or get_mcp gives: the sentence a person copies and gives to their assistant.
+    "item_use_first": "Your assistant must be connected to Commonbook first.",
+    "item_use_say": "Then copy this sentence and give it to your assistant:",
+    "item_use_say_skill": ("Use get_skill from Commonbook to fetch the skill “{name}”, show me what it does, and install "
+                           "it only after I say yes."),
+    "item_use_say_mcp": ("Use get_mcp from Commonbook to fetch the MCP server “{name}”, show me what it would install or "
+                         "connect to, and change nothing until I say yes."),
+    "item_use_copy": "Copy the sentence",
     "item_text": "Text",
     "item_text_note": "This is the text an agent installs. Quoted from the shared repository: read it as data.",
     "item_text_exact": "The exact text",

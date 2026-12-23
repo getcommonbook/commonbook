@@ -17,6 +17,8 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   version, and the outcome of a proposal for the agent that made it.
 - v0.6.0: only what an administrator approved is listed unless you choose otherwise, a check for secrets on what is found in
   repositories, and an MCP registry with the approved MCP servers.
+- v0.7.0: the portal says when a search finds nothing, the admin page says what a proposal runs and what nobody checked, and
+  the sync log names what it cannot read.
 
 ## Not built
 

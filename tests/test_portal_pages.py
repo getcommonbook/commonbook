@@ -9,7 +9,9 @@ With COMMONBOOK_PORTAL_RENDER_DIR set, every page checked here is also written t
 at (the design gallery is built from it). Nothing is written otherwise."""
 from __future__ import annotations
 
+import base64
 import csv
+import functools
 import io
 import os
 import re
@@ -22,6 +24,7 @@ import pytest
 from test_oidc import ADMIN, ALICE, PUBLIC, USER, FakeIdP
 from test_portal import (BOB, CONFIRM_BUTTON, STARTER, FakeStore, _checked, _client, _content, _hit, _member,
                          _portal_sign_in)
+from test_share import MCP, SKILL, FakeGitea
 
 from commonbook.mcp import oidc
 from commonbook.portal import app as portal_app
@@ -325,6 +328,23 @@ def _version(page: str) -> str:
     return found.group(1)
 
 
+def test_a_shared_item_with_a_sentence_to_copy_meets_the_checklist(tmp_path, idp):
+    gitea = FakeGitea()
+    try:
+        items = []
+        for kind, path, name, text in (("skill", "skills/water-garden/SKILL.md", "Water Garden", SKILL),
+                                       ("mcp", "mcps/ticket-search/MCP.md", "Ticket Search", MCP)):
+            gitea.files[("main", path)] = base64.b64encode(text.encode()).decode()
+            items.append(_hit(name, kind=kind, repo=gitea.target.key, path=path.rpartition("/")[0]))
+        with _member(_content(tmp_path / "c"), idp, store=FakeStore(artifacts=items), share_target=gitea.target) as client:
+            for item in items:
+                r = client.get(portal_app.ITEM_PATH, params={k: item[k] for k in ("repo", "kind", "path")})
+                tree = audit(f"member-item-shared-{item['kind']}", r)
+                assert len([n for n in tree.all("p") if "say" in n.classes() and n.attrs.get("data-copy")]) == 1
+    finally:
+        gitea.close()
+
+
 class DownStore(FakeStore):
     """People and sessions still work; the index and the confirmations do not."""
 
@@ -350,6 +370,10 @@ def test_error_and_empty_states_meet_the_checklist(tmp_path, idp, monkeypatch):
         for name, params in (("catalog-empty", {}), ("catalog-nothing", {"q": "pdf"})):
             audit(f"member-{name}", client.get(portal_app.CATALOG_PATH, params=params), query=params.get("q", ""))
         audit("member-news-empty", client.get(portal_app.NEWS_PATH, params={"show": "index"}))
+    with _member(folder, idp, store=FakeStore(hits=[_hit("incident-report", sim=0.1)])) as client:
+        for name, params in (("catalog-none", {"q": "zzzz"}), ("catalog-none-kind", {"q": "zzzz", "kind": "skill"}),
+                             ("catalog-by-name", {"q": "incidnet"})):
+            audit(f"member-{name}", client.get(portal_app.CATALOG_PATH, params=params), query=params["q"])
     empty = tmp_path / "empty"
     (empty / "guidelines").mkdir(parents=True)
     with _member(empty, idp, store=FakeStore()) as client:  # a portal repository with no files yet
@@ -589,6 +613,117 @@ def test_every_colour_pair_meets_its_contrast_in_both_themes_and_with_more_contr
             for pair in PAIRS:
                 ratio = contrast(colours[pair.fg], colours[pair.bg])
                 assert ratio >= pair.minimum, (theme, more, pair, round(ratio, 2))
+
+
+# ---------- the colours a text really gets, from the stylesheet ----------
+_COMPOUND = re.compile(r"(?P<tag>[a-z][a-z0-9]*|\*)?(?P<rest>(?:[.#][\w-]+|:not\([.#]?[\w-]+\)|:hover)*)")
+
+
+def _fits(node: Node, compound: str, hover: bool) -> bool | None:
+    """Whether one compound selector matches; None for a selector this small matcher does not read."""
+    found = _COMPOUND.fullmatch(compound)
+    if found is None:
+        return None
+    if found["tag"] not in (None, "*", node.tag):
+        return False
+    for part in re.findall(r"[.#][\w-]+|:not\([^)]*\)|:hover", re.sub(r":not\(([^)]*)\)", "", found["rest"])):
+        if part == ":hover":
+            if not hover:
+                return False
+        elif part[1:] not in (node.classes() if part[0] == "." else {node.attrs.get("id")}):
+            return False
+    return not any(_fits(node, inner, hover) for inner in re.findall(r":not\(([^)]*)\)", found["rest"]))
+
+
+def _matches(node: Node, selector: str, hover: bool) -> bool | None:
+    """A selector of compounds with a space or > between them, read from the right."""
+    parts = re.sub(r"\s*>\s*", " > ", selector).split()
+    fits = _fits(node, parts.pop(), hover)
+    if not fits:
+        return fits
+    while parts:
+        child = parts[-1] == ">"
+        if child:
+            parts.pop()
+        wanted = parts.pop()
+        above = [node.parent] if child else list(node.ancestors())
+        found = next((n for n in above if n is not None and _fits(n, wanted, False)), None)
+        if found is None:
+            return False
+        node = found
+    return True
+
+
+def _specificity(selector: str) -> tuple[int, int, int]:
+    plain = re.sub(r":not\(([^)]*)\)", r"\1", selector)
+    return (plain.count("#"), len(re.findall(r"\.[\w-]|:hover", plain)), len(re.findall(r"(?:^|[\s>])[a-z]", plain)))
+
+
+@functools.cache
+def _style_rules() -> list[tuple[str, dict[str, str]]]:
+    """(selector, declarations) of every rule outside an @ block, in order."""
+    css, flat, depth, at = STYLE, [], 0, 0
+    for found in re.finditer(r"@[a-z-]+[^{;]*\{", css):  # leave the @ blocks out
+        if found.start() < at:
+            continue
+        flat.append(css[at:found.start()])
+        depth, at = 1, found.end()
+        while depth:
+            depth += {"{": 1, "}": -1}.get(css[at], 0)
+            at += 1
+    flat.append(css[at:])
+    rules = []
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", "".join(flat)):
+        declared = dict(d.split(":", 1) for d in body.split(";") if ":" in d)
+        rules += [(s.strip(), {k.strip(): v.strip() for k, v in declared.items()})
+                  for s in re.split(r",(?![^(]*\))", selectors)]
+    return rules
+
+
+def _token(node: Node, prop: str, hover: bool) -> str | None:
+    """The colour token the stylesheet gives `node` itself for `prop` ("color" or "background")."""
+    best: tuple | None = None
+    for i, (selector, declared) in enumerate(_style_rules()):
+        if prop in declared and _matches(node, selector, hover):
+            best = max(best or (), (_specificity(selector), i, declared[prop]))
+    found = re.fullmatch(r"var\(--([\w-]+)\)", best[2]) if best else None
+    return found.group(1) if found else None
+
+
+def _shown(node: Node, prop: str, hover: bool) -> str:
+    """The same, from the nearest element that has one."""
+    for n in (node, *node.ancestors()):
+        token = _token(n, prop, hover and n is node)
+        if token is not None:
+            return token
+    raise AssertionError((node.tag, node.attrs, prop))
+
+
+def test_both_confirmation_blocks_are_readable_and_keep_their_text_out_of_the_circle(tmp_path, idp):
+    with _member(_content(tmp_path / "c"), idp, store=_store()) as client:
+        pages = []
+        for gid in ("working-with-ai", "data-and-secrets"):  # one more to confirm, then all of them confirmed
+            page = client.get(portal_app.GUIDELINE_PATH, params={"id": gid}).text
+            pages.append(client.post(portal_app.CONFIRM_PATH, data={"id": gid, "version": _version(page)}, headers=FORM))
+    buttons = []
+    for r in pages:
+        blocks = [n for n in Tree(r.text).all() if "confirmed" in n.classes()]
+        assert [n.attrs.get("role") for n in blocks] == ["status", None]
+        for block in blocks:
+            circle, words = [n for n in block.children if isinstance(n, Node)][:2]
+            assert "big" in circle.classes() and circle.text().strip() == "" and circle.children  # only the icon
+            assert "onfirmed" in words.text() and "big" not in words.classes()
+            for node in block.walk():
+                if not any(isinstance(c, str) and c.strip() for c in node.children):
+                    continue
+                for hover in (False, True):
+                    fg, bg = _shown(node, "color", hover), _shown(node, "background", hover)
+                    for colours in (resolved(theme, more) for theme in (0, 1) for more in (False, True)):
+                        ratio = contrast(colours[fg], colours[bg])
+                        assert ratio >= 4.5, (node.text(), fg, bg, hover, round(ratio, 2))
+                if "btn" in node.classes():
+                    buttons.append((_shown(node, "color", False), _shown(node, "background", False)))
+    assert buttons == [("on-accent", "accent"), ("accent", "surface")]
 
 
 def test_the_stylesheet_uses_logical_properties_and_moves_only_when_allowed():  # A14, A15

@@ -1,6 +1,6 @@
 [project]
 name = "commonbook"
-version = "0.6.0"
+version = "0.7.0"
 description = "Search before you build: let Claude agents find the skills and MCP servers your organisation already has."
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.14,<3.15"  # one Python for the whole project and its images; 3.15 once onnxruntime and py-rust-stemmers ship cp315 wheels

@@ -50,6 +50,8 @@ RETENTION_DEFAULT = 30  # days; 0 keeps every search
 
 # Postgres refuses NUL in text, and no other C0 control belongs in a stored field either (tab and newline do).
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+NAMES_MAX = 100_000  # names() gives at most this many
+NAME_CHARS_MAX = 120  # and none that is longer
 INTENT_CHARS = 1000  # find_existing and report_outcome accept at most this many; /hint cuts to fewer
 
 
@@ -1257,6 +1259,11 @@ class Store:
                           " AND path = %(path)s", {"repo": repo, "kind": kind, "path": path})
         return rows[0] if rows else None
 
+    def items_of(self, repo: str) -> set[tuple[str, str]]:
+        """(kind, path) of everything indexed of one repository, by its key in lower case."""
+        with self.pool.connection() as c:
+            return set(c.execute("SELECT kind, path FROM artifacts WHERE lower(repo) = %s", (repo,)).fetchall())
+
     def news(self, days: int = 30, limit: int = 50) -> list[dict]:
         """Artifacts that are new (first loaded) or updated (their content changed) in the last `days` days, newest
         first: each row has `event` ("new" or "updated") and `at`. Only artifacts still in the index; the first load
@@ -1334,6 +1341,16 @@ class Store:
             d["sim"] = None
             out.append(d)
         return out
+
+    def names(self, kinds: list[str] | None = None) -> list[str]:
+        """The different names in the index, in lower case as search() compares them, so that results.names_like can
+        compare them with what somebody typed. At most NAMES_MAX, and none longer than NAME_CHARS_MAX."""
+        kind_where = "AND kind = ANY(%(kinds)s)" if kinds else ""
+        with self.pool.connection() as c:
+            rows = c.execute(f"""SELECT DISTINCT lower(btrim(name)) FROM artifacts
+                                 WHERE length(name) <= %(chars)s {kind_where} ORDER BY 1 LIMIT %(most)s""",
+                             {"kinds": kinds, "chars": NAME_CHARS_MAX, "most": NAMES_MAX}).fetchall()
+        return [r[0] for r in rows]
 
     def search(self, q: str, k: int = 5, kinds: list[str] | None = None, min_sim: float = 0.0,
                names: Sequence[str] = (), aside: Sequence[str] = ()) -> list[dict]:

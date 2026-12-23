@@ -132,6 +132,9 @@ SHARED_SCRIPT: str = r"""
       }
       var now = body.shared.filter(validShared), gone = body.withdrawn.filter(validShared);
       show(now.length ? null : make("p", "none", "Nothing is shared yet."));
+      if (now.some(function (item) { return item.indexed === null; })) {
+        shared.list.appendChild(make("p", "hint", "Commonbook could not check now whether all of these are in the index."));
+      }
       now.forEach(function (item) { shared.list.appendChild(renderShared(item, false)); });
       if (gone.length) {
         shared.list.appendChild(make("h3", "", "Withdrawn"));
@@ -151,6 +154,10 @@ SHARED_SCRIPT: str = r"""
       var when = make("span", "hint", "withdrawn ");
       when.appendChild(timeNode(item.at, "on an unknown date"));
       facts.appendChild(when);
+    } else if (item.indexed === false) {  // null is said once above the list; without the field it is not known
+      facts.appendChild(make("span", "chip sun", "Not in the index"));
+      facts.appendChild(make("span", "", "People and agents cannot find it. After a recent approval it appears with the " +
+        "next sync. Otherwise the sync log says why."));
     }
     summary.appendChild(facts);
     box.appendChild(summary);
@@ -376,12 +383,15 @@ main:focus{outline:none}
 .proposal h4{font-size:var(--t-m);font-family:var(--sans);margin-block:var(--s4) var(--s2)}
 .proposal .summary{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:baseline;margin-block:var(--s2) var(--s3)}
 .proposal .summary .hint{margin:0;line-height:1.4}
-.proposal pre.raw{max-block-size:22rem;margin:0}
+.proposal pre.raw{margin:0}  /* in full: no text above Approve is hidden in a box that scrolls */
+.proposal .filehead{display:flex;flex-wrap:wrap;gap:0 var(--s2);align-items:baseline;margin-block:var(--s4) var(--s2)}
+.proposal .filehead h4{margin:0}
+.proposal .lines{color:var(--ink-2);font-size:var(--t-s);white-space:nowrap}
+.proposal .musts{margin-block:0 var(--s3);font-weight:600;overflow-wrap:anywhere}
 .proposal details.file{margin-block-start:var(--s4)}
 .proposal details.file>summary{cursor:pointer;margin-block-end:var(--s2)}
-.proposal details.file>summary h4{display:inline;margin:0;font-family:var(--mono)}
+.proposal details.file>summary h4{display:inline;margin:0;font-family:var(--mono);overflow-wrap:anywhere}
 .proposal details.file>summary .chip{margin-inline-start:var(--s2)}
-.proposal pre.diff{max-block-size:none}
 .proposal .update{margin-block:var(--s4) 0}
 .proposal .diff span{display:block}
 .proposal .diff .add{font-weight:700;border-inline-start:3px solid currentColor;padding-inline-start:var(--s2)}
@@ -834,9 +844,10 @@ dialog .actions{margin-block-start:var(--s5)}
   }
 
   // ----- proposals -----
-  function renderReview(card, review, waiting) {
+  // On a waiting proposal `running` is true or false; the list of handled ones leaves it out.
+  function renderReview(card, review, running) {
     card.appendChild(make("h4", "", "AI review"));
-    if (waiting && !review) { return; }
+    if (running && !review) { return; }
     if (!review || typeof review !== "object") {
       card.appendChild(make("p", "none", "No AI review"));
       return;
@@ -845,6 +856,9 @@ dialog .actions{margin-block-start:var(--s5)}
     line.appendChild(document.createTextNode("Verdict: "));
     line.appendChild(make("strong", "", String(review.verdict)));
     card.appendChild(line);
+    if (running !== undefined) {
+      card.appendChild(make("p", "hint", "This is the opinion of an AI model. It can be wrong, so read every file yourself."));
+    }
     if (review.summary) { card.appendChild(make("p", "", review.summary)); }
     var points = stringList(review.points);
     if (points.length) {
@@ -855,6 +869,7 @@ dialog .actions{margin-block-start:var(--s5)}
   }
 
   // "Skill · proposed 18 Dec 2026, 10:00 UTC (id 7) · AI review: doubt · 2 findings", so the queue scans.
+  // Nothing in it has the colour of success: neither the AI nor the automatic checks can say that a proposal is safe.
   function summaryLine(proposal, isMcp) {
     var line = make("p", "summary");
     line.appendChild(make("span", "chip", isMcp ? "MCP server" : "Skill"));
@@ -868,12 +883,70 @@ dialog .actions{margin-block-start:var(--s5)}
     var ai = proposal.review_state ? proposal.review_state.state : "";
     line.appendChild(ai === "running" ? make("span", "chip line", "AI is reading") :
       ai === "failed" && !verdict ? make("span", "chip sun", "AI review failed") :
-      make("span", verdict === "ok" ? "chip ok" : verdict ? "chip sun" : "chip line",
+      make("span", verdict && verdict !== "ok" ? "chip sun" : "chip line",
         verdict ? "AI review: " + verdict : "No AI review"));
     var findings = stringList(proposal.checks).length;
     line.appendChild(make("span", findings ? "chip sun" : "chip line",
-      findings === 1 ? "1 finding" : findings ? findings + " findings" : "No findings"));
+      findings === 1 ? "1 finding" : findings ? findings + " findings" :
+        "Checked only for private details and secrets: none found"));
     return line;
+  }
+
+  // The automatic checks: patterns for private details and secrets in every text and path, and whether the index can use
+  // the text (share.py: findings, _unusable). With and without findings it says what they did not look at.
+  function renderChecks(card, proposal) {
+    addList(card, "Automatic checks", stringList(proposal.checks),
+      "No private details or secrets found in the text and file names shown here.", "h4");
+    card.appendChild(make("p", "hint", "These checks look for known patterns only, such as keys, passwords, e-mail addresses, " +
+      "private IP addresses and home folders. What this " + sharedLabel(proposal) + " does was not checked."));
+  }
+
+  // ----- the facts a reviewer must not miss (share.py, _facts): what is there, never whether it is good or bad -----
+  function amount(items, one, many) { return items.length + " " + (items.length === 1 ? one : many); }
+
+  // Each fact as {line, for the top of the card; says, for the sentence in the dialog; has: whether that goes after "has"}.
+  function factsOf(proposal) {
+    var facts = proposal.facts || {}, scripts = stringList(facts.scripts), marked = stringList(facts.executable);
+    var fresh = proposal.update ? "new or changed " : "", found = [], count;
+    if (scripts.length) {
+      count = amount(scripts, fresh + "script", fresh + "scripts");
+      found.push({ line: count + ": " + scripts.join(", "), says: count, has: true });
+    }
+    if (marked.length) {
+      count = amount(marked, fresh + "file", fresh + "files") + " marked as executable";
+      found.push({ line: count + ": " + marked.join(", "), says: count, has: true });
+    }
+    stringList(facts.connects).forEach(function (line) {
+      found.push({ line: line, says: line.charAt(0).toLowerCase() + line.slice(1) });
+    });
+    if (proposal.kind === "mcp" && Array.isArray(proposal.connection) && !proposal.connection.length) {
+      found.push({ line: "The server.json breaks a rule, so what it connects to or starts is not shown",
+        says: "a server.json that breaks a rule, so what it connects to or starts is not shown", has: true });
+    }
+    if (proposal.kind === "mcp" && proposal.connection === null) {
+      found.push({ line: "No server.json: only the text of MCP.md can say what it connects to or starts",
+        says: "no server.json, so only the text of MCP.md can say what it connects to or starts", has: true });
+    }
+    return found;
+  }
+
+  function renderFacts(card, proposal) {
+    var facts = factsOf(proposal);
+    if (!facts.length) { return; }
+    var list = make("ul", "musts");
+    list.setAttribute("aria-label", "What to know before you decide");
+    facts.forEach(function (fact) { list.appendChild(make("li", "", fact.line)); });
+    card.appendChild(list);
+  }
+
+  function factsSentence(proposal) {
+    var facts = factsOf(proposal), does = [];
+    var has = facts.filter(function (fact) { return fact.has; }).map(function (fact) { return fact.says; });
+    if (has.length) { does.push("has " + has.join(" and ")); }
+    facts.forEach(function (fact) { if (!fact.has) { does.push(fact.says); } });
+    if (!does.length) { return ""; }
+    return " This " + (proposal.update ? "new version of the " : "") + sharedLabel(proposal) + " " +
+      (does.length > 1 ? does.slice(0, -1).join(", ") + " and " : "") + does[does.length - 1] + ".";
   }
 
   // ----- a new version of a shared skill, as differences -----
@@ -948,12 +1021,23 @@ dialog .actions{margin-block-start:var(--s5)}
     return file ? file.text : null;
   }
 
-  function fileBox(path, open, chip) {
+  // "12 lines", beside the name of a file. A line break at the end starts no new line.
+  function lineCount(text) {
+    var lines = text === "" ? 0 : text.split("\n").length - (text.slice(-1) === "\n" ? 1 : 0);
+    return make("span", "lines", lines === 1 ? "1 line" : lines + " lines");
+  }
+
+  // `text` is what the lines are counted of; without it no number is shown.
+  function fileBox(path, open, chip, text) {
     var details = make("details", "file");
     details.open = open;
     var summary = make("summary", "");
     summary.appendChild(make("h4", "", path));
     if (chip) { summary.appendChild(make("span", chip === "removed" ? "chip sun" : "chip", chip)); }
+    if (typeof text === "string") {
+      summary.appendChild(document.createTextNode(" "));
+      summary.appendChild(lineCount(text));
+    }
     details.appendChild(summary);
     return details;
   }
@@ -964,8 +1048,8 @@ dialog .actions{margin-block-start:var(--s5)}
     card.appendChild(make("p", "hint update", "This replaces the shared " + sharedLabel(proposal) +
       " of this name. Lines with + are new, lines with - go away."));
     proposal.update.changes.forEach(function (change, i) {
-      var details = fileBox(change.path, true, change.change);
       var after = change.change === "removed" ? "" : newText(proposal, change.path);
+      var details = fileBox(change.path, true, change.change, change.change === "removed" ? change.old : after);
       if (change.old === null && change.change !== "added") {
         details.appendChild(make("p", "hint", "The current version of this file is not text that can be shown here."));
       }
@@ -976,7 +1060,7 @@ dialog .actions{margin-block-start:var(--s5)}
       details.appendChild(pre);
       card.appendChild(details);
     });
-    var whole = fileBox(file + ", whole new text", false);
+    var whole = fileBox(file + ", whole new text", false, "", proposal.skill_md);
     var text = make("pre", "raw", proposal.skill_md);
     text.id = id + "-text";
     text.tabIndex = 0;
@@ -1100,7 +1184,10 @@ dialog .actions{margin-block-start:var(--s5)}
 
   function renderFiles(card, proposal, name) {
     var file = mainFile(proposal);
-    card.appendChild(make("h4", "", file));
+    var head = make("div", "filehead");
+    head.appendChild(make("h4", "", file));
+    head.appendChild(lineCount(proposal.skill_md));
+    card.appendChild(head);
     var pre = make("pre", "raw", proposal.skill_md);
     pre.id = "proposal-" + String(proposal.id) + "-text";
     pre.tabIndex = 0;
@@ -1108,7 +1195,7 @@ dialog .actions{margin-block-start:var(--s5)}
     card.appendChild(pre);
     // The other files of the skill folder: approving merges them too, so each is shown, open, under its path.
     (proposal.files || []).forEach(function (extra, i) {
-      var details = fileBox(extra.path, true);
+      var details = fileBox(extra.path, true, "", extra.text);
       var text = make("pre", "raw", extra.text);
       text.id = "proposal-" + String(proposal.id) + "-file-" + String(i);
       text.tabIndex = 0;
@@ -1151,7 +1238,8 @@ dialog .actions{margin-block-start:var(--s5)}
     var isMcp = proposal.kind === "mcp";
     if (proposal.unreadable === true) { return renderUnreadable(card, proposal, name, isMcp); }
     card.appendChild(summaryLine(proposal, isMcp));
-    addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
+    renderFacts(card, proposal);
+    renderChecks(card, proposal);
     card.appendChild(reviewBox(proposal, name, card));
     card.appendChild(make("h4", "", "In the index after approval"));
     var preview = make("div", "preview");
@@ -1171,7 +1259,8 @@ dialog .actions{margin-block-start:var(--s5)}
       askConfirm(approve, "Approve " + name + "?", (proposal.update ?
         "You approve the changes shown on this page; they replace the shared " + sharedLabel(proposal) + " (commit " :
         "You approve the text shown on this page (commit ") +
-        sha.slice(0, 12) + "). If it changed since, the server refuses. Agents can find it after the next index run.",
+        sha.slice(0, 12) + ")." + factsSentence(proposal) + " If the proposal changed since, the server refuses. Agents can " +
+        "find it after the next index run.",
         "Yes, approve", false, function () { perform(approve, buttons, proposal, name, card, "approve"); });
     });
     reject.addEventListener("click", function () {
@@ -1409,6 +1498,12 @@ dialog .actions{margin-block-start:var(--s5)}
       });
   }
 
+  function validFacts(facts) {
+    return !!facts && typeof facts === "object" && ["scripts", "executable", "connects"].every(function (key) {
+      return Array.isArray(facts[key]);
+    });
+  }
+
   // A proposal this page can show in full; one with a malformed file list is left out, never shown in part.
   function validProposal(item) {
     if (!item || typeof item !== "object" || item.id === undefined || item.id === null ||
@@ -1416,6 +1511,7 @@ dialog .actions{margin-block-start:var(--s5)}
     return item.unreadable === true || typeof item.skill_md === "string" &&
       (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile))) &&
       (item.connection === undefined || item.connection === null || Array.isArray(item.connection)) &&
+      (item.facts === undefined || validFacts(item.facts)) &&
       (item.update === undefined || item.update === null || validUpdate(item));
   }
 

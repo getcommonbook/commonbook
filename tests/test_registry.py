@@ -5,6 +5,7 @@ registry-openapi.yaml is the API of the official registry, unchanged (MIT Licens
 docs/reference/api/openapi.yaml at commit 4fff315d."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import re
@@ -480,6 +481,14 @@ def test_a_server_json_is_one_commit_with_the_mcp_md_and_shown_before_approval(g
     assert share.shared_mcp(gitea.target, "Ticket Search")[:2] == (MCP, server_json.write(REMOTE))
 
 
+def test_the_facts_say_where_a_server_connects_to_and_which_package_it_starts(gitea):
+    _propose(gitea, {**REMOTE, "packages": PACKAGE["packages"]})
+    facts = share.proposals(gitea.target)[0]["facts"]
+    assert facts == {"scripts": [], "executable": [], "connects": [
+        "Connects to https://tickets.example.com/mcp (streamable-http)",
+        "Installs and runs the npm package @example/notes-mcp, version 2.1.0 on the user's machine (stdio)"]}
+
+
 def test_without_a_server_json_everything_works_as_it_did(gitea):
     made = _propose(gitea, None)
     listed = share.proposals(gitea.target)[0]
@@ -564,6 +573,69 @@ def test_a_new_text_keeps_the_connection_that_did_not_change(gitea):
     made = _propose(gitea, update=share.shared_mcp(gitea.target, "ticket-search")[2], text=MCP + "\nMore.\n")
     listed = share.proposals(gitea.target)[0]
     assert made["update"].same == ["server.json"] and listed["connection"] == server_json.summary(REMOTE)
+
+
+def _shared_with_a_bad_server_json(gitea) -> tuple[str, int]:
+    """A shared MCP server whose server.json breaks a rule (pushed on the forge), and a waiting new version of it that
+    changes only the MCP.md. Returns the version that is shared and the id of the proposal."""
+    _share(gitea)
+    _put(gitea, "main", f"{FOLDER}/server.json", server_json.write(_with("remotes.0.headers.0.value", SECRET)).encode())
+    _, server, version = share.shared_mcp(gitea.target, "ticket-search")
+    assert server == ""
+    made = _propose(gitea, _with("version", "1.0.1"), update=version, text=MCP + "\nMore.\n")
+    branch = gitea.pulls[made["id"]]["head"]["ref"]
+    _put(gitea, branch, f"{FOLDER}/server.json", base64.b64decode(gitea.files[("main", f"{FOLDER}/server.json")]))
+    return version, made["id"]
+
+
+def test_a_new_version_that_leaves_a_bad_server_json_as_it_is_says_so_and_is_not_approved(gitea):
+    _, number = _shared_with_a_bad_server_json(gitea)
+    listed = share.proposals(gitea.target)[0]
+    assert listed["update"]["same"] == ["server.json"] and listed["files"] == []
+    assert listed["connection"] == [] and listed["facts"]["connects"] == []
+    assert len(listed["checks"]) == 1 and "holds a value" in listed["checks"][0] and SECRET not in listed["checks"][0]
+    assert "this new version does not change it" in listed["checks"][0]
+    with pytest.raises(share.ShareError, match="holds a value.*Reject this proposal") as e:
+        _approve(gitea, number)
+    assert e.value.status == 409 and gitea.pulls[number]["merged"] is False
+
+
+@pytest.mark.parametrize("content", [b"\xff\xfe", b"x" * (share.ANSWER_MAX + 1)], ids=["not text", "too big"])
+def test_a_shared_server_json_that_cannot_be_read_does_not_hide_the_proposal(gitea, content):
+    _, number = _shared_with_a_bad_server_json(gitea)
+    for ref in ("main", gitea.pulls[number]["head"]["ref"]):
+        _put(gitea, ref, f"{FOLDER}/server.json", content)
+    gitea.snapshots[gitea.bases[gitea.pulls[number]["head"]["ref"]]][f"{FOLDER}/server.json"] = (
+        base64.b64encode(content).decode(), "file")
+    listed = share.proposals(gitea.target)[0]
+    assert listed["connection"] == [] and "server.json" in listed["checks"][0]
+    with pytest.raises(share.ShareError, match="Reject this proposal"):
+        _approve(gitea, number)
+
+
+@pytest.mark.parametrize("server", [_with("version", "1.0.1"), None], ids=["repaired", "removed"])
+def test_a_bad_shared_server_json_can_be_repaired_or_removed_with_a_new_version(gitea, server):
+    version, number = _shared_with_a_bad_server_json(gitea)
+    share.reject(gitea.target, number)
+    made = _propose(gitea, server, update=version)
+    assert share.proposals(gitea.target)[0]["checks"] == []
+    _approve(gitea, made["id"])
+    assert share.shared_mcp(gitea.target, "ticket-search")[1] == (server_json.write(server) if server else None)
+
+
+def test_a_shared_mcp_server_with_a_bad_server_json_can_be_withdrawn(gitea):
+    version, _ = _shared_with_a_bad_server_json(gitea)
+    share.withdraw(gitea.target, "mcp", "ticket-search", version)
+    assert not gitea._files_of("main")
+
+
+def test_the_checks_name_the_text_and_the_server_json_when_both_cannot_be_used(gitea):
+    made = _propose(gitea)
+    branch = gitea.pulls[made["id"]]["head"]["ref"]
+    _put(gitea, branch, f"{FOLDER}/MCP.md", b"no frontmatter\n")
+    _put(gitea, branch, f"{FOLDER}/server.json", b"[1]\n")
+    found = share.proposals(gitea.target)[0]["checks"][0]
+    assert "MCP.md must start with a frontmatter block" in found and "server.json" in found
 
 
 def test_an_earlier_version_with_the_server_name_of_another_is_not_put_back(gitea):

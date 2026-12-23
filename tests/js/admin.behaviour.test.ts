@@ -304,7 +304,7 @@ describe("proposals", () => {
     expect(card.querySelector(".summary")!.textContent).toContain("New version");
     const boxes = [...card.querySelectorAll("details.file")] as HTMLDetailsElement[];
     expect(boxes.map((x) => [x.open, x.querySelector("summary")!.textContent])).toEqual([
-      [true, "SKILL.mdchanged"], [true, "new.mdadded"], [true, "old.shremoved"], [false, "SKILL.md, whole new text"]]);
+      [true, "SKILL.mdchanged 4 lines"], [true, "new.mdadded 1 line"], [true, "old.shremoved 1 line"], [false, "SKILL.md, whole new text 4 lines"]]);
     const lines = (i: number) => [...boxes[i].querySelectorAll("pre.diff span")].map((x) => x.className + "|" + x.textContent);
     expect(lines(0)).toEqual(["same|  ---\n  name: disk-report\n  ---", "del|- Reports disk use.", "add|+ Reports disk use per folder."]);
     expect(lines(1)).toEqual(["add|+ <img src=x>\n+ "]);
@@ -373,7 +373,7 @@ describe("proposals", () => {
     await settle();
     const card = d.querySelector("article.proposal")!;
     expect([...card.querySelectorAll("details.file summary")].map((x) => x.textContent)).toEqual(
-      ["MCP.mdchanged", "server.jsonchanged", "MCP.md, whole new text"]);
+      ["MCP.mdchanged 4 lines", "server.jsonchanged 1 line", "MCP.md, whole new text 4 lines"]);
     expect(card.textContent).toContain("This replaces the shared MCP server of this name.");
     (card.querySelector(".actions button") as HTMLButtonElement).click();
     expect(d.querySelector("dialog")!.textContent).toContain("they replace the shared MCP server");
@@ -445,6 +445,78 @@ describe("proposals", () => {
     const cards = [...d.querySelectorAll("article.proposal")];
     expect(cards.length).toBe(1);
     expect(cards[0].querySelector("details")).toBeNull();
+  });
+
+  const FACTS = { scripts: ["scripts/<b>run</b>.sh", "check.py"], executable: ["check.py"], connects: [] };
+  const top = (card: Element) => [...card.querySelectorAll(".musts li")].map((x) => x.textContent);
+  const asked = (d: Document, card: Element) => {
+    (card.querySelector(".actions button") as HTMLButtonElement).click();
+    const text = d.querySelector("#confirm-text")!.textContent!;
+    (d.querySelector("#confirm-cancel") as HTMLButtonElement).click();
+    return text;
+  };
+
+  test("without findings the card says what was checked and that what it does was not", async () => {
+    const review = { verdict: "ok", summary: "Fine.", points: [] };
+    const { d } = listed({ ...PROPOSAL, checks: [], review }, { ...SERVER, id: 8, checks: [] }, { ...PROPOSAL, id: 9 });
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards[0].querySelector(".summary")!.textContent).toContain("Checked only for private details and secrets: none found");
+    expect(cards[0].textContent).toContain("No private details or secrets found in the text and file names shown here.");
+    expect(cards[0].textContent).toContain("What this skill does was not checked.");
+    expect(cards[1].textContent).toContain("What this MCP server does was not checked.");
+    expect(cards[2].textContent).toContain("What this skill does was not checked.");  // with findings too
+    expect(d.body.textContent).not.toContain("No findings");
+    expect(cards[0].querySelector(".chip.ok")).toBeNull();  // an "ok" of the AI is no verdict in green
+    expect(cards[0].textContent).toContain("It can be wrong, so read every file yourself.");
+  });
+
+  test("the top of the card names scripts and executable files, as text, and the dialog repeats it in one sentence", async () => {
+    const { d } = listed({ ...PROPOSAL, facts: FACTS }, { ...UPDATE, id: 8, facts: { ...FACTS, scripts: ["new.sh"], executable: [] } },
+      { ...PROPOSAL, id: 9, facts: { scripts: [], executable: [], connects: [] } }, { ...PROPOSAL, id: 10, facts: { scripts: "x" } });
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards.length).toBe(3);  // facts the page cannot read: the proposal is not shown in part
+    expect(top(cards[0])).toEqual(["2 scripts: scripts/<b>run</b>.sh, check.py", "1 file marked as executable: check.py"]);
+    expect(cards[0].querySelector("b")).toBeNull();
+    expect(cards[0].querySelector(".musts")!.compareDocumentPosition(cards[0].querySelector("h4")!) & 4).toBe(4);
+    expect(cards[0].querySelector(".musts .chip")).toBeNull();
+    expect(asked(d, cards[0])).toContain("This skill has 2 scripts and 1 file marked as executable. If the proposal changed");
+    expect(top(cards[1])).toEqual(["1 new or changed script: new.sh"]);
+    expect(asked(d, cards[1])).toContain("This new version of the skill has 1 new or changed script.");
+    expect(cards[2].querySelector(".musts")).toBeNull();
+    expect(asked(d, cards[2])).not.toContain("This skill");
+  });
+
+  test("the top of the card says where an MCP server connects to and what it starts, or that only its text can say", async () => {
+    const connects = ["Connects to https://tickets.example.com/mcp (streamable-http)", "Installs and runs the npm package @acme/tickets on the user's machine (stdio)"];
+    const facts = { scripts: [], executable: [], connects };
+    const none = { ...facts, connects: [] };
+    const rule = "server.json: remotes.0 breaks a rule; this new version does not change it";
+    const { d } = listed({ ...SERVER, facts }, { ...SERVER, id: 8, files: [], connection: null, facts: none },
+      { ...SERVER, id: 9, connection: [], checks: [rule], facts: none });
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(top(cards[0])).toEqual(connects);
+    expect(asked(d, cards[0])).toContain("This MCP server connects to https://tickets.example.com/mcp (streamable-http) and " +
+      "installs and runs the npm package @acme/tickets on the user's machine (stdio).");
+    expect(top(cards[1])).toEqual(["No server.json: only the text of MCP.md can say what it connects to or starts"]);
+    expect(asked(d, cards[1])).toContain("This MCP server has no server.json");
+    expect(top(cards[2])).toEqual(["The server.json breaks a rule, so what it connects to or starts is not shown"]);
+    expect(asked(d, cards[2])).toContain("This MCP server has a server.json that breaks a rule, so what it connects to or starts is not shown.");
+    expect(cards[2].textContent).toContain(rule);
+    expect(cards[2].querySelector(".summary")!.textContent).not.toContain("none found");
+  });
+
+  test("each file shows its number of lines beside its name", async () => {
+    const files = [{ path: "a.md", text: "one\ntwo\n" }, { path: "b.md", text: "one" }, { path: "c.md", text: "" }, { path: "d.md", text: "one\n\n" }];
+    const unread = { ...UPDATE, id: 8, update: { same: [], changes: [{ path: "old.bin", change: "removed", old: null }] } };
+    const { d } = listed({ ...PROPOSAL, files }, unread);
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect([...cards[0].querySelectorAll(".lines")].map((x) => x.parentElement!.querySelector("h4")!.textContent + " " + x.textContent)).toEqual(
+      ["SKILL.md 4 lines", "a.md 2 lines", "b.md 1 line", "c.md 0 lines", "d.md 2 lines"]);
+    expect(cards[1].querySelector("details.file summary")!.textContent).toBe("old.binremoved");  // not known: no number
   });
 
   test("approve opens the dialog with the commit, focus on Cancel; Cancel returns focus; Yes sends the shown sha", async () => {
@@ -1041,6 +1113,25 @@ describe("what is shared", () => {
     $("#confirm-yes").click();
     await settle();
     expect($("#shared-status").textContent).toContain("could not be written to the audit trail");
+  });
+
+  test("a shared item that is not in the index has a warning, one that could not be checked is said once", async () => {
+    const at = async (...items: object[]) => {
+      const { d } = page(adminRoutes({ "GET /admin/api/shared": () => ({ status: 200, body: { withdrawn: [{ kind: "skill", name: "gone", at: "", indexed: false }],
+        shared: items.map((x, i) => ({ kind: "skill", name: "s" + i, version: SHA, ...x })) } }) }), "t");
+      await settle();
+      return d.querySelector("#shared")!;
+    };
+    const unknown = "Commonbook could not check now whether all of these are in the index.";
+    const mixed = await at({ indexed: true }, { indexed: false }, {});
+    const rows = [...mixed.querySelectorAll("summary")].map((x) => x.textContent!);
+    expect(rows.map((x) => x.includes("Not in the index"))).toEqual([false, true, false, false]);
+    expect(rows[1]).toContain("People and agents cannot find it. After a recent approval it appears with the next sync. Otherwise the sync log says why.");
+    expect(mixed.textContent).not.toContain(unknown);
+    const unread = await at({ indexed: null }, { indexed: null });
+    expect(unread.textContent!.split(unknown).length - 1).toBe(1);
+    expect(unread.firstElementChild!.textContent).toBe(unknown);
+    expect(unread.textContent).not.toContain("Not in the index");
   });
 
   test("signing out clears it", async () => {

@@ -19,14 +19,15 @@ replies; weeks without activity can happen.
 - The [portal](../../guides/portal/) for people: search, news, help for new colleagues, and guidelines to confirm.
 - Claude Code integration: skill, hint hook and installer.
 - The retrieval eval with Prometheus metrics. On the reference install (33 repositories, 30 real tasks) the right
-  work is in the top 5 for 97% of the tasks. The index then held everything found in those repositories, not only approved items. That was measured before the eval counted the relevance floor of
-  `find_existing`.
+  work is in the top 5 for 97% of the tasks. The index then held everything found in those repositories, not only
+  approved items. That was measured before the eval counted the relevance floor of `find_existing`.
 - The skill gate for a repository of skills, on GitHub Actions and Gitea Actions.
 
 ## Not yet
 
 - Other forges (GitLab, Bitbucket) and other clients than Claude Code are not tested.
 - Sharing skills through GitHub.
+- The portal and the admin page are not tested with a screen reader, or in Safari and Firefox.
 - Sign-in to the MCP registry with OAuth 2.1, as its specification recommends.
 - Code search inside files: Commonbook indexes descriptions and the start of a text, not every line of code.
 - Access rights per agent or team: every token finds everything that is indexed.

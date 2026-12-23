@@ -20,7 +20,7 @@ import pytest
 from mcp import Client
 from starlette.testclient import TestClient
 
-from commonbook.indexer.run import index_repo
+from commonbook.indexer.run import Scope, index_repo
 from commonbook.mcp import server as srv
 from commonbook.sources import share
 from commonbook.sources.forges import Repo
@@ -1203,7 +1203,7 @@ def test_admin_lists_approves_and_rejects(gitea, caplog):
         assert listed.status_code == 200
         assert [(p["id"], p["name"]) for p in listed.json()["proposals"]] == [(7, "water-garden"), (8, "pdf-tools")]
         assert set(listed.json()["proposals"][0]) == {"id", "kind", "name", "sha", "skill_md", "files", "update", "created", "checks",
-                                                       "review", "review_state"}
+                                                       "facts", "review", "review_state"}
         assert listed.headers["cache-control"] == "no-store"
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE)).status_code == 400
         assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": "x"}).status_code == 400
@@ -1744,6 +1744,46 @@ def test_an_executable_file_is_a_file(gitea):
     assert [f["path"] for f in share.proposals(gitea.target)[0]["files"]] == ["reference.md", "scripts/run.sh"]
 
 
+@pytest.mark.parametrize(("path", "text", "script"), [
+    ("scripts/data.json", "{}", True), ("tools/Scripts/run", "echo hi", True), ("run.SH", "echo hi", True), ("lib/tool.py", "", True),
+    ("bin/run", "#!/bin/sh\necho hi", True), ("run", "\ufeff#!/bin/sh\n", True),
+    ("run.pyw", "", True), ("tool.mts", "", True), ("tool.cts", "", True), ("tool.tsx", "", True), ("tool.jsx", "", True),
+    ("setup.csh", "", True), ("install.command", "", True), ("run.exs", "", True), ("job.jl", "", True), ("Makefile", "", True),
+    ("sub/GNUmakefile", "", True), ("Rakefile", "", True), ("rules.mk", "", True), ("run.sh.", "", True), ("run.sh. .", "", True), ("Makefile.", "", True),
+    ("scripts./data", "", True), ("run", "\n#!/bin/sh\n", True), ("run", "\ufeff \r\n\n#!/bin/sh\n", True),
+    ("Makefile.md", "", False), ("makefile/notes.txt", "", False), ("Dockerfile", "FROM alpine\n", False),
+    ("reference.md", "Run this:\n#!/bin/sh\n", False), ("scripts.md", "", False), ("sh", "", False), ("notes.txt", "", False)])
+def test_a_script_is_known_by_its_folder_its_ending_or_its_first_line(path, text, script):
+    assert share.is_script(path, text) is script
+
+
+def test_the_docs_name_every_ending_and_name_of_a_script():
+    page = (Path(__file__).parent.parent / "docs-site/src/content/docs/guides/share-skills.md").read_text()
+    rule = page.split("### The facts at the top\n")[1].split("- **Scripts**")[1].split("\n- **")[0]
+    names = re.findall(r"`([^`]+)`", rule)
+    assert {n[1:] for n in names if n.startswith(".")} == share.SCRIPT_ENDINGS
+    assert {n.lower() for n in names if not n.startswith((".", "#"))} == {share.SCRIPT_FOLDER, *share.SCRIPT_NAMES}
+
+
+def test_a_proposal_names_its_scripts_and_the_files_that_git_marks_as_executable(gitea):
+    pull = _with_files(gitea)
+    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["scripts/run.sh"], "executable": [], "connects": []}
+    for path in ("scripts/run.sh", "SKILL.md"):
+        gitea.types[(pull["head"]["ref"], f"skills/water-garden/{path}")] = "exec"
+    assert share.proposals(gitea.target)[0]["facts"]["executable"] == ["SKILL.md", "scripts/run.sh"]
+
+
+def test_the_facts_of_a_proposal_ask_the_forge_nothing_more(gitea, monkeypatch):
+    _with_files(gitea)
+    gitea.calls.clear()
+    share.proposals(gitea.target)
+    asked = len(gitea.calls)
+    monkeypatch.setattr(share, "_facts", lambda *a: {})
+    gitea.calls.clear()
+    share.proposals(gitea.target)
+    assert len(gitea.calls) == asked > 0
+
+
 def test_an_extra_file_pushed_after_it_was_shown_is_not_approved(gitea):
     pull = _with_files(gitea)
     shown = share.proposals(gitea.target)[0]
@@ -2169,6 +2209,16 @@ def _version(gitea) -> str:
 def _update(gitea, skill=NEW_SKILL, files=None):
     files = {"reference.md": FILES["reference.md"], "notes.md": "# Notes\n"} if files is None else files
     return share.propose(gitea.target, skill, files=files, update=_version(gitea))
+
+
+def test_a_new_version_names_the_scripts_it_adds_or_changes_and_no_others(gitea):
+    _shared_garden(gitea)  # its scripts/run.sh is a script and marked as executable
+    _update(gitea, files=FILES | {"check.py": "print(1)\n"})
+    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["check.py"], "executable": [], "connects": []}
+    share.reject(gitea.target, 7)
+    _update(gitea, files=FILES | {"scripts/run.sh": "#!/bin/sh\necho other\n"})
+    assert share.proposals(gitea.target)[0]["facts"] == {
+        "scripts": ["scripts/run.sh"], "executable": ["scripts/run.sh"], "connects": []}
 
 
 def test_a_new_version_changes_adds_and_removes_only_what_differs(gitea):
@@ -3329,6 +3379,100 @@ def test_the_shared_routes_check_what_they_are_sent(gitea):
         stale = post("withdraw", {"version": now})
         assert stale.status_code == 409 and "changed after you opened it" in stale.json()["error"]
         assert client.get(where + "/withdraw", headers=_as(ALICE)).status_code == 405
+
+
+class IndexOf(FakeStore):
+    """A store that answers what is indexed of a repository, as Store.items_of does."""
+
+    def __init__(self, rows):
+        super().__init__()
+        self.rows = rows
+
+    def items_of(self, repo):
+        self.asked.append(repo)
+        return {(kind, path) for key, kind, path in self.rows if key.lower() == repo}
+
+
+def _shared_list(gitea, get_store) -> dict:
+    """The administrator's list of shared items: (kind, name) -> its "indexed"."""
+    server = srv.build_server(get_store, share_target=gitea.target, admins=frozenset({"alice"}), reviewer=None)
+    with TestClient(srv.http_app(server, "0.0.0.0", srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}"))) as client:
+        r = client.get(srv.ADMIN_SHARED, headers=_as(ALICE))
+    assert r.status_code == 200, r.text
+    return {(s["kind"], s["name"]): s["indexed"] for s in r.json()["shared"]}
+
+
+def test_the_list_of_shared_items_says_which_are_in_the_index(gitea):
+    _garden_history(gitea)
+    here = gitea.target.key
+    store = IndexOf([(here.title(), "skill", "skills/water-garden"),  # a forge can write its name with capitals
+                     ("git.example/other/tools", "skill", "skills/old"), (here, "skill", "elsewhere/skills/old"),
+                     (here, "tool", "skills/old"), (here, "skill", "mcps/ticket-search")])
+    assert _shared_list(gitea, lambda: store) == {
+        ("skill", "water-garden"): True, ("skill", "old"): False, ("mcp", "ticket-search"): False}
+    assert store.asked == [here]  # one question for the whole list
+
+
+def test_every_shared_item_that_is_not_indexed_has_a_line_that_says_why(gitea, tmp_path):
+    token = "AKIA" + "ABCDEFGHIJKLMNOP"
+    good, broken = "---\nname: n\ndescription: Does it.\n---\n", "---\nname: n\ndescription: a: b\n---\n"
+    files = {
+        "skills/fine/SKILL.md": good, "mcps/fine/MCP.md": good, "skills/plain/SKILL.md": "Only text.\n",
+        "mcps/code/package.json": json.dumps({"name": "c", "dependencies": {"fastmcp": "1"}}), "mcps/code/MCP.md": "Text.\n",
+        "mcps/build/MCP.md": good, "mcps/group/one/MCP.md": good,  # not in the admin list, but it has a line
+        "mcps/plain/MCP.md": "# Only text\n", "mcps/no-name/MCP.md": "---\ndescription: Does it.\n---\n",
+        "mcps/no-description/MCP.md": "---\nname: n\ndescription:\n---\n", "mcps/odd-name/MCP.md": good.replace("n\n", "[n]\n", 1),
+        "mcps/no-fields/MCP.md": "---\n- a\n---\n", "mcps/broken/MCP.md": broken, "mcps/large/MCP.md": good + "x" * 600_000,
+        "mcps/secret/MCP.md": good + token, "skills/secret/SKILL.md": good + token, "skills/broken-secret/SKILL.md": broken + token,
+        "mcps/no-file/README.md": "# R\n", "mcps/deeper/server/package.json": json.dumps({"dependencies": {"fastmcp": "1"}}),
+        "skills/no-file/notes.md": "Notes.\n", "skills/node_modules/SKILL.md": good, "skills/link/SKILL.md": "../fine/SKILL.md"}
+    for path, text in files.items():
+        _put(gitea, "main", path, text.encode())
+    gitea.types[("main", "skills/link/SKILL.md")] = "symlink"
+    origin = tmp_path / "origin"
+    for path, text in files.items():
+        (origin / path).parent.mkdir(parents=True, exist_ok=True)
+        (origin / path).symlink_to(text) if path == "skills/link/SKILL.md" else (origin / path).write_text(text)
+    for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"],
+                 ["-c", "user.email=t@example.org", "-c", "user.name=t", "commit", "-qm", "init"]):
+        subprocess.run(["git", *args], cwd=origin, check=True, capture_output=True)
+    refused, unreadable = [], []
+    rows, _ = index_repo(Repo("gitea", "acme/skills", f"file://{origin}", "main", "https://git.example/acme/skills"),
+                         tmp_path / "cache", scope=Scope("git.example/acme/skills"), refused=refused, unreadable=unreadable)
+    listed = {(s["kind"], f"{share.SHARED[s['kind']][0]}/{s['name']}") for s in share.shelf(gitea.target)["shared"]}
+    missing = listed - {(r["kind"], r["path"]) for r in rows}
+    assert {path for _, path in listed - missing} == {"skills/fine", "skills/plain", "mcps/fine", "mcps/code", "mcps/build"}
+    said = {path: [line for line in refused + unreadable if re.search(rf": {path}[/ ]", line)] for _, path in missing}
+    assert all(said.values()) and len(missing) == 15, said
+    assert len(refused) == 3 and len(unreadable) == 14  # one has a line in both: broken, and a secret
+    no_fields = "its MCP.md has no frontmatter with both a name and a description"
+    for path, why in {"mcps/plain": no_fields, "mcps/no-name": no_fields, "mcps/no-description": no_fields,
+                      "mcps/odd-name": no_fields, "mcps/no-fields": no_fields, "mcps/no-file": "it has no MCP.md",
+                      "mcps/deeper": "it has no MCP.md", "skills/no-file": "it has no SKILL.md",
+                      "skills/node_modules": "a folder with this name is never read",
+                      "skills/link": "its SKILL.md is a symbolic link, and those are not followed"}.items():
+        assert said[path] == [f"git.example/acme/skills: {path} is not indexed: {why}"]
+
+
+def _raises():
+    raise OSError("no database")
+
+
+def test_the_list_of_shared_items_works_without_the_database(gitea, monkeypatch):
+    _garden_history(gitea)
+    items = {("skill", "water-garden"), ("skill", "old"), ("mcp", "ticket-search")}
+    assert _shared_list(gitea, _raises) == dict.fromkeys(items)
+    failing, slow = IndexOf([]), IndexOf([])
+    failing.items_of = lambda repo: _raises()
+    assert _shared_list(gitea, lambda: failing) == dict.fromkeys(items)
+    monkeypatch.setattr(srv, "INDEXED_SECONDS", 0.1)
+    waiting = threading.Event()
+    slow.items_of = lambda repo: waiting.wait(20) and set()
+    try:
+        started = time.monotonic()
+        assert _shared_list(gitea, lambda: slow) == dict.fromkeys(items) and time.monotonic() - started < 10
+    finally:
+        waiting.set()
 
 
 def _during_merge(monkeypatch, action):

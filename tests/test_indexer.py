@@ -440,6 +440,190 @@ def test_secrets_are_found_in_everything_that_would_be_stored(tmp_path, files, w
     assert items == rows == [] and len(refused) == 1 and f"{where}: access token" in refused[0] and KEY not in refused[0]
 
 
+# ---------- frontmatter that cannot be read ----------
+BROKEN = "---\nname: tickets\ndescription: Reads tickets in the service desk: search, open\n---\n"
+
+
+def test_frontmatter_that_cannot_be_read_is_reported_until_it_is_repaired(places):
+    shared = places.root / "shared"
+    _w(shared, "skills/tickets/SKILL.md", BROKEN + "# Tickets\n\nHow to use the service desk.\n")
+    _w(shared, "mcps/jira/MCP.md", BROKEN)
+    _w(places.root / "tools", "skills/x/SKILL.md", BROKEN)  # not something the index takes: nothing to say about it
+    _commit(shared, "2026-02-01")
+    _commit(places.root / "tools", "2026-02-01")
+    stats = places()
+    lines = [f"{SHARED}: mcps/jira/MCP.md line 3: the frontmatter cannot be read, so it is not indexed as an MCP server",
+             f"{SHARED}: skills/tickets/SKILL.md line 3: the frontmatter cannot be read, so the skill is indexed under "
+             "the name of its folder, without its own name and description"]
+    assert sorted(stats["unreadable"]) == lines and stats["refused"] == [] == stats["failed"]
+    assert places.items() == {("shared", "skills/x"), ("shared", "skills/tickets")}
+    again = places()
+    assert again["unchanged"] == 1 and sorted(again["unreadable"]) == lines  # the repository did not change
+    _w(shared, "skills/tickets/SKILL.md", BROKEN.replace("desk: search", "desk, search"))
+    _commit(shared, "2026-03-01")
+    assert places()["unreadable"] == lines[:1]
+    _w(shared, "mcps/jira/MCP.md", "---\nname: jira\ndescription: A server.\n---\n")
+    _commit(shared, "2026-04-01")
+    assert places()["unreadable"] == [] and ("shared", "mcps/jira") in places.items()
+    assert "unreadable" not in json.loads((places.out / "state.json").read_text())
+
+
+def test_a_shared_mcp_md_without_a_name_is_reported_and_one_in_another_repository_is_a_document(places):
+    for repo in ("shared", "tools"):
+        _w(places.root / repo, "mcps/jira/MCP.md", "# Jira\n\nNo frontmatter.\n")
+        _commit(places.root / repo, "2026-02-01")
+    line = (f"{SHARED}: mcps/jira is not indexed: its MCP.md has no frontmatter with both a name and a "
+            "description")
+    assert places(["skill", "mcp"])["unreadable"] == [line] == places(["skill", "mcp"])["unreadable"]
+    _w(places.root / "shared", "mcps/jira/MCP.md", "---\nname: jira\ndescription: A server.\n---\n")
+    _commit(places.root / "shared", "2026-03-01")
+    assert places(["skill", "mcp"])["unreadable"] == [] and ("shared", "mcps/jira") in places.items()
+
+
+GOOD = "---\nname: n\ndescription: Does it.\n---\n"
+NO_FIELDS = "its MCP.md has no frontmatter with both a name and a description"
+
+
+@pytest.mark.parametrize("files,line", [
+    ({"skills/a/skill.md": GOOD}, "skills/a is not indexed: its skill.md must be called SKILL.md, with exactly these capitals"),
+    ({"mcps/a/mcp.md": GOOD}, "mcps/a is not indexed: its mcp.md must be called MCP.md, with exactly these capitals"),
+    ({"mcps/a/Mcp.md": GOOD}, "mcps/a is not indexed: its Mcp.md must be called MCP.md, with exactly these capitals"),
+    ({"skills/team/one/SKILL.md": GOOD},
+     "skills/team is not indexed: it has no SKILL.md; skills/team/one/SKILL.md must be skills/one/SKILL.md"),
+    ({"skills/team/one/skill.md": GOOD, "skills/team/two/MCP.md": GOOD},
+     "skills/team is not indexed: it has no SKILL.md; skills/team/one/skill.md must be skills/one/SKILL.md; "
+     "skills/team/two/MCP.md must be mcps/two/MCP.md"),
+    ({f"skills/team/s{n}/SKILL.md": GOOD for n in range(7)}, "skills/team is not indexed: it has no SKILL.md; " + "; ".join(
+        f"skills/team/s{n}/SKILL.md must be skills/s{n}/SKILL.md" for n in range(5)) + "; 2 more like that"),
+    ({"skills/a/MCP.md": GOOD}, "skills/a is not indexed: it has no SKILL.md; skills/a/MCP.md must be mcps/a/MCP.md"),
+    ({"skills/team/one/SKILL.md": BROKEN},  # its frontmatter is no reason here, so it must not silence this one
+     "skills/team is not indexed: it has no SKILL.md; skills/team/one/SKILL.md must be skills/one/SKILL.md"),
+    ({"mcps/both/MCP.md": "# Text\n", "mcps/both/examples/SKILL.md": GOOD}, f"mcps/both is not indexed: {NO_FIELDS}"),
+    ({"skills/my tools/notes.md": "x"}, "skills/my tools is not indexed: it has no SKILL.md"),
+    ({"skills/.old/SKILL.md": GOOD}, "skills/.old is not indexed: a folder with this name is never read"),
+    ({"skills/linked": "../tools/a", "tools/a/SKILL.md": GOOD},
+     "skills/linked is not indexed: it is a symbolic link, and those are not followed"),
+    ({f"skills/{KEY}/skill.md": GOOD},
+     "skills/*** is not indexed: its skill.md must be called SKILL.md, with exactly these capitals"),
+    ({"skills/linked": "../README.md", "README.md": "# R\n"}, None),
+    ({"skills/README.md": "# R\n", "mcps/notes.txt": "x"}, None),
+    ({"skills/a/SKILL.md": GOOD, "skills/a/examples/SKILL.md": GOOD, "skills/a/skill.md": "x"}, None),
+    ({"skills/my  tools/SKILL.md": GOOD, "skills/.claude/SKILL.md": GOOD, "other/x/skill.md": GOOD}, None)])
+def test_every_folder_of_the_shared_repository_without_an_item_has_a_line(tmp_path, files, line):
+    for path, text in files.items():
+        _w(tmp_path / "r", path, text)
+    repo, lines = Repo("gitea", "acme/shared", "", "main", "https://git.example/acme/shared"), []
+    runmod.read_tree(repo, tmp_path / "r", "a" * 40, runmod.Deadline(None), frozenset({"skills/linked"}), scope=runmod.Scope(SHARED),
+                     unreadable=lines)
+    assert lines == [f"{SHARED}: {line}"] * (line is not None)
+    lines.clear()
+    other = Repo("gitea", "acme/tools", "", "main", "https://git.example/acme/tools")
+    runmod.read_tree(other, tmp_path / "r", "a" * 40, runmod.Deadline(None), scope=runmod.Scope(SHARED, ("mcp",)), unreadable=lines)
+    assert lines == []
+
+
+def test_a_folder_of_indexed_skills_has_no_line_and_a_submodule_has_one(tmp_path):
+    _w(tmp_path, "skills/team/one/SKILL.md", GOOD)
+    _w(tmp_path, "mcps/both/MCP.md", "# Text\n")
+    _w(tmp_path, "mcps/both/examples/SKILL.md", GOOD)
+    (tmp_path / "skills/module").mkdir()  # what a checkout has for a submodule
+    repo, lines = Repo("gitea", "acme/shared", "", "main", "https://git.example/acme/shared"), []
+    _, rows = runmod.read_tree(repo, tmp_path, "a" * 40, runmod.Deadline(None), scope=runmod.Scope(SHARED, ("skill",)), unreadable=lines)
+    assert {r["path"] for r in rows} == {"skills/team/one", "mcps/both/examples"}
+    assert lines == [f"{SHARED}: skills/module is not indexed: it is a git submodule, and those are not read",
+                     f"{SHARED}: mcps/both is not indexed: {NO_FIELDS}"]
+
+
+@pytest.mark.parametrize("start,line", [("\n", 2), (" ", 1), ("\r\n\r\n", 3), ("\t\n  ", 2), ("\u200b", 1), ("-\u200b", None)])
+def test_frontmatter_that_does_not_start_the_file_is_reported_and_not_shown(tmp_path, start, line):
+    for path in ("skills/s/SKILL.md", "mcps/m/MCP.md"):
+        text = GOOD[1:] if line is None else GOOD
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_bytes((start + text + "# T\n\nThe body.\n").encode())
+    unreadable = []
+    [skill] = detect(tmp_path, unreadable=unreadable)
+    assert (skill.name, skill.summary) == ("s", "The body.")
+    assert [(u.file, u.line) for u in unreadable] == [("skills/s/SKILL.md", line or 1), ("mcps/m/MCP.md", line or 1)]
+
+
+@pytest.mark.parametrize("text", ["\n---\n\n# Title\n\nJust text.\n", "\n# Title\n\nJust text.\n\n---\nname: prose\n",
+                                  "\n---\n# Title\n---\nJust text.\n\nname: prose\n"])
+def test_a_rule_line_in_an_ordinary_document_is_not_reported(tmp_path, text):
+    _w(tmp_path, "skills/s/SKILL.md", text)
+    _w(tmp_path, "notes/MCP.md", text)
+    unreadable = []
+    assert [(a.kind, a.summary) for a in detect(tmp_path, unreadable=unreadable)] == [("skill", "Just text.")]
+    assert unreadable == []
+
+
+def test_an_index_from_before_the_report_gets_it_and_the_right_summary_at_the_same_commit(places, loaded):
+    shared = places.root / "shared"
+    _w(shared, "skills/x/SKILL.md", BROKEN)
+    _commit(shared, "2026-02-01")
+    places()
+    file, state_file = places.out / runmod.index_file(SHARED), places.out / "state.json"
+    rows = [json.loads(line) for line in file.read_text().splitlines()]
+    for row in rows:
+        row["summary"] = "name: tickets description: Reads tickets" if row["kind"] == "skill" else row["summary"]
+    file.write_text("".join(json.dumps(row) + "\n" for row in rows))  # as version 8 wrote it
+    state = json.loads(state_file.read_text())
+    del state["unreadable"]
+    state_file.write_text(json.dumps(state | {"_version": 8}))
+    loaded()
+    assert loaded.memory.items[SHARED][("skill", "skills/x")] == ("x", "name: tickets description: Reads tickets")
+    assert len(places()["unreadable"]) == 1
+    loaded()
+    assert loaded.memory.items[SHARED][("skill", "skills/x")] == ("x", "")
+
+
+@pytest.mark.parametrize("text,line,summary", [
+    (BROKEN + "# T\n\nThe first paragraph.\n", 3, "The first paragraph."),
+    (BROKEN.replace("\n", "\r\n") + "The first paragraph.\r\n", 3, "The first paragraph."),
+    ("\ufeff" + BROKEN, 3, ""),
+    ("---\nname: t\ndescription: never closed\n", None, ""),
+    ("---\nname: t: x\n--- description: no closing line\nmore: raw\n---\nBody.\n", 2, ""),
+    ("---\n- a\n- list\n---\nBody.\n", None, "Body."),
+    ("---\nname: t\nx: " + "y" * 70_000 + "\n---\nBody.\n", None, ""),
+    ("# T\n\n" + "y" * 600_000, None, "")])  # too large to read at all
+def test_a_skill_with_unreadable_frontmatter_never_shows_it(tmp_path, text, line, summary):
+    (tmp_path / "skills/t-folder").mkdir(parents=True)
+    (tmp_path / "skills/t-folder/SKILL.md").write_bytes(text.encode())
+    unreadable = []
+    [skill] = [a for a in detect(tmp_path, unreadable=unreadable) if a.kind == "skill"]
+    assert (skill.name, skill.summary) == ("t-folder", summary)
+    assert [(u.kind, u.path, u.file, u.line) for u in unreadable] == [("skill", "skills/t-folder", "skills/t-folder/SKILL.md", line)]
+
+
+@pytest.mark.parametrize("text,reported", [
+    ("# What MCP is\n\nname: this is prose.\n", False),
+    ("---\n\n# What MCP is\n\nA line above the title.\n", False),
+    ("---\nA note between lines.\n---\nText.\n", False),
+    ("---\ntitle: Notes\n---\nText.\n", False),
+    ("---\nname: t\ndescription: never closed\n", True),
+    ('---\n{"name": "t", "description": "a}\n---\n', True),
+    (BROKEN, True)])
+def test_only_an_mcp_md_that_sets_a_name_or_description_is_reported(tmp_path, text, reported):
+    _w(tmp_path, "notes/MCP.md", text)
+    unreadable = []
+    assert not detect(tmp_path, unreadable=unreadable) and [u.file for u in unreadable] == ["notes/MCP.md"] * reported
+
+
+def test_a_skill_without_any_frontmatter_is_not_reported(tmp_path):
+    _w(tmp_path, "skills/plain/SKILL.md", "# Plain\n\nJust text.\n")
+    unreadable = []
+    assert [a.summary for a in detect(tmp_path, unreadable=unreadable)] == ["Just text."] and unreadable == []
+
+
+def test_the_report_holds_no_content_and_no_secret(tmp_path):
+    _w(tmp_path / "r", f"skills/{KEY}/SKILL.md", BROKEN)
+    _w(tmp_path / "r", "skills/s/SKILL.md", BROKEN + f"{KEY}\n")
+    repo = Repo("gitea", "acme/tools", "", "main", "https://git.example/acme/tools")
+    lines: list[str] = []
+    runmod.read_tree(repo, tmp_path / "r", "a" * 40, runmod.Deadline(None), unreadable=lines)
+    assert len(lines) == 2 and all("not indexed, because it holds a secret" in line for line in lines)
+    assert KEY not in "".join(lines) and "service desk" not in "".join(lines)
+
+
 def test_files_inside_a_skill_folder_belong_to_the_skill(tmp_path):
     _w(tmp_path, "skills/garden/SKILL.md", "---\nname: garden\ndescription: Water the garden.\n---\n# Garden\n")
     _w(tmp_path, "skills/garden/scripts/run.sh", "#!/bin/sh\n# Water every bed.\n")

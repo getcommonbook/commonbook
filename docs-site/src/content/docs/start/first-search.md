@@ -25,8 +25,8 @@ such as a skill that was approved. An empty answer can mean that
 :::caution
 With a small index (a handful of repositories), the closest hits can look odd. The command line search always returns
 the closest items it has, even when none of them fits. The example sentence above may therefore return unrelated
-documents on your index. This is normal: judge the search with a question you know the answer to. Agents do not see such
-hits: `find_existing` and the Claude Code hook leave out everything below a similarity of 0.40 by default, see
+documents on your index. This is normal: judge the search with a question you know the answer to. Agents and visitors of the portal do not see such
+hits: `find_existing`, the portal and the Claude Code hook leave out what is below a similarity of 0.40 by default, see
 [the relevance floor](../../reference/mcp/#find_existing).
 :::
 

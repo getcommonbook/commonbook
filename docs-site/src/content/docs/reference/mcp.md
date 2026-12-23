@@ -403,7 +403,7 @@ session cookie and the page sends no token.
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
 | `GET /admin/api/proposals/<id>/preview?sha=<commit>` | what approving the proposal at that commit would put in the index: `{"entry", "problem", "similar"}`, see below |
-| `GET /admin/api/shared` | `shared`: what is shared now, each `kind`, `name` and `version`; `withdrawn`: what was withdrawn and is not shared now, each `kind`, `name` and `at` |
+| `GET /admin/api/shared` | `shared`: what is shared now, each `kind`, `name`, `version` and `indexed`, see below; `withdrawn`: what was withdrawn and is not shared now, each `kind`, `name` and `at` |
 | `GET /admin/api/shared/<kind>/<name>/versions` | `current` (the version now, empty when withdrawn) and `versions`: the earlier ones, newest first, each `commit`, `at` and `title` |
 | `GET /admin/api/shared/<kind>/<name>/changes?commit=<commit>` | what putting back that version does: `current`, `changes` (per file `path`, `change` as `added`, `changed` or `removed`, and the `old` and `new` text, null when it cannot be shown), `same` (files that stay), `unmarked` (files that come back without their executable mark), `marked` (files that keep one they did not have then) and `problem` (empty, or why it is refused) |
 | `POST /admin/api/shared/<kind>/<name>/withdraw` | body `{"version": "<version you were shown>"}`. Removes the files of the skill or MCP server in one commit |
@@ -416,10 +416,19 @@ stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `u
 `sha`), `connection` (only for an MCP server: what its `server.json` makes a program do, as a list of lines; `null` without the file, an empty list when it breaks a rule), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
 `<path> line N: kind` for a finding in a text, for example `SKILL.md line 3: e-mail address`, and
 `path of <path>: kind` for a finding in a path, with the matched part replaced by `***`, and first why the index
-could not read the frontmatter, if so) and `review` (`null`, or
+could not read the frontmatter or which rule the `server.json` breaks, if so, also when a new version leaves that file as it is), `facts` (`scripts` and `executable`: the paths of the files that are
+[scripts](../../guides/share-skills/#the-facts-at-the-top) or are marked as executable in git, for a new version only the added
+and changed ones; `connects`: the lines of `connection` that say where an MCP server connects to or which package it starts) and `review` (`null`, or
 `verdict`, `summary` and `points`). A proposal whose files are not as described below has only `id`, `kind`, `name`,
 `sha`, `created` and `"unreadable": true`. Approve and reject answer `{"ok": true}`. Any other answer is
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.
+
+**`indexed`** says whether agents can find the shared item: `true` when the index has it, as this item of the shared
+repository, `false` when it does not, and `null` when the database could not be read within 5 seconds. The rest of the list
+comes from the forge and does not need the database. `false` is normal between an approval and the next sync. If it stays,
+the [sync log](../../guides/production/#shared-but-not-in-the-index) says why: `index.refused` for a secret,
+`index.unreadable` for any other reason in the item itself, and `index.failed` or `db.failed` when the whole repository could
+not be read or loaded.
 
 **The preview** answers with `entry`: `kind`, `name`, `summary`, `path`, `version`, `owners` and `owner_source`
 (`codeowners`, or `repo` for the owner of the repository), made by the indexer from the proposed text. `problem` is
@@ -465,7 +474,7 @@ body that is missing, is not JSON, has another content type or has no valid `sha
 | 403 | the token is not an administrator; or a request with the session cookie that changes something has no `Origin` equal to `COMMONBOOK_PUBLIC_URL` |
 | 415 | a request with the session cookie that changes something does not say `Content-Type: application/json` |
 | 404 | the proposal is no longer there (already approved or rejected, its branch is gone), it is not a proposal in the sense above, or approve: it cannot be approved in the sense above |
-| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, the index could not read its frontmatter, or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
+| 409 | approve: the proposal changed after the list was loaded (`this proposal changed after you opened it; refresh and read it again`), the name is already in the shared list, the shared skill changed after a new version of it was proposed, the index could not read its frontmatter, its `server.json` breaks a rule (also one that a new version leaves as it is), or the proposal cannot be approved as it is: it conflicts with the shared skills, or the account of `COMMONBOOK_SHARE_TOKEN` is not allowed to merge |
 | 502 | the shared skills repository refused the request; the message names the HTTP status it gave |
 | 503 | the shared skills repository could not be reached, or approve: it did not say in time whether it merged the proposal. The server looks 5 times, 2 seconds apart, before it answers this; load the list again to see how it ended |
 

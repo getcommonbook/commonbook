@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import random
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -314,3 +316,111 @@ def test_below_floor_is_ignored_when_there_are_hits():
     res["below_floor"] = {"best": 0.2, "floor": 0.4}
     md = to_markdown(res)
     assert FENCE_BEGIN in md and "matched strongly enough" not in md and results_mod.ADVICE_HITS in md
+
+
+# --- names that look like what was typed (the portal's search) ---------------------------------------------------------
+@pytest.mark.parametrize("query, name", [
+    # The pairs that were measured before this was built.
+    ("incidnet", "incident-report"), ("terrafrom", "terraform-module"), ("tickest", "jira-tickets"),
+    ("knowlege base", "knowledge-base"),
+    # More words, a wrong letter, other separators and accents.
+    ("incidnet reprot", "incident-report"), ("kubernetis", "kubernetes-debug"), ("postgress backup", "postgres-backup"),
+    ("knowledgebase", "knowledge-base"), ("pdf-tools", "PDF_Tools"), ("back up.sh", "backup.sh"), ("cafe", "Café"),
+    # Dutch.
+    ("handleidng", "handleiding"), ("wachtwoordreset", "wachtwoord-reset"), ("storing meldne", "storing-melden"),
+    ("verlof aanvraag", "verlof-aanvragen"), ("factuurexport", "factuur-export"),
+    # Short names.
+    ("jria", "jira"), ("gti", "git"), ("sqll", "sql"), ("wikki", "wiki"), ("slak", "slack-notifier"), ("git", "git"),
+    # A name inside a sentence.
+    ("where is the terrafrom module", "terraform-module"), ("how do I open the calender", "calendar"),
+    ("hoe gebruik ik de incidnet report skill", "incident-report"), ("the incident report", "incident-report"),
+])
+def test_a_name_that_nearly_equals_what_was_typed_counts(query, name):
+    assert results_mod.name_similarity(query, name) >= results_mod.NAME_MIN_SIM
+    assert results_mod.names_like(query, ["zebra", name]) == [name]
+
+
+NAMES = ["incident-report", "terraform-module", "jira-tickets", "knowledge-base", "pdf-tools", "backup.sh", "home", "log",
+         "git", "api", "crm", "form-filler", "calendar", "order-lunch", "Getting started", "Usage", "flight", "handleiding",
+         "planning", "storing-melden", "verlof-aanvragen", "translate", "code-review", "to do", "a", "--", ""]
+
+
+@pytest.mark.parametrize("query", [
+    "zzzz", "asdfgh", "qwerty", "rome", "text", "house", "fiets", "water", "?!", "", " ",
+    "what is the weather tomorrow", "write a poem about the sea", "best pizza in town", "fix my car engine",
+    "boek een trein naar Rome", "wat eten we vanavond", "een taart bakken voor een verjaardag",
+    "hoe laat vertrekt de trein naar Utrecht", "what do I have to do at home", "a log cabin in the woods",
+    "report a stolen bike", "a tool that reads the lines of an invoice and puts them in a table",
+])
+def test_nonsense_and_sentences_about_something_else_look_like_no_name(query):
+    assert results_mod.names_like(query, NAMES) == []
+
+
+def test_the_closest_names_come_first_and_far_behind_ones_and_a_flood_are_left_out():
+    names = ["weekly-report", "csv-export", "export", "exports"]
+    assert results_mod.names_like("export", names) == ["export", "csv-export", "exports"]  # report is 0.67
+    assert results_mod.names_like("reprot", names) == ["weekly-report"]
+    assert len(results_mod.names_like("report", [f"report-{i}" for i in range(500)])) == results_mod.NAMES_LIKE_MAX
+
+
+@pytest.mark.parametrize("a, b, cost", [("", "", 0), ("abc", "abc", 0), ("", "ab", 2), ("jria", "jira", 1), ("jra", "jira", 1),
+                                        ("home", "rome", 2), ("abab", "baba", 2), ("aab", "aba", 1), ("report", "export", 2)])
+def test_the_cost_of_a_typo(a, b, cost):
+    assert results_mod._edits(a, b) == results_mod._edits(b, a) == cost
+
+
+@pytest.mark.parametrize("query", ["a" * 300, "a b c d e f g h i j k l m n o p q r s t u v w x y z " * 6, "\ufdfa" * 300,
+                                   "strained trainees retained detainer nearside " * 7, "acmeplatformservicebackup",
+                                   "ab" * 19])
+def test_no_query_makes_the_names_slow(query):
+    """Processor time, not the clock: a busy machine must not fail this. About 0.3 s here, and more than 10 s when each
+    word is compared with each word."""
+    rnd = random.Random(1)
+    words = ["".join(rnd.choice("etaoinshrdlucm") for _ in range(rnd.randint(2, 11))) for _ in range(15000)]
+    names = [f"acme-platform-service-{w}" for w in words[:5000]] + ["ab" * 18 + w[:2] for w in words[:5000]]
+    names += ["-".join(rnd.choice(words) for _ in range(rnd.randint(1, 4))) for _ in range(20000)]
+    start = time.process_time()
+    results_mod.names_like(query[:300], names)
+    assert time.process_time() - start < 5
+
+
+class ShownStore:
+    """Hits in the order of Store.search: what passes the floor or has one of the names first."""
+
+    def __init__(self, *hits):
+        self.hits, self.calls = list(hits), []
+
+    def names(self, kinds=None):
+        self.calls.append(("names", kinds))
+        return sorted({h["name"].strip().lower() for h in self.hits if not kinds or h["kind"] in kinds})
+
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=(), aside=()):
+        self.calls.append(("search", k, kinds, min_sim))
+        found = [h for h in self.hits if not kinds or h["kind"] in kinds]
+        if min_sim > 0:
+            found.sort(key=lambda h: not (h["sim"] >= min_sim or h["name"].strip().lower() in names))
+        return found[:k]
+
+
+def _shown(store, query, k=21, floor=0.4, kinds=None):
+    return [(g["name"], g["by_name"]) for g in results_mod.find_shown(store, query, k, floor, kinds)]
+
+
+def test_the_portal_shows_what_passes_the_floor_and_what_the_name_looks_like():
+    store = ShownStore(hit("pdf-tools", summary="a", sim=0.62), hit("scan", summary="b", sim=0.39),
+                       hit("Incident-Report", summary="c", sim=0.12), hit("talk.sh", summary="d", sim=0.05))
+    assert _shown(store, "read a pdf") == [("pdf-tools", False)]
+    assert _shown(store, "incidnet") == [("pdf-tools", False), ("Incident-Report", True)]
+    assert _shown(store, "is there a talk.sh?")[-1] == ("talk.sh", False)  # as find_existing keeps it
+    assert _shown(store, "incident report", floor=0.9) == [("Incident-Report", False)]  # its very name is no guess
+    assert _shown(store, "pdf tools") == [("pdf-tools", False)]  # it passed the floor: not for its name only
+    assert _shown(store, "incidnet", k=1) == [("pdf-tools", False)]
+    assert _shown(store, "incidnet", floor=0.9) == [("Incident-Report", True)]
+    assert _shown(store, "book a flight to Rome", floor=0.9) == [] == _shown(store, "zzzz", floor=0.9)
+    assert _shown(store, "incidnet", floor=0.9, kinds=["mcp"]) == [] and ("names", ["mcp"]) in store.calls
+
+
+def test_the_portal_without_a_floor_shows_everything_as_before():
+    store = ShownStore(hit("pdf-tools", summary="a", sim=0.62), hit("incident-report", summary="b", sim=0.12))
+    assert _shown(store, "zzzz", floor=0) == [("pdf-tools", False), ("incident-report", False)]
+    assert store.calls == [("search", 21, None, 0.0)]  # the names are not compared

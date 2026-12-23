@@ -5,7 +5,8 @@ find_above()  the one search path of find_existing, the hook and the eval: at mo
               similarity floor (above_floor).
 find_hint()   find_above() for the hook and the eval, behind the hint gate: nothing for a prompt that asks for no new work
               (hold_reason), and no items from test, trial, sample, fixture and attachment folders.
-find()        the same search without a floor, for the portal and the command line.
+find_shown()  the portal's search: the same floor, plus items whose name looks like what was typed (names_like).
+find()        the same search without a floor, for the command line, and for the portal when its floor is off.
 group()       merges copies of the same artifact found in several repositories.
 present()     adds age and owner and the advice about reuse, extend or build.
 to_markdown() renders the presented result as compact Markdown for an agent; a result with "below_floor" (set by
@@ -15,6 +16,7 @@ sanitize_hit() one hit with every indexed field cleaned and capped; present(), t
 """
 from __future__ import annotations
 
+import heapq
 import itertools
 import logging
 import math
@@ -284,6 +286,26 @@ def find_hint(store, intent: str, k: int, min_sim: float, *, floor: bool = True,
     return kept, HELD_FOLDER if left_out else None, left_out
 
 
+def find_shown(store, query: str, k: int, min_sim: float, kinds: list[str] | None = None) -> list[dict]:
+    """At most k distinct artifacts for a person who searches in the portal: what find_above gives, and the items whose
+    name looks like the query (names_like), so that a typo in a name still finds the item. `by_name` says that an item
+    is below the floor and is here only because its name looks like the query. With the floor off (0) everything is shown, as find() gives it."""
+    if min_sim <= 0:
+        return [{**g, "by_name": False} for g in find(store, query, k, kinds)]
+    like = names_like(query, store.names(kinds))
+    typed, alike = _words(query), {_words(name) for name in like}
+    hits = store.search(query, k, kinds, min_sim=min_sim, names=[*names_in(query), *like])
+    shown = []
+    for g in group(hits, len(hits)):
+        sim = similarity(g)
+        words = _words(g.get("name") or "")
+        # As above_floor counts it; and whoever typed the very name of an item means that item.
+        close = sim is None or sim >= min_sim or names_exactly(g, query) or words == typed
+        if close or words in alike:
+            shown.append({**g, "by_name": not close})
+    return shown[:k]
+
+
 def find(store, intent: str, k: int, kinds: list[str] | None = None) -> list[dict]:
     """At most k distinct artifacts for an intent, however weak the match."""
     return group(store.search(intent, k, kinds), k)
@@ -351,6 +373,138 @@ def names_in(intent: str) -> list[str]:
                         and len(run[:end].casefold()) >= 3):
                     found.add(run[:end])
     return sorted(found)
+
+
+# ---------- names that look like what was typed ----------
+# The least name_similarity that counts. It lets through one letter missing, too many or swapped in a word of three
+# letters or more, and one wrong letter in a word of six or more. Measured (2026-12-23) with 71 names in Dutch and
+# English: of 38 names typed with an error or in part, 37 score 0.67 or more ("graphana" for grafana 0.62); 25 sentences
+# about something else score 0.57 or less. A single word that differs from a name by one letter cannot be told from a
+# typo (10 of 68: "resort" and report 0.67, "chart" and chat 0.80), so the portal asks "did you mean", and no more.
+# Trigrams (as in pg_trgm) separate short names the wrong way round: "jria" and jira 0.20, "rome" and home 0.40.
+NAME_MIN_SIM = 0.66
+NAME_BEHIND_MAX = 0.25  # a name that is this much less alike than the closest one is left out
+NAMES_LIKE_MAX = 20  # names that one search adds at most
+NAME_IN_TEXT_MIN = 6  # letters and digits a name needs before it is looked for inside a longer text
+_WORD_MAX = 40  # characters of one word that are compared
+_WORD = re.compile(r"[^\W_]+")
+
+
+def _words(text: str) -> tuple[str, ...]:
+    """The words of a name or a query, without case, accents and punctuation: "Incident_Report.md" has three."""
+    text = text.casefold()
+    if not text.isascii():
+        text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    words = _WORD.findall(text)
+    return tuple(words if len(text) <= _WORD_MAX else [w[:_WORD_MAX] for w in words])
+
+
+def _letters(word: str) -> int:
+    """One bit per character that is in the word. An edit changes at most as many bits as it costs in _edits."""
+    bits = 0
+    for c in word:
+        bits |= 1 << (ord(c) & 63)
+    return bits
+
+
+def _edits(a: str, b: str) -> int:
+    """What it takes to turn a into b: 1 for a letter too many, a letter missing or two neighbours swapped, 2 for
+    another letter. A wrong letter costs more because it often makes another word: "home" is no typo of "rome"."""
+    while a and b and a[-1] == b[-1]:  # the same start and end cost nothing; many names share theirs
+        a, b = a[:-1], b[:-1]
+    start = len(posixpath.commonprefix((a, b)))
+    a, b = a[start:], b[start:]
+    before: list[int] = []
+    last = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        row = [i]
+        for j, y in enumerate(b, 1):
+            cost = last[j - 1] if x == y else min(last[j - 1] + 2, last[j] + 1, row[j - 1] + 1)
+            if i > 1 and j > 1 and x == b[j - 2] and y == a[i - 2]:
+                cost = min(cost, before[j - 2] + 1)
+            row.append(cost)
+        before, last = last, row
+    return last[-1]
+
+
+class _Typed:
+    """A query, to compare with many names. Each different word of the names is compared once, and _edits runs only on
+    words of about the same length with about the same letters, so the time stays small whatever was typed."""
+
+    def __init__(self, query: str):
+        self.words = _words(query)
+        self.places: dict[str, list[int]] = {}
+        for at, w in enumerate(self.words):
+            self.places.setdefault(w, []).append(at)
+        self.joined = "".join(self.words)
+        self._each = [(w, _letters(w)) for w in self.places]
+        self._whole = [(self.joined, _letters(self.joined))] if len(self.joined) <= 2 * _WORD_MAX else []
+        self._each_by_length: dict[int, list[tuple[str, int, int, int]]] = {}
+        self._whole_by_length: dict[int, list[tuple[str, int, int, int]]] = {}
+        self._seen: dict[str, dict[str, float]] = {}
+
+    @staticmethod
+    def _close(word: str, typed: list[tuple[str, int]],
+               by_length: dict[int, list[tuple[str, int, int, int]]]) -> dict[str, float]:
+        """The typed words that `word` nearly equals, with how much."""
+        size = len(word)
+        near = by_length.get(size)
+        if near is None:  # the typed words of about this length, and the edits that each may take
+            near = by_length[size] = []
+            for t, bits in typed:
+                longest = max(size, len(t))
+                most = int((1 - NAME_MIN_SIM) * longest)
+                if abs(size - len(t)) <= most:
+                    near.append((t, bits, most, longest))
+        if not near:
+            return {}
+        letters = _letters(word)
+        return {t: 1 - edits / longest for t, bits, most, longest in near
+                if (letters ^ bits).bit_count() <= most and (edits := _edits(word, t)) <= most}
+
+    def similarity(self, name: str) -> float:
+        words = _words(name)
+        if not words or not self.words:
+            return 0.0
+        close = []
+        for w in words:
+            found = self._seen.get(w)
+            if found is None:
+                found = self._seen[w] = self._close(w, self._each, self._each_by_length)
+            if found:
+                close.append(found)
+        best = 0.0
+        if close:
+            if len(set().union(*close)) == len(self.places):
+                best = min(max(c.get(t, 0.0) for c in close) for t in self.places)
+            if len(close) == len(words) < len(self.words) and sum(map(len, words)) >= NAME_IN_TEXT_MIN:
+                for at in itertools.chain.from_iterable(self.places[t] for t in close[0]):
+                    part = self.words[at:at + len(words)]
+                    if len(part) == len(words):
+                        best = max(best, min(c.get(t, 0.0) for c, t in zip(close, part)))
+        if self._whole and len(words) != len(self.words):
+            joined = "".join(words)
+            if len(joined) <= _WORD_MAX:
+                best = max(best, self._close(joined, self._whole, self._whole_by_length).get(self.joined, 0.0))
+        return best
+
+
+def name_similarity(query: str, name: str) -> float:
+    """How much a name looks like what was typed: 1 for the same, down to NAME_MIN_SIM, and 0 for anything less.
+
+    The best of three readings, each as good as its worst word: every word that was typed is in the name ("incidnet"
+    for incident-report); the whole name is in a longer text that was typed; both are the same but for the spaces
+    ("knowledgebase" for knowledge-base)."""
+    return _Typed(query).similarity(name)
+
+
+def names_like(query: str, names: Sequence[str]) -> list[str]:
+    """The names that look like what was typed (name_similarity), the closest first, at most NAMES_LIKE_MAX. With an
+    exact "export" in the index, "report" is no longer worth a mention: see NAME_BEHIND_MAX."""
+    typed = _Typed(query)
+    found = [(-sim, abs(len(name) - len(query)), name) for name in names if (sim := typed.similarity(name))]
+    worst = min(found, default=(0.0,))[0] + NAME_BEHIND_MAX
+    return [name for _, _, name in heapq.nsmallest(NAMES_LIKE_MAX, (f for f in found if f[0] <= worst))]
 
 
 def above_floor(groups: list[dict], intent: str, min_sim: float) -> tuple[list[dict], float | None]:

@@ -250,6 +250,13 @@ def test_what_the_scope_does_not_take_goes_and_comes_back(store, tmp_path):
     assert sync([], repos=only_shared, kept={other: 5}) == {(shared, "skills/k")}
 
 
+def test_the_items_of_one_repository(store):
+    store.replace_repo("git.example/Acme/Shared", "a" * 40, [_row("skill", "skills/k", "k", "A skill.")], 9)
+    store.replace_repo("git.example/acme/other", "a" * 40, [_row("mcp", "mcps/m", "m", "A server.")], 9)
+    assert store.items_of("git.example/acme/shared") == {("skill", "skills/k")}
+    assert store.items_of("git.example/acme/none") == set()
+
+
 def test_older_rows_with_a_secret_go_without_a_forge(store):
     from commonbook.indexer.run import Scope
 
@@ -349,6 +356,27 @@ def test_every_hit_carries_a_cosine_so_the_find_floor_applies_to_keyword_hits_to
     assert [g["name"] for g in kept] == ["zqxwv-relay.sh"]
     others = [g["sim"] for g in groups if g is not named]
     assert best == (max(others) if others else None)
+
+
+def test_a_typo_in_a_name_finds_the_item_in_the_portal(store, tmp_path):
+    from commonbook.search import results
+
+    rows = [
+        _row("skill", "skills/incident-report", " Incident-Report", "Write down what went wrong and when."),
+        _row("tool", "scripts/backup.sh", "backup.sh", "Back up Postgres volumes to S3 every night.", ("@ops",)),
+        _row("doc", "docs/backup.md", "backup.sh", "How the nightly backup works."),
+        _row("doc", "docs/long.md", "x" * 121, "A title that is no name."),
+    ]
+    (tmp_path / "state.json").write_text(json.dumps({"_version": 2, "repos": {"git.example/acme/tools": "a" * 40}}))
+    (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    store.sync(tmp_path)
+
+    assert store.names() == ["backup.sh", "incident-report"] and store.names(["doc"]) == ["backup.sh"]
+    # A floor above every similarity: only the name can bring an item in.
+    found = results.find_shown(store, "incidnet", 21, 1.0)
+    assert [(g["path"], g["by_name"]) for g in found] == [("skills/incident-report", True)]
+    assert results.find_shown(store, "zzzz", 21, 1.0) == []
+    assert len(results.find_shown(store, "zzzz", 21, 0.0)) == 4
 
 
 def test_skills_named_is_an_exact_lookup_by_name(store, tmp_path):

@@ -129,7 +129,8 @@ def test_required_texts_present() -> None:
         "This token was not accepted.",
         "This token is not an administrator.",
         "No proposals waiting.",
-        "No findings",
+        "No private details or secrets found",
+        "was not checked.",
         "No AI review",
         "Sign out",
         "Refresh",
@@ -362,7 +363,7 @@ def test_headings_follow_on_and_tables_are_named_once() -> None:
     from commonbook.mcp import accounts_page
 
     assert 'var heading = make("h3", "", name);' in PAGE and 'make("h4", "", "AI review")' in PAGE
-    assert 'addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");' in PAGE
+    assert 'addList(card, "Automatic checks", stringList(proposal.checks),' in PAGE and 'found in the text and file names shown here.", "h4");' in PAGE
     assert 'make("h2"' not in PAGE  # nothing the script adds competes with the section headings
     script = accounts_page.SCRIPT
     assert 'wrap.setAttribute("aria-labelledby", captionId);' in script and 'wrap.setAttribute("aria-label"' not in script
@@ -428,6 +429,18 @@ def test_the_section_navigation_stays_one_row_on_a_phone(parsed: _Tags) -> None:
     assert ".adminnav a{position:relative}" in narrow
     labels = [re.sub(r"<[^>]+>", "", m).strip() for m in re.findall(r'<a href="#[a-z]+-view">(.*?)</a>', PAGE)]
     assert labels == ["Proposals", "Handled", "Shared", "AI review", "Tokens", "People", "Confirmations", "Administrators", "Audit"]
+
+
+def test_the_files_of_a_proposal_are_shown_in_full_height(parsed: _Tags) -> None:
+    rules = [rule for rule in parsed.data["style"][0].split("}") if "pre.raw" in rule or "pre.diff" in rule]
+    assert rules and not any("max-block-size" in rule for rule in rules)
+    raw = next(rule for rule in rules if "pre.raw{background" in rule)
+    assert "white-space:pre-wrap" in raw and "overflow-wrap:anywhere" in raw  # a long line breaks, also on a phone
+
+
+def test_nothing_says_that_a_proposal_is_safe() -> None:
+    assert "No findings" not in PAGE
+    assert '=== "ok" ? "chip ok"' not in PAGE.split("function summaryLine")[1].split("function renderHandled")[0]
 
 
 def test_long_values_may_break_but_words_do_not() -> None:

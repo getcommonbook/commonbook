@@ -215,17 +215,20 @@ administrator is named (see [Setup](#setup-for-the-administrator)).
    page itself is open and holds no data, so anyone can load it; its API needs an administrator. A token is kept in
    the browser tab's `sessionStorage`: it is gone when you close the tab or choose Sign out.
 2. The page lists the open proposals, oldest first (at most 50). Each shows the skill's name, a summary line (skill
-   or MCP server, when it was proposed, the AI review's verdict and the number of findings), the automatic pattern
-   checks, the AI review if there is one, [what approving it would put in the index](#what-approving-puts-in-the-index),
+   or MCP server, when it was proposed, the AI review's verdict and the number of findings), [the facts you must not
+   miss](#the-facts-at-the-top), the automatic checks, the AI review if there is one,
+   [what approving it would put in the index](#what-approving-puts-in-the-index),
    the full `SKILL.md`, and under it every other file of the skill, open, with
-   its path as a heading (you can fold one away). The pattern checks are run again when the page loads, on every file
-   as it is stored.
+   its path as a heading (you can fold one away). Each file has its number of lines beside its name and is shown in
+   full height. The automatic checks are run again when the page loads, on every file as it is stored.
    A new version of a shared skill has the label "New version" and shows only what changes: per file the lines that are
    new (+) and the lines that go away (-), with long unchanged parts folded. The whole new `SKILL.md` is one click away.
 3. Read every file. After approval, agents follow the `SKILL.md` as instructions and may run the skill's scripts,
-   so check every file: the skill should do what its description says and nothing else.
+   so check every file: the skill should do what its description says and nothing else. Nothing on the page does this
+   for you. The automatic checks look for known patterns of private details and secrets, and for a text that the index
+   cannot use. They do not look at what a skill does, and an AI review can be wrong.
 4. Choose Approve or Reject. A dialog asks for confirmation first and says what happens; for Approve it names the
-   commit you read. **Cancel** (or Escape) closes it without a change.
+   commit you read and repeats the facts from the top of the card. **Cancel** (or Escape) closes it without a change.
 
 A navigation bar under the heading leads to each section of the page, with counts for the proposals, active tokens
 and people. Times are shown in one format in UTC, for example "18 Dec 2026, 10:00 UTC". The page follows the light or
@@ -277,6 +280,27 @@ open the forge for this. When the forge is slow to answer an approval, the page 
 through before it says anything. If the page says a proposal cannot be approved as it is, it conflicts with the shared skills
 or the bot account may not merge in that repository: see the setup below.
 
+### The facts at the top
+
+Under the summary line the page says what is in the proposal. These are facts, not a judgement:
+
+- **Scripts**: how many, and their paths. A file counts as a script when it is in a folder `scripts`, when its first
+  line with text starts with `#!`, when it is called `Makefile`, `GNUmakefile` or `Rakefile`, or when its name ends in
+  `.applescript`, `.awk`, `.bash`, `.bat`, `.cjs`, `.cmd`, `.command`, `.csh`, `.cts`, `.exs`, `.fish`, `.jl`,
+  `.js`, `.jsx`, `.ksh`, `.lua`, `.mjs`, `.mk`, `.mts`, `.php`, `.pl`, `.ps1`, `.psm1`, `.py`, `.pyw`, `.r`,
+  `.rb`, `.sh`, `.tcl`, `.tcsh`, `.ts`, `.tsx`, `.vbs` or `.zsh`. Upper and lower case are the same, and dots at the end
+  of a name do not count. Commands inside a Markdown text are not counted, and neither is source code that is compiled
+  first.
+- **Files marked as executable** in git. Commonbook never sets that mark on a new file, so on a new skill it means that
+  somebody changed the proposal on the forge.
+- For an MCP server: the addresses it connects to and the packages it starts, from its `server.json`. Without that file the
+  page says that only the text of `MCP.md` can tell you. When the file breaks a rule, the page says that these are not
+  shown; the automatic checks name the rule, and the proposal cannot be approved. This is also so for a new version that
+  leaves such a file as it is: reject it, and have a new version proposed that repairs or removes the `server.json`.
+
+For a new version these are the scripts and executable files that it adds or changes. A line that is not there means that
+nothing was found by these rules, not that the proposal is safe.
+
 ### What approving puts in the index
 
 Under "In the index after approval" each proposal shows two things:
@@ -309,6 +333,10 @@ preview and the next index run.
 
 **Shared skills and MCP servers** on the admin page lists what is in the shared repository now, and below it what was
 withdrawn. Only administrators can open it.
+
+A row with **Not in the index** is shared, but people and agents cannot find it. After a recent approval it appears with
+the next sync. Otherwise [the sync log](../production/#the-sync-log) says why. When Commonbook cannot check the index, the
+page says so once above the list.
 
 **Withdraw** asks for a confirmation that names the skill, then removes the files in its folder. Commonbook makes one
 commit on a new branch, opens a pull request for it and merges that at once.

@@ -76,6 +76,15 @@ them asks nobody to confirm again.
 To start, copy `integrations/portal-starter/` into a new repository, change the texts (the frontmatter comments that
 start with `# Adapt:` point at what to change), and point Commonbook at it.
 
+Two starter texts tell people what the optional Claude Code hook sends and what the server keeps:
+`faq/what-does-the-portal-store.md` and, before the install command, `connect/claude-code.md`. They say that the start of
+each task prompt is kept for 30 days and that secrets are not filtered out. They also say that the hook reports which
+suggested items it showed and which were used, also kept for 30 days, and that the weekly comparison of skills sends their
+names, folder names and descriptions, which are not stored. Change the 30 days when you set
+`COMMONBOOK_SEARCH_RETENTION_DAYS` to something else. The full list is under
+[What leaves your machine](../claude-code/#what-leaves-your-machine). A portal that already has its own copy of these files
+does not get the new texts by itself: copy them over.
+
 ### Where Commonbook reads it
 
 Choose one:
@@ -248,15 +257,32 @@ page keeps the portal's menu and light or dark choice.
 **Skills and MCP servers** uses the same hybrid search as the agents' `find_existing`, with a filter by kind and pages of
 20 results, at most five pages for a search. Without a search text it lists everything indexed by name. The search
 texts people type are not stored or logged by Commonbook, unlike the agents' searches. A reverse proxy in front of it does
-log them unless you [tell it not to](#behind-a-reverse-proxy). The portal does not apply the
-`COMMONBOOK_FIND_MIN_SIM` floor: a person sees the ranking and judges it. At most 2 portal searches run at once; a
+log them unless you [tell it not to](#behind-a-reverse-proxy).
+
+A search shows the items that reach the same floor as in `find_existing`
+([`COMMONBOOK_FIND_MIN_SIM`](../../reference/environment/), read when the server starts), and the items whose name looks
+like what was typed: "incidnet" still finds `incident-report`. An item that is there for its name only says "Did you mean
+this?", never "Best match". When nothing is left, the page says so and offers the whole catalogue and help. With
+`COMMONBOOK_FIND_MIN_SIM=0` there is no floor: every search then shows the closest items it has, however weak, the
+first one as "Best match", and names are not compared.
+
+A search can miss an item that is described in other words than you typed. Browsing without a search text leaves nothing
+out for that reason: it lists every item by name, up to 500 pages of 20 (choose a kind to get further in a larger index).
+
+At most 2 portal searches run at once; a
 search that waits 5 seconds for its turn gets a page that says to try again (429). The bound is on the work rather
 than per visitor, because behind a reverse proxy every visitor has the proxy's address; it keeps the agents' searches,
 which use the same model, from waiting behind people's searches, also with `COMMONBOOK_PORTAL_ACCESS=network`.
 Browsing without a search text is not bound: it does not use the model.
 
-An item's page shows its name, kind, summary, owners, version, repository, path and a link to it on the forge. For a
-skill or an MCP server in the [shared repository](../share-skills/), it also shows the shared text, as Markdown and as
+An item's page shows its name, kind, summary, owners, version, repository, path and a link to it on the forge. **How to
+use it** gives one sentence to copy and give to a connected assistant when the item is a skill or an MCP server that
+[`get_skill` or `get_mcp`](../../reference/mcp/) can fetch: it is in the [shared repository](../share-skills/), in the place
+where an approval puts it, and its text could be read. The sentence names the item and asks the assistant to show what it
+does and to wait for a yes. For every other item, and without skill sharing, the page says that connected assistants find
+the item when they search, and links to its repository.
+
+For a skill or an MCP server in the shared repository, the page also shows the shared text, as Markdown and as
 the exact text: the `SKILL.md` or `MCP.md` only. The other files of a shared skill are not shown on the page; an agent
 fetches them with `get_skill`. The `server.json` of a shared MCP server is not shown either. The text is read from the forge once per name and indexed commit and kept for 5
 minutes (a failed read for 30 seconds), at most 128 texts; one read runs at a time, and a page that waits more than

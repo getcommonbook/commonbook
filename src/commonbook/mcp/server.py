@@ -111,7 +111,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TextIO, get_args
 
@@ -194,6 +194,7 @@ PREVIEW_K = 5  # closest indexed items shown with a proposal
 # For reading a proposal and for the search, the wait for a turn included; together less than the 30 s the page waits.
 PREVIEW_READ_SECONDS = 15.0
 PREVIEW_SEARCH_SECONDS = 10.0
+INDEXED_SECONDS = 5.0  # how long the list of shared items waits to hear which of them are in the index
 NO_PREVIEW = "it was not ready in time, or something it needs is down"
 METRICS_CACHE_SECONDS = 30.0
 METRICS_WAIT_SECONDS = 5.0  # how long a scrape waits for the one before it; 503 after that
@@ -368,6 +369,8 @@ class CommonbookStore(Protocol):
     def record_hook_version(self, agent: str, hook: str | None) -> None: ...
 
     def skills_named(self, names: list[str]) -> list[dict]: ...
+
+    def items_of(self, repo: str) -> set[tuple[str, str]]: ...
 
     def close(self) -> None: ...
 
@@ -1130,14 +1133,34 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 caller.headers["Cache-Control"] = "no-store"
             return caller
 
-        async def shared_read(request: Request, read: Callable[..., dict], *args: str) -> JSONResponse:
+        async def shared_read(request: Request, read: Callable[..., dict], *args: str,
+                              then: Callable[[dict], Awaitable[None]] | None = None) -> JSONResponse:
+            """What `read` answers, after `then` added to it."""
             caller = shared_caller(request)
             if isinstance(caller, JSONResponse):
                 return caller
             try:
-                return JSONResponse(await run_in_threadpool(read, share_target, *args), headers=NO_STORE)
+                answer = await run_in_threadpool(read, share_target, *args)
             except share.ShareError as e:
                 return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
+            if then is not None:
+                await then(answer)
+            return JSONResponse(answer, headers=NO_STORE)
+
+        index_look = Turns(INDEXED_SECONDS)
+
+        async def add_indexed(answer: dict) -> None:
+            """Give every shared item "indexed": whether the index has it, as this item of the shared repository. None
+            when the database cannot be read in time: the list itself comes from the forge and does not need it."""
+            there = None
+            if answer["shared"]:
+                try:
+                    there = await index_look.run(lambda _: get_store().items_of(share_target.key))
+                except Exception as e:
+                    log.warning("shared: could not look up what is in the index (%s)", type(e).__name__)
+            for item in answer["shared"]:
+                place = (item["kind"], f"{share.SHARED[item['kind']][0]}/{item['name']}")
+                item["indexed"] = None if there is None else place in there
 
         async def shared_do(request: Request, action: Callable[..., str], *fields: str) -> JSONResponse:
             """Withdraw or restore: the body holds exactly `fields`, each an object id ("version" may be empty)."""
@@ -1172,7 +1195,7 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
 
         @server.custom_route(ADMIN_SHARED, methods=["GET"], include_in_schema=False)
         async def admin_shared(request: Request) -> JSONResponse:
-            return await shared_read(request, share.shelf)
+            return await shared_read(request, share.shelf, then=add_indexed)
 
         @server.custom_route(ADMIN_SHARED + "/{kind}/{name}/versions", methods=["GET"], include_in_schema=False)
         async def admin_shared_versions(request: Request) -> JSONResponse:

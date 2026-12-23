@@ -812,7 +812,8 @@ TREE_MAX = 20_000
 # Entries of the folder of one proposal, read recursively: every file brings at most DEPTH_MAX - 1 folders.
 FOLDER_ENTRIES_MAX = DEPTH_MAX * (FILES_MAX + 1)
 _TREE_MODE = "040000"
-_FILE_MODES = ("100644", "100755")  # a plain or an executable file; a symlink is 120000, a submodule 160000
+_EXECUTABLE = "100755"
+_FILE_MODES = ("100644", _EXECUTABLE)  # a plain or an executable file; a symlink is 120000, a submodule 160000
 # The longest review (review.py: 600 characters and 8 points of 200) takes 4 bytes a character and a third more as base64.
 REVIEW_MARK_MAX = 16_000
 _REVIEW_MARK = re.compile(rf"<!-- commonbook-review:([A-Za-z0-9+/=]{{1,{REVIEW_MARK_MAX}}}):([0-9a-f]{{64}}) -->")
@@ -1178,7 +1179,7 @@ def proposals(target: Target) -> list[dict]:
     """The open proposals, oldest first: id, kind, name, the text as proposed (under "skill_md" for both kinds),
     its extra files as [{"path", "text"}] sorted by path, for a new version of a shared skill what changes ("update", see
     _update_shown; its "files" are then only the added and changed ones), when, the pattern findings on every file (they may have
-    changed since they were sent) and the AI review when one was attached. Every text is read at the head commit
+    changed since they were sent), the facts a reviewer must not miss (_facts) and the AI review when one was attached. Every text is read at the head commit
     `sha`, the one approve() is bound to. A proposal whose text cannot be shown, for one because somebody changed it on
     the forge, holds its name too: it is listed with id, kind, name, sha, when, and "unreadable": True only, and reject()
     takes it."""
@@ -1212,20 +1213,70 @@ def _proposal_shown(target: Target, pull: dict, kind: str, name: str, sha: str, 
     if texts is None:
         return None
     text, extra, changes = texts
-    unusable = _unusable(text, kind, extra)
+    kept = _kept_server(target, kind, name, sha, changes)
+    unusable = _unusable(text, kind, extra, kept)
+    connection = _connection(dict(extra).get(SERVER_JSON, kept)) if kind == "mcp" else None
     return {"skill_md": text, "files": [{"path": path, "text": body} for path, body in extra],
             "update": _update_shown(target, kind, name, pull["merge_base"], changes) if changes else None,
             "checks": ([unusable] if unusable else []) + findings(text, extra, SHARED[kind][1]),
+            "facts": _facts(target, kind, name, sha, extra, changes, connection or [], cache),
             "review": _review_of(target, pull.get("body"), sha),
-            **({"connection": _connection(target, name, sha, extra, changes)} if kind == "mcp" else {})}
+            **({"connection": connection} if kind == "mcp" else {})}
 
 
-def _connection(target: Target, name: str, sha: str, extra: list[tuple[str, str]], changes: Update | None) -> list[str] | None:
+# What counts as a script, by its path or its first line: better one too many than one that is not named. The endings are
+# of languages whose source is run as it is; one that is compiled first (go, rs, java) is not here. The docs name them all.
+SCRIPT_FOLDER = "scripts"
+SCRIPT_ENDINGS = frozenset((
+    "applescript", "awk", "bash", "bat", "cjs", "cmd", "command", "csh", "cts", "exs", "fish", "jl", "js", "jsx", "ksh", "lua",
+    "mjs", "mk", "mts", "php", "pl", "ps1", "psm1", "py", "pyw", "r", "rb", "sh", "tcl", "tcsh", "ts", "tsx", "vbs", "zsh"))
+SCRIPT_NAMES = ("gnumakefile", "makefile", "rakefile")  # in full: files with commands that a tool runs
+
+
+def is_script(path: str, text: str) -> bool:
+    """Whether a file of a proposal is called a script: it is in a folder "scripts", its name has an ending of
+    SCRIPT_ENDINGS or is one of SCRIPT_NAMES, or its first line with text starts with #!. Dots and spaces at the end of
+    a name do not count: Windows leaves them out. Commands inside a Markdown text are not seen."""
+    *folders, name = (part.rstrip(". ") for part in path.lower().split("/"))
+    return (SCRIPT_FOLDER in folders or name in SCRIPT_NAMES or ("." in name and name.rpartition(".")[2] in SCRIPT_ENDINGS)
+            or text.removeprefix("\ufeff").lstrip().startswith("#!"))
+
+
+def _facts(target: Target, kind: str, name: str, sha: str, extra: list[tuple[str, str]], changes: Update | None,
+           connection: list[str], cache: dict) -> dict[str, list[str]]:
+    """What a reviewer must not miss, without a judgement: the paths that are scripts (is_script), the paths marked as
+    executable in git, and the lines of `connection` that say where an MCP server connects to or which package it
+    starts. Of a new version only the files it adds or changes. The marks come from the tree listings that
+    _proposal_files left in `cache`, so this asks the forge nothing more."""
+    folder, main, _ = SHARED[kind]
+    oid = _folder_id(target, sha, folder, name, cache)
+    listing = (_tree(target, oid, cache, recursive=True, most=FOLDER_ENTRIES_MAX) if oid else None) or {}
+    brought = [path for path, _ in extra] + ([main] if changes is None or main in changes.changed else [])
+    return {"scripts": [path for path, text in extra if is_script(path, text)],
+            "executable": sorted(path for path in brought if path in listing and listing[path][0] == _EXECUTABLE),
+            "connects": [line for line in connection if line.startswith(("Connects to ", "Installs and runs the "))]}
+
+
+def _server_text(target: Target, name: str, sha: str) -> str:
+    """The server.json of the MCP server `name` at commit `sha`; "", which breaks a rule, when it is not a text file or is
+    too big to read."""
+    try:
+        return _text_at(target, f"{SHARED['mcp'][0]}/{name}/{SERVER_JSON}", sha) or ""
+    except _AnswerTooLong:
+        return ""
+
+
+def _kept_server(target: Target, kind: str, name: str, sha: str, changes: Update | None) -> str | None:
+    """The server.json that a new version of an MCP server leaves as it is, None when there is none. Approving shares it
+    again, and it can break a rule: somebody pushed it, or the rules became stricter."""
+    if kind != "mcp" or changes is None or SERVER_JSON not in changes.same:
+        return None
+    return _server_text(target, name, sha)
+
+
+def _connection(text: str | None) -> list[str] | None:
     """What the server.json of a proposed MCP server says, in lines for a person; None when it has none, and no lines
     when it breaks a rule (the checks say which)."""
-    text = dict(extra).get(SERVER_JSON)
-    if text is None and changes is not None and SERVER_JSON in changes.same:
-        text = _text_at(target, f"{SHARED['mcp'][0]}/{name}/{SERVER_JSON}", sha) or ""
     if text is None:
         return None
     try:
@@ -1234,18 +1285,24 @@ def _connection(target: Target, name: str, sha: str, extra: list[tuple[str, str]
         return []
 
 
-def _unusable(text: str, kind: str, extra: Iterable[tuple[str, str]] = ()) -> str | None:
+def _unusable(text: str, kind: str, extra: Iterable[tuple[str, str]] = (), kept: str | None = None) -> str | None:
     """Why the index could not list this SKILL.md or MCP.md by its name and description (changed on the forge, or
-    proposed before share_skill read it as the index does), or why the server.json beside an MCP.md breaks a rule; None
-    when both can be used."""
+    proposed before share_skill read it as the index does), or why the server.json beside an MCP.md breaks a rule, the
+    one it brings or the one it leaves as it is (`kept`, _kept_server); None when all can be used."""
+    problems = []
     try:
         frontmatter(text, SHARED[kind][1])
-        for path, body in extra if kind == "mcp" else ():
-            if path == SERVER_JSON:
-                server_json_of(body)
     except ShareError as e:
-        return str(e)
-    return None
+        problems.append(str(e))
+    brought = dict(extra).get(SERVER_JSON) if kind == "mcp" else None
+    server = kept if brought is None else brought
+    if server is not None:
+        try:
+            server_json_of(server)
+        except ShareError as e:
+            problems.append(str(e) if brought is not None else
+                            f"{e} (this new version does not change it; one that repairs or removes it can be approved)")
+    return "; ".join(problems) or None
 
 
 @_forge("list the handled proposals")
@@ -1321,7 +1378,7 @@ def approve(target: Target, number: int, sha: str) -> str:
     that changed since is refused, and the forge is told to merge that commit only. Every file the pull request
     changes must be a file of the proposal's folder (see _proposal_files), so what is merged is what the admin page
     showed. A new version is refused when the skill itself changed since it was proposed: the forge would mix the two
-    into a text nobody read. So is one the index could not list by its name. Returns the folder name; ShareError with
+    into a text nobody read. So is one the index could not list by its name, or with a server.json that breaks a rule. Returns the folder name; ShareError with
     `made` when it was merged but the main file is not there, because somebody changed the forge at the same moment."""
     kind, name, pull = _open_proposal(target, number)
     current = _head_sha(pull)
@@ -1330,7 +1387,7 @@ def approve(target: Target, number: int, sha: str) -> str:
         raise ShareError("this proposal is no longer there", 404)
     if not sha or sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
-    unusable = _unusable(texts[0], kind, texts[1])
+    unusable = _unusable(texts[0], kind, texts[1], _kept_server(target, kind, name, current, texts[2]))
     if unusable:
         raise ShareError(f"{unusable}. Reject this proposal and have it proposed again", 409)
     with _one_write():
@@ -1485,7 +1542,7 @@ def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unin
     if kind == "mcp":
         deadline.check()
         try:
-            server = _text_at(target, f"{path}/{SERVER_JSON}", sha) or ""  # "": not a text file, so refused
+            server = _server_text(target, name, sha)
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise

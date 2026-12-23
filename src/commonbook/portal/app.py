@@ -510,6 +510,7 @@ class Portal:
         self._tables = False
         self._tables_lock = threading.Lock()
         self._search_gate: anyio.Semaphore | None = None  # made on first use, inside the running loop
+        self.floor = results.find_min_sim()  # the floor of find_existing
 
     # (path, methods, what it needs, handler). Every route of the portal is here, and only here.
     @property
@@ -690,8 +691,9 @@ class Portal:
                     if not self._tables:
                         store.ensure_portal_tables()  # type: ignore[attr-defined]
                         self._tables = True
-            if method == "find":  # the search agents get: results.find, the same grouping of copies
-                return results.find(store, *args)
+            if method == "find":  # the search agents get, with its floor, plus names that look like the query
+                query, k, kinds = args
+                return results.find_shown(store, query, k, self.floor, kinds)  # type: ignore[arg-type]
             return getattr(store, method)(*args)
         try:
             return await run_in_threadpool(call)
@@ -991,8 +993,9 @@ class Portal:
                       else f'<p>{esc(t("confirmed_all"))}</p><a class="btn soft" href="{esc(GUIDELINES_PATH)}">'
                            f'{esc(t("my_confirmations"))}</a>')
             body = fmt("confirmed_banner_body", {"when": when(at)}, title=doc.title)
-            parts.append(f'<div class="confirmed" role="status"><span class="big">{icon("check")}'
-                         f'{esc(t("confirmed_banner_title"))}</span><p>{body}</p><div class="next">{follow}</div></div>\n')
+            parts.append(f'<div class="confirmed" role="status"><span class="big">{icon("check")}</span>'
+                         f'<div><p class="title">{esc(t("confirmed_banner_title"))}</p><p>{body}</p></div>'
+                         f'<div class="next">{follow}</div></div>\n')
         parts.append(pages.breadcrumb([(t("guidelines_title"), esc(GUIDELINES_PATH)), (doc.title, None)]))
         parts.append(f"<h1>{esc(doc.title)}</h1>\n")
         line = self.status_chip(status) if not store_down else ""
@@ -1008,9 +1011,9 @@ class Portal:
             parts.append(pages.state("alert", t("catalog_unavailable_title"), [t("catalog_unavailable")], err=True,
                                      level=2))
         elif kind == "confirmed":
-            parts.append(f'<section class="confirmed end" id="confirm"><p class="big">{icon("check")}'
+            parts.append(f'<section class="confirmed end" id="confirm"><span class="big">{icon("check")}</span><div><p>'
                          + fmt("guideline_confirmed", {"when": when(at)})
-                         + f'</p><p>{esc(t("guideline_confirmed_more"))}</p></section>\n')
+                         + f'</p><p>{esc(t("guideline_confirmed_more"))}</p></div></section>\n')
         elif viewer.signed_in:
             reread = "<p>" + fmt("guideline_changed", {"when": when(at)}) + "</p>" \
                 if kind == "changed" else ""
@@ -1177,6 +1180,8 @@ class Portal:
             facts.append(esc(plural("item_also_in", len(h["also_in"]))))
         facts.append(esc(h["repo"]))
         tags = chip(_kind(h["kind"]), "line", ico) + (" " + chip(t("catalog_best"), "sun") if best else "")
+        if raw.get("by_name"):  # found for its name only: a guess, not a match
+            tags += " " + chip(t("catalog_by_name"), "line")
         return (f'<li class="result{" best" if best else ""}"><{tag}><a href="{self.item_link(raw)}">{esc(h["name"])}</a></{tag}>'
                 f'<p class="tags">{tags}</p>' + (f"<p>{esc(h['summary'])}</p>" if h["summary"] else "")
                 + f'<p class="meta">{" · ".join(facts)}</p></li>\n')
@@ -1189,10 +1194,6 @@ class Portal:
         number = int(raw_page) if raw_page.isascii() and raw_page.isdigit() and 0 < len(raw_page) < 5 else 1
         number = max(1, min(number, SEARCH_PAGES if query else BROWSE_PAGES))
         kinds = [kind] if kind else None
-        if query:
-            title = t("catalog_title_results", query=query, page=number)
-        else:
-            title = t("catalog_title") if number == 1 else t("catalog_title_page", page=number)
         hidden = f'<input type="hidden" name="kind" value="{esc(kind)}">' if kind else ""
         form = (f'<search class="find"><form method="get" action="{esc(CATALOG_PATH)}">'
                 f'<label for="catalog-q">{esc(t("catalog_search"))}</label><div class="bigsearch">{icon("search")}'
@@ -1238,26 +1239,35 @@ class Portal:
         hits = list(found)  # type: ignore[call-overload]
         capped = False
         if query:
+            number = min(number, max(1, -(-len(hits) // PAGE_SIZE)))  # past the end: the last page there is
+            title = t("catalog_title_results", query=query, page=number)
+            heading = t("catalog_results_for", query=query)
+            if hits and all(h.get("by_name") for h in hits):
+                heading = t("catalog_names_for", query=query)
             more = len(hits) > number * PAGE_SIZE and number < SEARCH_PAGES
             capped = len(hits) > number * PAGE_SIZE and number == SEARCH_PAGES
             hits = hits[(number - 1) * PAGE_SIZE: number * PAGE_SIZE]
         else:
+            title = t("catalog_title") if number == 1 else t("catalog_title_page", page=number)
+            heading = t("catalog_browse")
             more = len(hits) > PAGE_SIZE and number < BROWSE_PAGES
             hits = hits[:PAGE_SIZE]
-        heading = t("catalog_results_for", query=query) if query else t("catalog_browse")
-        body = [head, f'<h2 class="sec">{esc(heading)}</h2>\n']
+        body = [head]
+        if hits or not query:
+            body.append(f'<h2 class="sec">{esc(heading)}</h2>\n')
         if hits:
             tag = "ol" if query else "ul"
-            items = "".join(self.result(raw, best=bool(query) and number == 1 and i == 0) for i, raw in enumerate(hits))
+            items = "".join(self.result(raw, best=bool(query) and number == 1 and i == 0 and not raw.get("by_name"))
+                            for i, raw in enumerate(hits))
             body.append(f'<{tag} class="results">{items}</{tag}>\n')
-        elif query and kind:
-            body.append(pages.state("search", t("catalog_none_kind", query=query, kinds=_kind(kind, "kinds")), [],
-                                    f'<a class="btn" href="{link(CATALOG_PATH, base)}">{esc(t("catalog_all_kinds_link"))}</a>',
-                                    level=3))
         elif query:
-            tips = f'<a class="btn soft" href="{esc(CATALOG_PATH)}">{esc(t("catalog_tip_browse"))}</a>'
-            body.append(pages.state("search", t("catalog_none_query", query=query), [t("catalog_tip_words")], tips,
-                                    level=3))
+            none = (t("catalog_none_kind", query=query, kinds=_kind(kind, "kinds")) if kind
+                    else t("catalog_none_query", query=query))
+            ways = [(link(CATALOG_PATH, base), "catalog_all_kinds_link")] if kind else []
+            ways += [(esc(CATALOG_PATH), "catalog_tip_browse"), (esc(FAQ_PATH + "#" + HELP_ID), "catalog_tip_help")]
+            body.append(pages.state("search", none, [t("catalog_tip_words")], " ".join(
+                f'<a class="btn{" soft" if i else ""}" href="{href}">{esc(t(key))}</a>'
+                for i, (href, key) in enumerate(ways)), level=2))
         else:
             body.append(pages.state("inbox", t("catalog_empty_kind") if kind else t("catalog_empty"), [], level=3))
         if capped:
@@ -1282,6 +1292,29 @@ class Portal:
         back = f'<a class="btn" href="{esc(CATALOG_PATH)}">{esc(t("catalog_title"))}</a>'
         return await self.render(request, 404, viewer, CATALOG_PATH, title,
                                  pages.state("search", title, [t("item_gone")], back))
+
+    @staticmethod
+    def fetch_name(row: Mapping[str, object], shown: str, text: str) -> str:
+        """The name with which get_skill or get_mcp gives this item of the shared repository, whose text is `text`; ""
+        when they do not. They look in the folder that share.slug makes of a name: that is the name on the page
+        (`shown`), or else the folder's own name, also when a quote in the name would end the quoted name early."""
+        kind, path = str(row.get("kind") or ""), str(row.get("path") or "")
+        if not share.approved_place(kind, path):
+            return ""
+        if kind == "mcp":
+            from ..mcp.server import fence_safe_text  # here: that module imports this one
+            try:
+                fence_safe_text(text)
+            except share.ShareError:  # get_mcp refuses this text
+                return ""
+        folder = posixpath.basename(path)
+        for name in (shown, folder):
+            try:
+                if share.slug(name) == folder and not set(name) & set("\"“”"):
+                    return name
+            except share.ShareError:  # a name no folder can have
+                continue
+        return ""
 
     async def item(self, request: Request, viewer: Viewer) -> Response:
         repo, kind, path = (request.query_params.get(k) or "" for k in ("repo", "kind", "path"))
@@ -1315,9 +1348,21 @@ class Portal:
                      + (f'<p class="lede">{esc(h["summary"])}</p>' if h["summary"] else "")
                      + f'{ask}<div class="actions" data-copy-link="{self_link}" data-copy-label="{esc(t("copy_link"))}">'
                      f"{actions}</div></div>\n")
-        use = [f'<p>{esc(t("item_use_agent"))} <a href="{esc(CONNECT_PATH)}">{esc(t("item_use_connect"))}</a></p>']
-        if h["web_url"]:
-            use.append(f'<p><a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(t("item_use_repo"))}</a></p>')
+        is_shared = (kind in ("skill", "mcp") and self.share_target is not None
+                     and bool(share.shared_path(self.share_target, row)))
+        found = None
+        if is_shared and self.shared is not None:
+            folder = posixpath.basename(str(row.get("path") or "").rstrip("/"))
+            found = await run_in_threadpool(self.shared.get, kind, folder, str(row.get("commit_sha") or ""))
+        fetch = self.fetch_name(row, h["name"], found[0]) if found is not None else ""
+        connect = f'<a href="{esc(CONNECT_PATH)}">{esc(t("item_use_connect"))}</a>'
+        if fetch:
+            use = [f'<p>{esc(t("item_use_first"))} {connect}</p><p>{esc(t("item_use_say"))}</p>'
+                   f'<p class="say" data-copy="{esc(t("item_use_copy"))}">{esc(t(f"item_use_say_{kind}", name=fetch))}</p>']
+        else:
+            use = [f'<p>{esc(t("item_use_agent"))} {connect}</p>']
+            if h["web_url"]:
+                use.append(f'<p><a href="{esc(h["web_url"])}" rel="nofollow noopener noreferrer">{esc(t("item_use_repo"))}</a></p>')
         parts.append(f'<section aria-labelledby="use-h"><h2 id="use-h">{esc(t("item_use"))}</h2>{"".join(use)}</section>\n')
         facts = [(t("item_owners"), esc(owners or t("item_owners_unknown")))]
         ago = pages.age(h.get("last_commit"))
@@ -1329,11 +1374,8 @@ class Portal:
         facts.append((t("item_path"), f'<code class="mono">{esc(h["path"])}</code>'))
         parts.append(f'<section aria-labelledby="facts-h"><h2 id="facts-h">{esc(t("item_details"))}</h2><dl class="facts">'
                      + "".join(f"<dt>{esc(k)}</dt><dd>{v}</dd>" for k, v in facts) + "</dl></section>\n")
-        if (kind in ("skill", "mcp") and self.shared is not None and self.share_target is not None
-                and share.shared_path(self.share_target, row)):
+        if is_shared:
             parts.append(f"<h2>{esc(t('item_text'))}</h2>\n")
-            name = posixpath.basename(str(row.get("path") or "").rstrip("/"))
-            found = await run_in_threadpool(self.shared.get, kind, name, str(row.get("commit_sha") or ""))
             if found is None:
                 parts.append(pages.paragraphs(t("item_text_unavailable"), cls="error"))
             else:

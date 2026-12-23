@@ -139,9 +139,63 @@ what happened, including:
   `state.json` was lost (see below). They leave the list once they index successfully.
 - `refused` (in `index`): items that are not indexed because they hold a secret, with the path, the line and the kind of
   secret, never the value. Every cycle lists them until the file is right (see [Configure](../configure/#secrets)).
+- `unreadable` (in `index`): what could not be read as a skill or MCP server, with the path and never the text. Every cycle
+  lists it until the file is right. That is each `SKILL.md`, and each `MCP.md` that sets a name or description, whose
+  frontmatter (the block between the `---` lines at the top) cannot be read. In the shared repository it is also every
+  other folder directly in `skills/` or `mcps/` that is not indexed. See [below](#frontmatter-that-cannot-be-read).
 - `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS file was not read in full or
   whose lookups ran out of budget, so some artifacts show the repository owner instead of their CODEOWNERS owner (see
   [Configure](../configure/#codeowners)).
+
+### Frontmatter that cannot be read
+
+A file that was pushed straight to git, without a proposal, can have frontmatter that is not valid YAML. The usual cause is
+a colon in a text without quotes: `description: Reads tickets in the service desk: search, open`. Commonbook does not guess
+what was meant:
+
+- A skill stays in the index under the name of its folder. Its summary is the first paragraph after the frontmatter, or
+  empty.
+- An MCP server is not in the index. The [list of shared items](../../reference/mcp/#admin-page) in the admin API says so
+  with `"indexed": false`.
+
+The sync log then has a line such as this one in `index.unreadable`:
+
+```text
+git.example/acme/shared: mcps/tickets/MCP.md line 3: the frontmatter cannot be read, so it is not indexed as an MCP server
+```
+
+Put the text between double quotes, or write `description: >` and put the text on the next line, indented. The line goes
+away in the first cycle after that commit. The first `---` must be the very start of the file: when the log names the line
+with that `---`, remove the empty lines or spaces before it. Without a line number, the closing `---` is missing, the block is no list of
+fields, or the block (64 KB) or the file (500 KB) is too long.
+
+### Shared but not in the index
+
+In the shared repository, every folder directly in `skills/` or `mcps/` that a cycle did not index has a line that says why,
+also when the [list of shared items](../../reference/mcp/#admin-page) leaves it out. A secret is in `index.refused`,
+frontmatter that cannot be read in `index.unreadable`, and these are there too:
+
+```text
+git.example/acme/shared: mcps/tickets is not indexed: its MCP.md has no frontmatter with both a name and a description
+git.example/acme/shared: skills/team is not indexed: it has no SKILL.md; skills/team/one/SKILL.md must be skills/one/SKILL.md
+```
+
+| The line says | What to do |
+|---|---|
+| `its MCP.md has no frontmatter with both a name and a description` | add the one that is missing, or write it as plain text |
+| `its skill.md must be called SKILL.md, with exactly these capitals` (or `MCP.md`) | rename the file |
+| `it has no SKILL.md` or `it has no MCP.md` | add the file at the top of that folder, or remove the folder |
+| `... must be skills/one/SKILL.md` (or `mcps/...`) | move the whole folder of that file: a skill sits directly in `skills/`, an MCP server directly in `mcps/` |
+| `a symbolic link, and those are not followed` | put the file or folder itself there |
+| `it is a git submodule, and those are not read` | put the files themselves there |
+| `a folder with this name is never read` | rename the folder: `node_modules`, or a name that starts with a dot |
+
+A folder that only groups skills or MCP servers has no line when `index_found` puts one of those in the index.
+
+When the whole repository could not be read or loaded, the reason is in `index.failed` or `db.failed` instead. In other
+repositories an `MCP.md` without frontmatter is an ordinary document, and nothing is reported.
+
+### What the job repairs itself
 
 The job repairs its own files. A cached clone that git cannot update, for example after a run that was stopped
 half-way, is made again. It removes only copies and index files that it can tell it made. When another folder stands in the

@@ -74,7 +74,8 @@ very close match on meaning is kept near the top even when its words differ. Cop
 repositories are grouped into one hit.
 
 `find_existing` leaves out hits with a cosine similarity below 0.40 (`COMMONBOOK_FIND_MIN_SIM`). When nothing is left, it
-says so and gives the best score it saw.
+says so and gives the best score it saw. The search in the [portal](../../guides/portal/) uses the same limit, and also shows
+an item whose name looks like what you typed.
 
 ## Reuse, extend or build
 

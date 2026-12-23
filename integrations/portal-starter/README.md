@@ -31,5 +31,8 @@ is asked to confirm again. Changing only `order`, `summary`, `updated` or `chang
 
 `faq/what-is-commonbook.md` says that everything listed was approved. Change that sentence when you use `index_found`.
 
+`faq/what-does-the-portal-store.md` and `connect/claude-code.md` say what the Claude Code hook sends and that the server keeps
+it for 30 days. Change that number when you set `COMMONBOOK_SEARCH_RETENTION_DAYS` to something else.
+
 Raw HTML in these files is shown as text, images are shown as their description, and links work only for `https:`,
 `http:`, `mailto:` and links within the portal.

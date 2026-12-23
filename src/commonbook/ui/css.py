@@ -290,11 +290,13 @@ FLOWS = """
 .confirm p{margin:0}
 .confirmed{background:var(--teal-tint);border-radius:var(--r-band);padding:clamp(var(--s5),4vw,var(--s6));display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s4);align-items:center;margin-block:var(--s4) var(--s6)}
 .confirmed.end{margin-block:var(--s6) 0}
+.confirmed>div{min-inline-size:0;overflow-wrap:anywhere}
+.confirmed>.next{grid-column:1/-1}
 .confirmed .big{display:grid;place-items:center;inline-size:4rem;block-size:4rem;border-radius:50%;background:var(--accent);color:var(--on-accent)}
 .confirmed .big .i{inline-size:2rem;block-size:2rem}
 .confirmed p{margin:0}
 .confirmed .title{font:700 var(--t-xl)/1.2 var(--round)}
-.confirmed a{color:var(--accent-2)}
+.confirmed a:not(.btn){color:var(--accent-2)}
 .prevnext{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--s3);margin-block-start:var(--s6)}
 .qa{display:grid;gap:var(--s3);max-inline-size:52rem;margin-block-end:var(--s6)}
 .qa details{background:var(--surface);border:1px solid var(--line);border-radius:16px;scroll-margin-block-start:var(--s4)}
@@ -373,6 +375,7 @@ p.ask{display:flex;gap:var(--s2);align-items:center;margin:0;font-weight:600}
 .copyrow label{flex-basis:100%;font-weight:700}
 .copyrow+h2{margin-block-start:var(--s6)}
 .itemhero~section{max-inline-size:46rem}
+.say{background:var(--surface);border:2px solid var(--field);border-radius:var(--r-btn);padding:var(--s3) var(--s4);margin-block:0 var(--s2);overflow-wrap:anywhere;-webkit-user-select:all;user-select:all}
 .pagehead p.meta{font-size:var(--t-s)}
 .changed{display:flex;gap:var(--s3);align-items:flex-start}
 .changed>.i{color:var(--sun-ink);margin-block-start:.2rem}
