@@ -36,8 +36,9 @@ from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
-from ..indexer.detect import NAME_CHARS, FrontmatterError, clean_line, hidden, read_frontmatter
-from .forges import _OPENER, check_url
+from ..indexer.codeowners import GITEA_LOCATIONS
+from ..indexer.detect import MAX_BYTES, NAME_CHARS, Deadline, FrontmatterError, clean_line, hidden, read_frontmatter
+from .forges import _OPENER, Repo, check_url
 
 log = logging.getLogger("commonbook.share")
 
@@ -851,15 +852,20 @@ def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
 def _text_at(target: Target, path: str, ref: str | None) -> str | None:
     """The text of one file of the shared repository at `ref` (the default branch for None); None when it is not a
     plain file (a symlink or a submodule) or not UTF-8 text."""
+    content = _base64_at(target, path, ref)
+    try:
+        return None if content is None else base64.b64decode(content).decode("utf-8")
+    except ValueError:  # bad base64 or not UTF-8 (UnicodeDecodeError is a ValueError)
+        return None
+
+
+def _base64_at(target: Target, path: str, ref: str | None) -> str | None:
     query = "?" + urllib.parse.urlencode({"ref": ref}) if ref else ""
     answer = _call(target, "GET", f"/contents/{urllib.parse.quote(path)}{query}")
     content = answer.get("content")
     if answer.get("type") != "file" or not isinstance(content, str):
         return None
-    try:
-        return base64.b64decode(content).decode("utf-8")
-    except ValueError:  # bad base64 or not UTF-8 (UnicodeDecodeError is a ValueError)
-        return None
+    return content
 
 
 def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
@@ -1087,21 +1093,72 @@ def reject(target: Target, number: int) -> str:
     return name
 
 
-@_forge("read the proposal")
-def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]], Update | None]:
-    """(folder name, SKILL.md or MCP.md text, extra files, what a new version does to the files) of one open proposal at commit `sha`, the one the
-    administrator was shown, read with the same checks as approve()."""
+def _shown_proposal(target: Target, number: int, sha: str) -> tuple[str, str, dict, str]:
+    """(kind, name, pull request, default branch) of one open proposal that is still at commit `sha`, the one the
+    administrator was shown."""
     pull = _call(target, "GET", f"/pulls/{number}")
-    what = _proposal(pull, target, _default_branch(target))
+    default = _default_branch(target)
+    what = _proposal(pull, target, default)
     current = _head_sha(pull)
     if what is None or not current:
         raise ShareError("this proposal is no longer there", 404)
     if sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
-    texts = _proposal_texts(target, pull, *what, sha)
+    return *what, pull, default
+
+
+@_forge("read the proposal")
+def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]], Update | None]:
+    """(folder name, SKILL.md or MCP.md text, extra files, what a new version does to the files) of one open proposal at commit `sha`, the one the
+    administrator was shown, read with the same checks as approve()."""
+    kind, name, pull, _ = _shown_proposal(target, number, sha)
+    texts = _proposal_texts(target, pull, kind, name, sha)
     if texts is None:
         raise ShareError("this proposal is no longer there", 404)
-    return what[1], *texts
+    return name, *texts
+
+
+@dataclass(frozen=True)
+class Unindexed:
+    """What the indexer needs of an open proposal to say how it would record it (Previews in mcp/server.py)."""
+    repo: Repo
+    kind: str
+    path: str  # its folder in the shared repository
+    update: bool  # a new version of a shared skill
+    files: dict[str, bytes]  # path in the repository -> content: the SKILL.md or MCP.md, and CODEOWNERS
+    problem: str | None  # why the index cannot read its name and description as they are written
+
+
+@_forge("read the proposal")
+def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unindexed:
+    """One open proposal at commit `sha`, for the indexer. The other files of a skill are not read: the indexer makes
+    no entries from the files of a skill folder, and check_path refuses the names it would. CODEOWNERS comes from the
+    default branch, where the indexer reads it after the merge. `deadline` is checked between the calls."""
+    kind, name, pull, default = _shown_proposal(target, number, sha)
+    deadline.check()
+    folder, file, _ = SHARED[kind]
+    path = f"{folder}/{name}"
+    text = _text_at(target, f"{path}/{file}", sha)
+    if text is None:
+        raise ShareError("this proposal is no longer there", 404)
+    files = {f"{path}/{file}": text.encode()}
+    for place in GITEA_LOCATIONS:  # the first one that the indexer can read counts (codeowners.load)
+        deadline.check()
+        try:
+            content = _base64_at(target, place, default)
+        except _AnswerTooLong:  # more than the indexer reads
+            continue
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            continue
+        raw = base64.b64decode(content) if content is not None else None
+        if raw is not None and len(raw) <= MAX_BYTES:
+            files[place] = raw
+            break
+    full_name = pull["head"]["repo"]["full_name"]  # as the forge writes it, which is what the index holds
+    repo = Repo("gitea", full_name, "", default, f"{target.base_url}/{full_name}")
+    return Unindexed(repo, kind, path, _is_update(pull), files, _unusable(text, kind))
 
 
 @_forge("store the review")
@@ -1266,12 +1323,17 @@ NOT_WHOLE = "it has too many or too large files for get_skill to give it whole"
 NOT_NOW = "the shared skills could not be read in time; the next scan tries again"
 
 
+def shared_path(target: Target, row: Mapping[str, object]) -> str:
+    """The path of an indexed item in the shared repository; "" for one of another repository. The host is not
+    compared: the server may reach the forge at another address than the indexer."""
+    return str(row.get("path") or "") if str(row.get("repo") or "").partition("/")[2].lower() == target.repo.lower() else ""
+
+
 def shared_folder(target: Target, row: Mapping[str, object]) -> str:
     """The folder name of an indexed skill in the shared repository, when get_skill gives that skill by its indexed
-    name; "" for any other. The host is not compared: the server may reach the forge at another address than the
-    indexer."""
-    folder, _, name = str(row.get("path") or "").partition("/")
-    if folder != SHARED["skill"][0] or str(row.get("repo") or "").partition("/")[2].lower() != target.repo.lower():
+    name; "" for any other."""
+    folder, _, name = shared_path(target, row).partition("/")
+    if folder != SHARED["skill"][0]:
         return ""
     try:
         return name if slug(str(row.get("name") or "")) == name else ""

@@ -100,10 +100,12 @@ import posixpath
 import re
 import unicodedata
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Annotated, Literal, Protocol, TextIO, get_args
 
 import anyio
@@ -121,7 +123,8 @@ from .. import __version__
 from .. import portal as portal_mod
 from .. import review as review_mod
 from ..db.store import KINDS, OUTCOMES, Store, check_event, check_signal
-from ..indexer.detect import SUMMARY_CHARS, clean_line
+from ..indexer.detect import SUMMARY_CHARS, Deadline, clean_line
+from ..indexer.run import read_tree
 from ..search import embed, results
 from ..search.results import FENCE_BEGIN, FENCE_END, FIND_MIN_SIM_DEFAULT, agent_prefixes, find_min_sim, gate_on
 from ..search.results import similarity as _similarity
@@ -145,7 +148,7 @@ OPEN_PATHS = frozenset({HEALTH_PATH, METRICS_PATH, ADMIN_PATH, ADMIN_CONFIG})
 # Open only when sign-in with an identity provider is configured; each route checks the session or the sign-in itself.
 OIDC_OPEN_PATHS = frozenset({oidc_mod.LOGIN_PATH, oidc_mod.CALLBACK_PATH, oidc_mod.LOGOUT_PATH, oidc_mod.ME_PATH})
 # The admin API paths a session cookie may reach without a bearer token, matched against the whole path.
-ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/handled|/[0-9]+/(?:approve|reject|review))?|" + accounts_mod.SESSION_PATHS
+ADMIN_SESSION_PATHS = re.compile(re.escape(ADMIN_API) + r"(?:/handled|/[0-9]+/(?:approve|reject|review|preview))?|" + accounts_mod.SESSION_PATHS
                                  + "|" + confirmations_mod.SESSION_PATHS + "|" + review_mod.SESSION_PATHS)
 ADMIN_SESSION_KEY = "commonbook.admin_session"  # set by AdminSessions in the ASGI scope: an oidc.Session
 # The 403 text for a token that is not an administrator; the admin page goes back to sign-in on exactly this text.
@@ -176,6 +179,9 @@ SKILL_SIMILAR_ENV = "COMMONBOOK_SKILL_SIMILAR_MIN_SIM"
 # Cosine similarity at which an indexed skill counts as "probably the same thing" as a local one. Higher than
 # find_existing's floor on purpose: that one asks "is this relevant", this one "is this a duplicate".
 SKILL_SIMILAR_DEFAULT = 0.75
+PREVIEW_K = 5  # closest indexed items shown with a proposal
+PREVIEW_SECONDS = 10.0  # for each of the two parts of a preview; together less than the 30 s the admin page waits
+NO_PREVIEW = "it was not ready in time, or something it needs is down; refresh the page to try again"
 METRICS_CACHE_SECONDS = 30.0
 METRICS_WAIT_SECONDS = 5.0  # how long a scrape waits for the one before it; 503 after that
 OPEN_WAIT_SECONDS = 15.0  # how long calls wait for the store to open for the first time (OneStore)
@@ -987,6 +993,22 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
         async def admin_reject(request: Request) -> JSONResponse:
             return await admin_do(request, share.reject, request.path_params["number"])
 
+        previews = Previews(share_target, get_store, floor)  # type: ignore[arg-type]
+
+        @server.custom_route(ADMIN_API + "/{number:int}/preview", methods=["GET"], include_in_schema=False)
+        async def admin_preview(request: Request) -> JSONResponse:
+            """What approving this proposal, at the commit the page shows, would put in the index."""
+            caller = admin_caller(request)
+            if isinstance(caller, JSONResponse):
+                return caller
+            sha = request.query_params.get("sha", "")
+            if not share._SHA.fullmatch(sha):
+                return JSONResponse({"error": "name the commit you were shown as ?sha=..."}, status_code=400)
+            try:
+                return JSONResponse(await previews.of(request.path_params["number"], sha), headers=NO_STORE)
+            except share.ShareError as e:
+                return JSONResponse({"error": str(e)}, status_code=e.status, headers=NO_STORE)
+
         def review_start(number: int, sha: str) -> str:
             """Start the AI review of the proposal at the commit the administrator was shown; its folder name."""
             judge = current_judge()
@@ -1529,6 +1551,85 @@ def hint_hit(group: dict) -> dict:
             "path": clean["path"], "web_url": clean["web_url"], "summary": summary,
             "sim": round(float(sim), 3) if isinstance(sim, (int, float)) else None,
             "copies": group.get("copies") or 0}
+
+
+# ---------- the preview of a proposal ----------
+def preview_entry(target: share.Target, number: int, sha: str) -> tuple[share.Unindexed, dict | None]:
+    """One open proposal, and the row the indexer itself makes from it (None: it makes none). The indexer reads files,
+    so the SKILL.md or MCP.md and CODEOWNERS stand in a temporary folder while it does; nothing of them is run."""
+    deadline = Deadline(PREVIEW_SECONDS)
+    proposal = share.unindexed(target, number, sha, deadline)
+    with tempfile.TemporaryDirectory(prefix="commonbook-preview-") as folder:
+        root = Path(folder)
+        for path, content in proposal.files.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes(content)
+        _, rows = read_tree(proposal.repo, root, sha, deadline)
+    return proposal, next((r for r in rows if (r["kind"], r["path"]) == (proposal.kind, proposal.path)), None)
+
+
+def preview_similar(get_store: Callable[[], CommonbookStore], target: share.Target, proposal: share.Unindexed,
+                    row: dict, min_sim: float) -> list[dict]:
+    """The items in the index closest to `row`. A new version is not compared with the version it replaces."""
+    def own(hit: dict) -> bool:
+        return proposal.update and hit.get("kind") == proposal.kind and share.shared_path(target, hit) == proposal.path
+
+    shown = []
+    for group in results.find_similar(get_store(), row["name"], row["summary"], PREVIEW_K, min_sim, own):
+        clean, sim = results.sanitize_hit(group), _similarity(group)
+        shown.append({k: clean[k] for k in ("kind", "name", "repo", "path", "web_url", "summary", "owners")}
+                     | {"sim": round(sim, 3) if sim is not None else None, "same_name": group["same_name"]})
+    return shown
+
+
+class Previews:
+    """What approving a waiting proposal would put in the index, for the admin page. It is information, never a gate:
+    approve and reject do not look at it, and nothing of it is indexed or logged as a search.
+
+    One preview works at a time, outside the thread pool the other routes share, and each of its two parts has
+    PREVIEW_SECONDS, the wait for its turn included. A thread that hangs past that (a forge or database that does not
+    answer) keeps `_working` until it ends, so the previews after it are refused and no threads pile up."""
+
+    def __init__(self, target: share.Target, get_store: Callable[[], CommonbookStore], min_sim: float):
+        self._target, self._get_store, self._min_sim = target, get_store, min_sim
+        self._gate: anyio.CapacityLimiter | None = None
+        self._working = threading.Lock()
+
+    async def of(self, number: int, sha: str) -> dict:
+        """{"entry", "problem", "similar"} for one open proposal at commit `sha`. `entry` is None when the indexer
+        makes none, `problem` says what the index cannot use in the text, and `similar` is None when the items like it
+        could not be looked up. ShareError when there is no preview at all."""
+        try:
+            proposal, row = await self._turn(lambda: preview_entry(self._target, number, sha))
+        except share.ShareError:
+            raise
+        except Exception as e:
+            log.warning("no preview of proposal %d: %s", number, type(e).__name__)
+            raise share.ShareError(NO_PREVIEW, 503) from None
+        if row is None:
+            return {"entry": None, "problem": proposal.problem or "the indexer makes no entry from it", "similar": None}
+        similar = None
+        try:
+            similar = await self._turn(lambda: preview_similar(self._get_store, self._target, proposal, row, self._min_sim))
+        except Exception as e:  # only the kind of error: its text can hold what was searched for
+            log.warning("no similar items for the preview of proposal %d: %s", number, type(e).__name__)
+        entry = {k: row[k] for k in ("kind", "name", "summary", "path", "version", "owners", "owner_source")}
+        return {"entry": entry, "problem": proposal.problem, "similar": similar}
+
+    async def _turn[T](self, work: Callable[[], T]) -> T:
+        if self._gate is None:
+            self._gate = anyio.CapacityLimiter(1)  # made on first use, inside the running loop
+        with anyio.move_on_after(PREVIEW_SECONDS):
+            return await anyio.to_thread.run_sync(self._alone, work, abandon_on_cancel=True, limiter=self._gate)
+        raise TimeoutError
+
+    def _alone[T](self, work: Callable[[], T]) -> T:
+        if not self._working.acquire(blocking=False):
+            raise TimeoutError
+        try:
+            return work()
+        finally:
+            self._working.release()
 
 
 # ---------- sign-in with an identity provider ----------
