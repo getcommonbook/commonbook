@@ -334,13 +334,13 @@ session cookie and the page sends no token.
 | `GET /admin/api/config` | open: `{"oidc": ..., "tokens": ...}`, each `true` or `false`: whether sign-in with an identity provider and token administrators are set up, plus `"accounts": true` when the [user and token routes](#tokens-people-and-the-audit) are on, and `"portal": true` when the [portal](../../guides/portal/) is on too (the page then links to it and shows the guideline confirmations). Nothing else |
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
-| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch. The body may be left out, or hold `{"reason": "<text>"}`, at most 300 characters; 400 when the reason holds private details or invisible characters |
+| `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch. The body may be left out, or hold `{"reason": "<text>"}`, at most 300 characters; 400 when the reason holds private details or invisible characters, 415 when there is a body without `Content-Type: application/json` |
 | `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded), `reason` (empty without one) and `review` (null without one) |
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
 | `GET /admin/api/shared` | `shared`: what is shared now, each `kind`, `name` and `version`; `withdrawn`: what was withdrawn and is not shared now, each `kind`, `name` and `at` |
 | `GET /admin/api/shared/<kind>/<name>/versions` | `current` (the version now, empty when withdrawn) and `versions`: the earlier ones, newest first, each `commit`, `at` and `title` |
-| `GET /admin/api/shared/<kind>/<name>/changes?commit=<commit>` | what putting back that version does: `current`, `changes` (per file `path`, `change` as `added`, `changed` or `removed`, and the `old` and `new` text, null when it cannot be shown), `same` (files that stay), `unmarked` (files that lose their executable mark) and `problem` (empty, or why it is refused) |
+| `GET /admin/api/shared/<kind>/<name>/changes?commit=<commit>` | what putting back that version does: `current`, `changes` (per file `path`, `change` as `added`, `changed` or `removed`, and the `old` and `new` text, null when it cannot be shown), `same` (files that stay), `unmarked` (files that come back without their executable mark), `marked` (files that keep one they did not have then) and `problem` (empty, or why it is refused) |
 | `POST /admin/api/shared/<kind>/<name>/withdraw` | body `{"version": "<version you were shown>"}`. Removes the files of the skill or MCP server in one commit |
 | `POST /admin/api/shared/<kind>/<name>/restore` | body `{"commit": "<commit>", "version": "<current you were shown>"}`, `version` empty for one that is withdrawn. Writes that version as one new commit |
 
@@ -399,7 +399,8 @@ commit on the default branch (`POST /repos/{owner}/{repo}/contents`), never a fo
 the folder is at another version than the one you send, when the version fails the checks of a new proposal, or when
 the account of `COMMONBOOK_SHARE_TOKEN` may not push to the default branch; 404 when the name or the commit is not a
 shared one or an earlier version of it; 400 when the body has other fields; and 503 when the forge did not say in time
-whether it was done.
+whether it was done. The audit then has an entry that ends with `(outcome unknown)`. A folder that holds other skills or
+MCP servers deeper inside is not listed and gives a 409, and so does an action while another one is being made.
 
 The AI review that comes with a proposal is signed by the server and names the commit it judged. A review that this
 server did not sign, or that is about an older version of the text, is not shown: the entry has `review: null`.

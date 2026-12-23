@@ -13,7 +13,13 @@
 - The new tool `my_proposals` shows an agent what became of the proposals made with its own token. It does not know
   proposals from before this version.
 - An administrator can give a reason when rejecting a proposal. The agent that proposed it can read it.
-- The audit trail has two new actions, `shared_withdraw` and `shared_restore`. The database does not change.
+- A reject call to the admin API can still go without a body. A call with a body now needs
+  `Content-Type: application/json` and a JSON object; before, the body was ignored.
+- The server approves, withdraws and puts back one thing at a time. An approval after which the skill has no `SKILL.md`,
+  because somebody changed the storage repository at the same moment, is reported.
+- The audit trail has two new actions, `shared_withdraw` and `shared_restore`. An entry ends with `(outcome unknown)`
+  when the storage repository did not say whether the change was made. The database does not change. Version 0.4.0 shows
+  the new entries with the word "token" in front of the name.
 
 ## 0.4.0 (2026-12-23)
 

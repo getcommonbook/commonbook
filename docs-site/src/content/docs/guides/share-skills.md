@@ -258,17 +258,28 @@ that version as one new commit on top. The history stays, so you can undo this t
 back from the list of withdrawn ones.
 
 - An earlier version passes the same checks as a new proposal: private details, invisible characters, paths, frontmatter
-  and limits. When it fails one, the page says why and has no button to put it back.
+  and limits. The name in its `SKILL.md` must also belong to the folder, or `get_skill` could not find it. When it
+  fails one, the page says why and has no button to put it back.
 - Images and other files that are not text come back byte for byte. They cannot be checked for private details, and the
-  page says so. One file can be at most 5 MB, all files that are written at most 10 MB. A version with a symlink, a
-  submodule or a Git LFS file is refused.
-- A file that is gone now comes back without its mark as an executable file, because Gitea's API cannot set that mark.
-  The page names these files.
+  page says so. One file can be at most 5 MB, all files of the version together at most 10 MB. A version with a symlink,
+  a submodule or a Git LFS file is refused.
+- Gitea's API cannot change the mark of an executable file. A file that is gone now comes back without it, and a file
+  that has it now keeps it. The page names these files.
+- When a file of one version is a folder in the other, withdraw the skill first and then put the version back.
 - The page lists at most 20 earlier versions, from the last 50 commits that changed the folder.
 
-Both are refused when the skill changed after you opened it: refresh and look again. Both are in the
-[audit trail](#audit-trail). When the database is down at that moment the action still goes through, and the page says
-that the audit trail does not have it; the server log does.
+A folder that holds other skills or MCP servers deeper inside, such as `skills/team/one/SKILL.md`, is not in the list
+and cannot be withdrawn or replaced here. Change it in the storage repository.
+
+Both are refused when the skill changed after you opened it: refresh and look again. The server approves, withdraws
+and puts back one thing at a time. An action that waits longer than 15 seconds for another one is refused; try it
+again. When somebody changes the storage repository itself at the same moment, the page says that the result is not
+what you asked for.
+
+Both are in the [audit trail](#audit-trail). When the forge does not say in time whether it made the change, the entry
+ends with `(outcome unknown)`: the change can still have been made. An approval without an answer gets the same entry.
+When the database is down the action still goes through, and the page says that the audit trail does not have it; the
+server log does.
 
 What happens to proposals when you withdraw a skill:
 
@@ -664,6 +675,7 @@ returns up to 500.
 - **`my_proposals` does not know every proposal.** It leaves out proposals made before the server had this tool, or
   under another `COMMONBOOK_SHARE_TOKEN`. It looks through the 200 oldest open and the 200 last changed closed pull
   requests. A new token with the name of a revoked one sees the proposals of the old one.
+  One token runs one call at a time; four more can wait, the rest is refused. A call that takes longer than 30 seconds fails.
 - The admin page reads every open proposal's trees and files each time it loads, so many waiting proposals make it
   slow.
 - File names that Windows does not allow (`CON`, `aux.md`, a name that ends in a dot) are not refused.
