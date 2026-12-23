@@ -1575,8 +1575,32 @@ def test_ensure_changes_nothing_when_the_schema_is_complete(monkeypatch):
 def test_ensure_still_refuses_another_model_when_the_schema_is_complete(monkeypatch):
     monkeypatch.setattr(store_mod.embed, "dim", lambda: 384)
     pool = FakePool(fetchone=("another/model", store_mod.embed.SPARSE_MODEL, 384), fetchall=[("relation", "cb_meta")])
-    with pytest.raises(SystemExit, match="another/model"):
+    with pytest.raises(SystemExit, match="another/model.*Change the embedding model"):  # what is wrong, and what to do
         _store_with(pool).ensure()
+
+
+def _search_with_pin(monkeypatch, pin):
+    words = SimpleNamespace(indices=SimpleNamespace(tolist=lambda: [1]))
+    monkeypatch.setattr(store_mod.embed, "embed_query", lambda q: ([0.1, 0.2], words))
+    pool = FakePool(fetchone=pin)
+    return pool, _store_with(pool)
+
+
+@pytest.mark.parametrize("dense, sparse", [("another/model", None), (None, "another/sparse")])
+def test_a_search_with_another_model_than_the_index_is_refused_and_logged(monkeypatch, caplog, dense, sparse):
+    # Also with the same dimension: Postgres would then compare the vectors and say nothing.
+    pool, store = _search_with_pin(monkeypatch, (dense or store_mod.embed.DENSE_MODEL,
+                                                 sparse or store_mod.embed.SPARSE_MODEL, 384))
+    with pytest.raises(store_mod.OtherModel, match=dense or sparse):
+        store.search("a private question")
+    assert not any("FROM artifacts" in sql for sql, _ in pool.executed)
+    assert (dense or sparse) in caplog.text and "private question" not in caplog.text
+
+
+def test_a_search_with_the_model_of_the_index_goes_on(monkeypatch):
+    pool, store = _search_with_pin(monkeypatch, (store_mod.embed.DENSE_MODEL, store_mod.embed.SPARSE_MODEL, 384))
+    assert store.search("x") == []
+    assert any("FROM artifacts" in sql for sql, _ in pool.executed)
 
 
 # ---------- find_existing relevance floor (COMMONBOOK_FIND_MIN_SIM) ----------

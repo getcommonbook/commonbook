@@ -2,7 +2,7 @@
 """Embeddings for artifacts and queries: one dense model and BM25, both via fastembed, on CPU.
 
 The default is a small multilingual MiniLM with 384 dimensions, chosen to run on a CPU.
-A larger model (bge-m3, e5-large) is a config change; the store refuses to mix models.
+Another model that fastembed supports is a setting plus a rebuild of the index; the store refuses to mix models.
 """
 from __future__ import annotations
 

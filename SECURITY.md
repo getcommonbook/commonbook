@@ -30,25 +30,27 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
 
 ## Known limitations in v0.4
 
-- **Static bearer tokens, no rate limiting.** Use long random tokens (`openssl rand -hex 32`); the server refuses
-  shorter ones. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond one host, a firewall
-  rule or rate limit. Revoking a token from the environment means removing it from the configuration and
-  restarting the server; a token made on the admin page is revoked there, without a restart.
+- **Static bearer tokens, no limit on how often an agent asks.** Use long random tokens (`openssl rand -hex 32`). The
+  server refuses a `COMMONBOOK_MCP_TOKEN` under 32 characters, and so does `commonbook-mcp --hash-token`, but it cannot
+  check a hash you made in another way. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond
+  one host, a firewall rule or rate limit. Revoking a token from the environment means removing it from the
+  configuration and restarting the server; a token made on the admin page is revoked there, without a restart.
 - **`/metrics` is open by default.** `GET /metrics` needs no token unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1`. It
-  shows counts and scores, never a search text, but it names your agents (token names) with how much each searches
-  and how many hook hits were shown and used. The default bind is `127.0.0.1`. When the server is reachable beyond
-  localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block `/metrics` at the proxy.
+  shows counts and scores, never a search text, but it names your agents (token names) with how much each searches, how
+  many outcomes it reported, and how many hook hits were shown, used and held back. The default bind is `127.0.0.1`. When
+  the server is reachable beyond localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block `/metrics` at the proxy.
 - **Every token sees all indexed metadata.** There is no per-agent or per-team scoping. Any valid token can search
   everything the sync job indexed: names, summaries, paths and owners of the work in every repository you list. Index
   only what every holder of a token may know exists. Per-agent tokens give you attribution and revocation, not
-  access control.
-- **One database role.** The sync job and the MCP server share one Postgres role. The MCP server only needs to read
-  the index and to write its own tables (searches, outcomes, tokens, people, settings); a separate least-privilege role
-  is planned.
+  access control. People who get into the portal see the same in its catalogue.
+- **One database role.** The sync job and the MCP server share one Postgres role, which may change every table and the
+  schema. The MCP server uses it to read the index, to write its own tables (searches, outcomes, tokens, people, settings)
+  and to make those when they are missing. There is no role with fewer rights yet.
 - **Indexed text is untrusted and can attempt prompt injection.** Names, summaries and paths come from your
-  repositories. The MCP server marks its results as data, not instructions, and returns short quoted summaries instead
-  of whole files, which reduces the risk. It does not remove it: an agent can still be influenced by text it reads,
-  so agents should treat results as data too.
+  repositories. The MCP server marks its results as data, not instructions, and a search returns short quoted summaries
+  instead of whole files, which reduces the risk. `get_skill` and `get_mcp` do return the whole text, of what an
+  administrator approved into the shared repository. An agent can still be influenced by text it reads, so agents should
+  treat results as data too.
 - **Anyone who can push to an indexed repository can put text in front of your agents.** A description in a
   `SKILL.md`, a README or a script header ends up in search results. Index repositories and organisations you trust,
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
