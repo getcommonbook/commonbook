@@ -340,13 +340,15 @@ could not read the frontmatter, if so) and `review` (`null`, or
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.
 
 **The preview** answers with `entry`: `kind`, `name`, `summary`, `path`, `version`, `owners` and `owner_source`
-(`codeowners`, or `repo` for the owner of the repository), made by the indexer from the proposed text; `null` when it
-makes no entry. `problem` is `null`, or why the index cannot use the text as it is. `similar` has at most 5 items, those with
+(`codeowners`, or `repo` for the owner of the repository), made by the indexer from the proposed text. `problem` is
+`null`, or why the index cannot use the text as it is; approve answers 409 for such a text. `entry` is `null` when there
+is a `problem` or the indexer makes no entry. `similar` has at most 5 items, those with
 the same name first: `kind`, `name`, `repo`, `path`, `web_url`, `summary`, `owners`, `sim` (the cosine similarity) and
 `same_name`. It is `null` when there is no entry or the search did not answer. The floor is that of `find_existing`,
-and the search is not logged. One preview is made at a time. Reading the proposal and searching each get 10 seconds, the
-wait for a turn included. A `sha` that is missing or not a commit id gets a 400, one that is not the current commit a 409, and a
-preview that is not ready in time a 503. Approve and reject do not use it.
+and the search is not logged. The server reads one proposal and does one search at a time. Reading gets 15 seconds and
+searching 10, the wait for a turn included. A search that hangs does not hold up the reading. A `sha` that is missing or
+not a commit id gets a 400, one that is not the current commit a 409, and a proposal that is not read in time a 503. The
+page asks once more after a 503. Approve and reject do not use the preview.
 
 **What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`
 or `share-mcp/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull

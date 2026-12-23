@@ -227,8 +227,11 @@ describe("proposals", () => {
   });
 
   test("the preview says when the index cannot use the text, when nothing is close and when the search is down", async () => {
-    const bad = await previewed({ entry: null, problem: "MCP.md needs a name", similar: null });
-    expect(bad.textContent).toBe("The index cannot use this text as it is: MCP.md needs a name.It would not be in the index.");
+    const bad = await previewed({ entry: ENTRY, problem: "MCP.md needs a name", similar: null });
+    expect(bad.textContent).toBe(
+      "This proposal cannot be approved as it is. The index cannot use its text: MCP.md needs a name.");
+    const nothing = await previewed({ entry: null, problem: null, similar: null });
+    expect(nothing.textContent).toBe("It would not be in the index.");
     const none = await previewed({ entry: { ...ENTRY, owner_source: "repo" }, problem: null, similar: [] });
     expect(none.textContent).toContain("@ops (owner of the repository; CODEOWNERS names nobody)");
     expect(none.textContent).toContain("Nothing in the index is close to it.");
@@ -251,13 +254,39 @@ describe("proposals", () => {
     ([...d.querySelectorAll("dialog button")].find((b) => b.textContent === "Yes, approve") as HTMLElement).click();
     await settle();
     expect(d.querySelectorAll("article.proposal").length).toBe(2);
-    answer({ status: 503, body: { error: "too slow" } });
+    answer({ status: 502, body: { error: "the forge is down" } });
     await settle();
     expect(asked()).toEqual(["7", "9"]);  // 8 is approved
     expect(cards[0].querySelector(".preview")!.textContent).toBe(
-      "The preview is not available: too slow. You can still approve or reject this proposal.");
+      "The preview is not available: the forge is down. You can still approve or reject this proposal.");
     expect(cards[2].querySelector(".preview")!.textContent).toContain("The preview is not available");
     expect($("#signin-view").hidden).toBe(true);
+  });
+
+  test("a preview that was not ready in time is asked once more after the others, and one message says all are loaded", async () => {
+    const late: Answer = { status: 503, body: { error: "too slow" } };
+    const ready: Answer = { status: 200, body: { entry: ENTRY, problem: null, similar: [] } };
+    const answers: Record<string, Answer[]> = { 7: [late, ready], 8: [late, late], 9: [ready] };
+    const said: string[] = [];
+    const asked: string[] = [];
+    let look = () => {};
+    const { d, $ } = page(adminRoutes({
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [7, 8, 9].map((id) => ({ ...PROPOSAL, id })) } }),
+      ...Object.fromEntries(Object.entries(answers).map(([id, list]) => [PREVIEW.replace("/7/", "/" + id + "/"), () => {
+        look();
+        asked.push(id);
+        return list.shift()!;
+      }])) }), "t");
+    look = () => { said.push(d.querySelector("#preview-status")?.textContent ?? "no such line"); };
+    await settle();
+    await settle();
+    expect(asked).toEqual(["7", "8", "9", "7", "8"]);
+    const boxes = [...d.querySelectorAll("article.proposal .preview")].map((x) => x.textContent!);
+    expect(boxes.map((x) => x.startsWith("The preview is not available: too slow."))).toEqual([false, true, false]);
+    expect(new Set(said)).toEqual(new Set([""]));  // nothing per proposal
+    expect($("#preview-status").textContent).toBe("Previews loaded: 2. Not available: 1.");
+    expect($("#preview-status").getAttribute("role")).toBe("status");
+    expect($("#status").textContent).toBe("");
   });
 
   const NEW = "---\nname: disk-report\n---\nReports disk use per folder.";

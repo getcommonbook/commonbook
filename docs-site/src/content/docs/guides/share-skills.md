@@ -234,7 +234,7 @@ Under "In the index after approval" each proposal shows two things:
 - The entry: name, kind, owner, summary, path and version, as the index would hold them. The indexer's own code makes
   it from the proposed `SKILL.md` or `MCP.md` and the `CODEOWNERS` file on the default branch of the shared repository. When no line of
   `CODEOWNERS` fits, the owner is the owner of the repository, and the page says so. When the index cannot use the
-  text, the page says why.
+  text, the page shows no entry: it says that the proposal cannot be approved as it is, and why.
 - The closest items in the index now: at most five, of any kind, each with its owner, a link and its similarity to the
   name and summary of the proposal. The search and its lower limit are those of `find_existing`
   ([`COMMONBOOK_FIND_MIN_SIM`](../../reference/environment/)). An item with the same name comes first and is marked
@@ -244,8 +244,9 @@ Use it to see a duplicate, a vague description or a missing owner before you app
 and Reject work the same with and without it.
 
 The page asks for the previews after the list is there, one proposal at a time, so with many proposals the last ones
-take a while. When the forge does not answer in time, the page says that the preview is not available. When the database
-or the search model does not, you still see the entry, without the closest items.
+take a while. When the forge does not answer in time, the page tries that proposal once more after the others, and then
+says that the preview is not available. When the database or the search model does not answer, you still see the entry of
+every proposal, without the closest items, but each can take 10 seconds longer.
 
 For a preview the server writes the `SKILL.md` or `MCP.md` to a temporary folder and removes it at once. Nothing of the
 proposal is run or put in the index, and the search is not in the search log or the usage statistics.

@@ -16,10 +16,17 @@
 ### Admin page
 
 - Each waiting proposal shows what approving it would put in the index: name, kind, owner, summary and path, made by the
-  indexer itself. When the index cannot use the text, the page says why.
+  indexer itself. When the index cannot use the text, the page says that the proposal cannot be approved as it is, and why.
 - Under it are the closest items that are in the index now, at most five, with their owner, a link and how close they
   are. An item with the same name is marked. Nothing of a preview is indexed or written to the search log.
 - API: `GET /admin/api/proposals/<id>/preview?sha=<commit>`, for administrators only.
+
+### Index
+
+- A `CODEOWNERS` that is a symlink is no longer read as if the path it points to were a list of rules for GitHub. On
+  GitHub, and in `.github/`, it is skipped and the next place counts. In the places Gitea reads, Commonbook does what
+  Gitea does: it does not follow the symlink and takes that path as the text of the file. The owners of a repository
+  this applies to change at its next commit.
 
 ## 0.4.0 (2026-12-23)
 

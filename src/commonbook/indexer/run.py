@@ -148,8 +148,8 @@ def read_tree(repo: Repo, path: Path, sha: str, deadline: Deadline, skip: frozen
               notes: list[str] | None = None) -> tuple[list[Artifact], list[dict]]:
     """The artifacts in the files of `repo` at commit `sha`, which stand in the folder `path`, and their rows with
     owners, without the change dates. The preview of a proposal (Previews in mcp/server.py) uses this too, so it shows what the
-    index will hold. `skip`: see detect. `notes`: see index_repo."""
-    rules = codeowners.load(path, repo.forge)
+    index will hold. `skip`: the symlinks, see detect and codeowners.load. `notes`: see index_repo."""
+    rules = codeowners.load(path, repo.forge, skip)
     left_out = rules.note()
     if left_out and notes is not None:
         notes.append(f"{repo.key}: {left_out}")
