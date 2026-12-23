@@ -75,7 +75,14 @@ in `/` is read as on GitHub.
 A skill or MCP server is owned by a rule for its folder: `/skills/foo/ @team` owns the skill in `skills/foo`. A rule
 about files, such as `*.md` or `skills/*`, does not own it.
 
-The file is read without following symlinks, and these limits apply:
+Commonbook never follows a symlink:
+
+- Gitea takes the path a symlink points to as the text of the file, which nearly always means a file without rules. So
+  does Commonbook, in the places Gitea reads. It does not look in the next place.
+- GitHub does not document what it does with a `CODEOWNERS` that is a symlink. In `.github/` and for a repository on
+  GitHub, Commonbook skips it and looks in the next place.
+
+These limits apply:
 
 - a line whose pattern is longer than 200 characters is skipped, and so is an expression Commonbook cannot read
   (look-around, back-references, options such as `(?i)`, or a very large repeat). A path longer than 1024 characters

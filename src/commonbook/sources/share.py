@@ -36,7 +36,7 @@ from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
-from ..indexer.codeowners import GITEA_LOCATIONS
+from ..indexer.codeowners import GITEA_LOCATIONS, read_as_gitea
 from ..indexer.detect import MAX_BYTES, NAME_CHARS, Deadline, FrontmatterError, clean_line, hidden, read_frontmatter
 from .forges import _OPENER, Repo, check_url
 
@@ -852,20 +852,20 @@ def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
 def _text_at(target: Target, path: str, ref: str | None) -> str | None:
     """The text of one file of the shared repository at `ref` (the default branch for None); None when it is not a
     plain file (a symlink or a submodule) or not UTF-8 text."""
-    content = _base64_at(target, path, ref)
+    content = _entry_at(target, path, ref).get("content")
     try:
-        return None if content is None else base64.b64decode(content).decode("utf-8")
+        return base64.b64decode(content).decode("utf-8") if isinstance(content, str) else None
     except ValueError:  # bad base64 or not UTF-8 (UnicodeDecodeError is a ValueError)
         return None
 
 
-def _base64_at(target: Target, path: str, ref: str | None) -> str | None:
+def _entry_at(target: Target, path: str, ref: str | None) -> dict:
+    """What the forge says of a plain file ("content" in base64) or a symlink ("target") at `path`; empty for a
+    folder, which it answers with a list, or a submodule."""
     query = "?" + urllib.parse.urlencode({"ref": ref}) if ref else ""
-    answer = _call(target, "GET", f"/contents/{urllib.parse.quote(path)}{query}")
-    content = answer.get("content")
-    if answer.get("type") != "file" or not isinstance(content, str):
-        return None
-    return content
+    answer = _call(target, "GET", f"/contents/{urllib.parse.quote(path)}{query}", kind=(dict, list))
+    field = {"file": "content", "symlink": "target"}.get(answer.get("type")) if isinstance(answer, dict) else None
+    return {field: answer.get(field)} if field else {}
 
 
 def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
@@ -1126,7 +1126,7 @@ class Unindexed:
     path: str  # its folder in the shared repository
     update: bool  # a new version of a shared skill
     files: dict[str, bytes]  # path in the repository -> content: the SKILL.md or MCP.md, and CODEOWNERS
-    problem: str | None  # why the index cannot read its name and description as they are written
+    problem: str | None  # why the index cannot read its name and description, for which approve() refuses it
 
 
 @_forge("read the proposal")
@@ -1145,14 +1145,17 @@ def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unin
     for place in GITEA_LOCATIONS:  # the first one that the indexer can read counts (codeowners.load)
         deadline.check()
         try:
-            content = _base64_at(target, place, default)
+            entry = _entry_at(target, place, default)
         except _AnswerTooLong:  # more than the indexer reads
             continue
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise
             continue
-        raw = base64.b64decode(content) if content is not None else None
+        content, link = entry.get("content"), entry.get("target")
+        raw = base64.b64decode(content) if isinstance(content, str) else None
+        if isinstance(link, str) and read_as_gitea(place, "gitea"):
+            raw = link.encode()  # as the checkout holds a symlink
         if raw is not None and len(raw) <= MAX_BYTES:
             files[place] = raw
             break
