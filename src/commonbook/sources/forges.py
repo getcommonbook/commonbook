@@ -28,6 +28,7 @@ class Repo:
     token_env: str = ""
     token_host: str = ""  # host[:port] git may send the token to; empty: never send it
     source: str = ""  # which source of the config listed it, as _source_name writes it
+    empty: bool = False  # no commits yet: there is nothing to read
 
     @property
     def key(self) -> str:
@@ -100,15 +101,15 @@ def gitea(src: dict) -> list[Repo]:
         for r in data:
             if r["owner"]["login"].lower() != owner.lower():
                 continue
-            if r.get("empty") or not _included(r["name"], src.get("include", []), src.get("exclude", [])):
+            if not _included(r["name"], src.get("include", []), src.get("exclude", [])):
                 continue
             if r.get("archived") and not src.get("archived", False):
                 continue
             clone = check_url(r["clone_url"], _allow_http(src), f"clone URL of {r['full_name']}")
             out.append(Repo("gitea", r["full_name"], clone, r["default_branch"], r["html_url"], r.get("archived", False),
-                            token_env=src.get("token_env", "GITEA_TOKEN"), token_host=_host(base)))
+                            token_env=src.get("token_env", "GITEA_TOKEN"), token_host=_host(base), empty=bool(r.get("empty"))))
         page += 1
-    return [_with_head_gitea(base, r, token) for r in out]
+    return [r if r.empty else _with_head_gitea(base, r, token) for r in out]
 
 
 def _with_head_gitea(base: str, r: Repo, token: str | None) -> Repo:
@@ -157,6 +158,35 @@ def github(src: dict) -> list[Repo]:
     return res
 
 
+_FIELDS: dict[str, type] = {"type": str, "include": list, "exclude": list, "archived": bool, "token_env": str, "allow_http": bool}
+_OWN_FIELDS: dict[str, dict[str, type]] = {"gitea": {"url": str, "owner": str}, "github": {"api": str, "org": str, "user": str}}
+
+
+def check_sources(sources: object) -> None:
+    """ValueError unless this is a list of sources that can be asked. A mistake in one would look as if its repositories
+    were gone, so nothing is read or removed before all of them are right."""
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("sources must be a list with at least one source")
+    for n, src in enumerate(sources, 1):
+        kind = src.get("type") if isinstance(src, dict) else None
+        if kind not in ("gitea", "github"):
+            raise ValueError(f"source {n}: type must be gitea or github")
+        fields = _FIELDS | _OWN_FIELDS[kind]
+        for key, value in src.items():
+            if key not in fields:
+                raise ValueError(f"source {n}: unknown key {key!r}; a {kind} source can have {', '.join(fields)}")
+            if type(value) is not fields[key] or value == "" or (
+                    isinstance(value, list) and not all(isinstance(v, str) and v for v in value)):
+                raise ValueError(f"source {n}: {key} must be " + {str: "a text", list: "a list of texts", bool: "true or false"}[fields[key]])
+        if kind == "gitea" and not ("url" in src and "owner" in src):
+            raise ValueError(f"source {n}: a gitea source needs url and owner")
+        if kind == "github" and ("org" in src) == ("user" in src):
+            raise ValueError(f"source {n}: a github source needs either org or user")
+        address = "url" if kind == "gitea" else "api"
+        if address in src and not _host(check_url(src[address], _allow_http(src), f"source {n}: {address}")):
+            raise ValueError(f"source {n}: {address} has no host")
+
+
 class SourcesFailed(Exception):
     """Some sources could not be listed: `failed` says which and why, `repos` holds what the others listed."""
 
@@ -183,12 +213,9 @@ def list_repos(sources: list[dict]) -> list[Repo]:
     failed: dict[str, str] = {}
     errors: list[Exception] = []
     for s in sources:
-        kind = s.get("type")
-        if kind not in ("gitea", "github"):
-            raise ValueError(f"unknown source type: {kind!r}")
         name = _source_name(s)
         try:
-            repos += [replace(r, source=name) for r in (gitea(s) if kind == "gitea" else github(s))]
+            repos += [replace(r, source=name) for r in (gitea(s) if s["type"] == "gitea" else github(s))]
         except Exception as e:  # network, an odd answer, a source without an owner
             failed[name] = f"{type(e).__name__}: {e}"
             errors.append(e)

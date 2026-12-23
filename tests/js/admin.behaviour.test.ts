@@ -230,7 +230,7 @@ describe("proposals", () => {
   test("the preview says when the index cannot use the text, when nothing is close and when the search is down", async () => {
     const bad = await previewed({ entry: ENTRY, problem: "MCP.md needs a name", similar: null });
     expect(bad.textContent).toBe(
-      "This proposal cannot be approved as it is. The index cannot use its text: MCP.md needs a name.");
+      "This proposal cannot be approved as it is. Commonbook cannot use its text: MCP.md needs a name.");
     const nothing = await previewed({ entry: null, problem: null, similar: null });
     expect(nothing.textContent).toBe("It would not be in the index.");
     const none = await previewed({ entry: { ...ENTRY, owner_source: "repo" }, problem: null, similar: [] });
@@ -314,6 +314,69 @@ describe("proposals", () => {
     expect(card.textContent).toContain("Not changed: keep.md");
     (card.querySelector(".actions button") as HTMLButtonElement).click();
     expect(d.querySelector("dialog")!.textContent).toContain("they replace the shared skill");
+  });
+
+  const CONNECTS = ["Server name: com.example/tickets, version 1.1.0", "Connects to https://<b>tickets</b>.example.com/mcp"];
+  const SERVER = { ...PROPOSAL, kind: "mcp", name: "ticket-search", files: [{ path: "server.json", text: "{\"new\": 1}\n" }],
+    connection: CONNECTS };
+
+  test("an MCP server shows what its server.json does, as text, or that it has none or a bad one", async () => {
+    const { d } = listed(SERVER, { ...SERVER, id: 8, files: [], connection: null }, { ...SERVER, id: 9, connection: [] }, PROPOSAL,
+      { ...SERVER, id: 10, connection: "x" });
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards.length).toBe(4);
+    expect([...cards[0].querySelectorAll("li")].map((x) => x.textContent)).toEqual(expect.arrayContaining(CONNECTS));
+    expect(cards[0].querySelector("b")).toBeNull();
+    expect([...cards[0].querySelectorAll("pre")].map((x) => x.textContent)).toContain("{\"new\": 1}\n");
+    expect(cards[1].textContent).toContain("It has no server.json, so it will not be in the MCP registry.");
+    expect(cards[2].textContent).toContain("Its server.json breaks a rule, so this proposal cannot be approved.");
+    expect(cards[3].textContent).not.toContain("server.json");
+  });
+
+  test("markup in a server.json is text in every field that shows it, in a list, a difference and a preview", async () => {
+    const bad = "\"'><img src=x onerror=\"window.pwned=1\"><script>window.pwned=1</script><a href=\"javascript:window.pwned=1\">x</a>";
+    const json = JSON.stringify({ name: bad, title: bad, _meta: { x: { displayName: bad } } }, null, 2);
+    const labels = ["Server name", "Title", "Other name, which a program can show instead (_meta.x.displayName)", "Connects to",
+      "Header " + bad, "Variable in the address " + bad, "Installs and runs", "Runs it with", "Argument " + bad, "Environment variable " + bad];
+    const connection = labels.map((label) => label + ": " + bad);
+    const evil = { ...SERVER, name: bad, created: bad, skill_md: bad, checks: [bad], connection, files: [{ path: "server.json", text: json }],
+      review: { verdict: "doubt", summary: bad, points: [bad] } };
+    const update = { same: [bad], changes: [{ path: "MCP.md", change: "changed", old: bad + "old" },
+      { path: "server.json", change: "changed", old: json + bad }, { path: bad, change: "removed", old: bad }] };
+    const entry = { kind: "mcp", name: bad, summary: bad, path: bad, version: bad, owners: [bad], owner_source: "codeowners" };
+    const near = { kind: "mcp", name: bad, repo: bad, path: bad, web_url: "javascript:window.pwned=1", summary: bad, owners: [bad], sim: 0.5, same_name: true };
+    const preview = (id: number, body: unknown) => ({ [`GET /admin/api/proposals/${id}/preview?sha=${SHA}`]: () => ({ status: 200, body }) });
+    const { d, w } = page(adminRoutes({
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [evil, { ...evil, id: 8, update }, { ...evil, id: 9, unreadable: true }] } }),
+      ...preview(7, { entry, problem: null, similar: [near] }), ...preview(8, { entry: null, problem: bad, similar: null }) }), "t");
+    const own = d.querySelectorAll("script").length;
+    await settle(60);
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards.length).toBe(3);
+    (cards[1].querySelector(".actions button") as HTMLButtonElement).click();
+    expect(d.querySelector("dialog")!.textContent).toContain(bad);
+    expect(d.querySelectorAll("article img, article script, article a, dialog img, dialog script, dialog a").length).toBe(0);
+    expect(d.querySelectorAll("script").length).toBe(own);
+    expect([...d.querySelectorAll("*")].flatMap((x) => [...x.attributes]).filter((a) => a.name.startsWith("on"))).toEqual([]);
+    expect(w.pwned).toBeUndefined();
+    for (const card of cards.slice(0, 2)) {
+      const shown = [...card.querySelectorAll("li")].map((x) => x.textContent);
+      connection.forEach((line) => expect(shown).toContain(line));
+    }
+    expect([...cards[0].querySelectorAll("pre")].map((x) => x.textContent)).toContain(json);
+  });
+
+  test("a new version of an MCP server shows its MCP.md and server.json as differences", async () => {
+    const { d } = listed({ ...SERVER, skill_md: NEW, update: { same: [], changes: [
+      { path: "MCP.md", change: "changed", old: PROPOSAL.skill_md }, { path: "server.json", change: "changed", old: "{\"old\": 1}\n" }] } });
+    await settle();
+    const card = d.querySelector("article.proposal")!;
+    expect([...card.querySelectorAll("details.file summary")].map((x) => x.textContent)).toEqual(
+      ["MCP.mdchanged", "server.jsonchanged", "MCP.md, whole new text"]);
+    expect(card.textContent).toContain("This replaces the shared MCP server of this name.");
+    (card.querySelector(".actions button") as HTMLButtonElement).click();
+    expect(d.querySelector("dialog")!.textContent).toContain("they replace the shared MCP server");
   });
 
   test("the differences rebuild both texts, whatever changed, and long unchanged parts are folded", async () => {

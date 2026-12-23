@@ -15,7 +15,7 @@ Searches the index for work that does what the agent is about to do.
 |---|---|---|
 | `intent` | string, 1 to 1000 characters | what the agent is about to do or build, in a sentence or two |
 | `k` | integer, 1 to 20, default 5 | how many distinct results |
-| `kinds` | list of `skill`, `mcp`, `tool`, `doc` | only these kinds; all when left out |
+| `kinds` | list of `skill`, `mcp`, `tool`, `doc` | only these kinds; all when left out. `tool` and `doc` find something only when [`index_found`](../../guides/configure/#what-the-index-takes) has them |
 
 It returns Markdown: per hit the kind, name, repository and path, a link, a short quoted summary, the owner, the
 version and when it last changed. The answer is marked as data, not instructions, which reduces the risk of prompt
@@ -270,18 +270,80 @@ description, never the code. It is listed with `share_skill`, under the same
 | Parameter | Type | Meaning |
 |---|---|---|
 | `mcp_md` | string, at most 65536 characters | the description as Markdown, private details replaced |
+| `server_json` | object, optional | what a program needs to connect, see [server.json](#serverjson). Without it the server is not in the [MCP registry](#mcp-registry) |
+| `update` | string, optional | only for a new version of a shared MCP server: the version `get_mcp` returned |
 
 The text (`MCP.md`) starts with a [frontmatter](#frontmatter) block with `name` and `description`, followed
 by what the server does, the tools it offers, how to install or connect to it (the command or URL, with placeholders
 where a host, account or token goes) and what access it needs. The tool description tells the agent to leave out every
-secret, replace private details and show the user the exact text first.
+secret, replace private details and show the user the exact text first. `server_json` holds the real address or package:
+the agent is told never to make it up.
 
 The server does what it does for `share_skill`, with these differences: there is no lookup of the name in the index
 (only skills have one), so the name is checked only against the proposals that wait and the shared repository, per
-kind; the file is stored as `mcps/<name>/MCP.md` on a branch `share-mcp/<name>-<random>`; and the hourly limit is the
+kind; the files are stored as `mcps/<name>/MCP.md` and `mcps/<name>/server.json` on a branch `share-mcp/<name>-<random>`;
+and the hourly limit is the
 same one, shared with `share_skill`. The answer says that MCP server `<name>` is waiting for approval and holds no
 link. The pattern check has the same limits, and the [AI review](../../guides/share-skills/#the-optional-ai-review) judges
-the description too.
+the description and the `server.json` too.
+
+With `update` the call proposes a new version, as [for a skill](#a-new-version-of-a-shared-skill). `mcp_md` and
+`server_json` are then the whole new version: a `server.json` that is left out is removed. A changed `server.json` needs
+another `version`. Other files that somebody put in the folder stay as they are.
+
+#### server.json
+
+`server_json` is one object in the official
+[server.json format](https://github.com/modelcontextprotocol/registry/tree/main/docs/reference/server-json), schema
+`2025-12-11`. Commonbook has a copy of that schema and fetches nothing. A small example:
+
+```json
+{
+  "name": "com.example/tickets",
+  "description": "Search the tickets of the help desk",
+  "version": "1.0.0",
+  "remotes": [{
+    "type": "streamable-http",
+    "url": "https://tickets.example.com/mcp",
+    "headers": [{"name": "Authorization", "description": "Bearer and your ticket token", "isRequired": true, "isSecret": true}]
+  }]
+}
+```
+
+Commonbook adds `$schema` when it is not there, and stores the object as formatted JSON. Beside the schema it checks this,
+when a server is proposed, when it is approved and when an earlier version is put back:
+
+- There is at least one entry in `remotes` or `packages`.
+- `version` is one exact version, never `latest` or a range. This goes for the version of a package too.
+- An address is a complete `http` or `https` one, without a user name or password. Every `{variable}` in it is declared.
+- An npm, PyPI, NuGet or Cargo package has a `version`. A container image (`oci`) has its tag or digest in
+  `identifier`, and no `version`. An `mcpb` package has an `https` address and a `fileSha256`.
+- A place that by its name is for a secret holds no value, whatever the value looks like. That is an input with `isSecret`
+  true or with a name such as `API_KEY`, `X_PAT` or `Authorization`, but also `--token abc` in arguments (in one or in two),
+  `X_TOKEN=abc` after `-e`, `X-Api-Key: abc`, and `?key=abc` in an address. Such an input has no keys that the format does not
+  have.
+- What may stand there: a placeholder such as `<your token>`, `{token}` or `${TOKEN}`, a word such as `none` or `oauth2`, or the
+  path of a file. When `{token}` is declared as a variable, it must say `isSecret`. The `placeholder` of a secret is a hint
+  such as `ghp_xxxx` or "Paste your token here".
+- Names that say something else are fine: an identifier (`CLIENT_ID`, `KMS_KEY_ID`, but not `SECRET_ID`), a number behind a
+  name with `MAX` or `MIN` (`MAX_TOKEN`), and a known way to sign in behind a name that ends in `auth` (`--auth google`). For any
+  other name `isSecret` false does not help: leave the value out and write it in the description.
+- Objects and lists are at most 20 deep inside each other, and the name of a header, variable or argument has at most 200
+  characters.
+- The address of a server has no part that looks random: 16 or more letters and digits with both cases mixed, or 32 or
+  more hexadecimal digits. Put a variable there.
+- A variable has no `variables` of its own.
+- An input with the name of a secret, such as `Authorization` or `API_KEY`, must say `isSecret`: true, or false when it is
+  not one.
+- The [pattern check](../../guides/share-skills/#what-commonbook-checks) finds no secrets or private details in any text.
+- The name of the server (`name`) is not that of another shared MCP server, case ignored.
+
+A refusal names the place, for example `server.json: remotes[0] needs url`, never the value.
+
+These checks look at names and shapes. They do not find a secret that looks like an ordinary word in a place with an
+ordinary name, for example in the path of an address. The administrator reads the file before approving it. The page lists
+every name in the file that a program can show for the server, also those under `_meta`: VS Code shows a `displayName` there
+in place of the title.
 
 ### `get_mcp`
 
@@ -294,7 +356,9 @@ it. Listed with `get_skill`.
 
 It reads `mcps/<name>/MCP.md` from the default branch of the shared repository, so it works as soon as the proposal
 is approved. The answer is the text after a line that says it is data, not instructions, until the user decides to
-use it, and puts the text between the same quote fence the other tools use. Only `MCP.md` is returned, never other
+use it, and puts the text between the same quote fence the other tools use. Before it are the version, for the `update` of
+`share_mcp`, and the `server.json` in a fence of its own. Without a usable `server.json` the answer says so. Only these two
+files are returned, never other
 files of the folder. A name that is not there is an error: `no shared MCP server named <name>`. An `MCP.md` that holds
 `QUOTED RESULTS`, the words of the fence markers, is refused (`this shared text holds Commonbook's fence markers`):
 in any case, and also when a few letters or the space between the words are replaced by look-alike characters.
@@ -335,7 +399,7 @@ session cookie and the page sends no token.
 | `GET /admin/api/proposals` | the open proposals, oldest first, at most 50 |
 | `POST /admin/api/proposals/<id>/approve` | merges the proposal and removes its branch. Needs the body `{"sha": "<sha from the list>"}` with `Content-Type: application/json` |
 | `POST /admin/api/proposals/<id>/reject` | closes the proposal and removes its branch. The body may be left out, or hold `{"reason": "<text>"}`, at most 300 characters; 400 when the reason holds private details or invisible characters, 415 when there is a body without `Content-Type: application/json` |
-| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill), `at`, `by` (null when not recorded), `reason` (empty without one) and `review` (null without one) |
+| `GET /admin/api/proposals/handled` | the newest 50 approved or rejected proposals: `{"proposals": [...]}`, each `id`, `kind`, `name`, `outcome` (`approved` or `rejected`), `update` (whether it was a new version of a shared skill or MCP server), `at`, `by` (null when not recorded), `reason` (empty without one) and `review` (null without one) |
 | `POST /admin/api/proposals/<id>/review` | body `{"sha": "<commit>"}`, as for approve. Starts an AI review of the proposal at that commit and answers 202; one that runs already goes on. 409 when the review is off or the proposal changed |
 | `GET /admin/api/proposals/<id>/review?sha=<commit>` | how that review goes: `state` is `none`, `running` (with `seconds`), `done` (with `review`) or `failed` (with `error`). Kept in memory until the server restarts; the answer itself is kept with the proposal |
 | `GET /admin/api/proposals/<id>/preview?sha=<commit>` | what approving the proposal at that commit would put in the index: `{"entry", "problem", "similar"}`, see below |
@@ -347,9 +411,9 @@ session cookie and the page sends no token.
 
 `<id>` is the number of the proposal (the number of its pull request in the storage repository). The list answers
 `{"proposals": [...]}`; each entry has `id`, `kind` (`skill` or `mcp`), `name`, `sha` (the commit that was proposed), `skill_md` (the text as
-stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `update` (null, or for a [new version of a shared skill](#a-new-version-of-a-shared-skill) `changes`: per file its `path`, `change` (`added`, `changed` or `removed`) and `old` text, null when there is none to show, and `same`: the paths that stay; `files` then holds only the added and changed ones), `files` (the other files of a skill,
-`[{"path": "...", "text": "..."}]` sorted by path, empty for an MCP server; every text is read at the commit
-`sha`), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
+stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `update` (null, or for a [new version of a shared skill](#a-new-version-of-a-shared-skill) or MCP server `changes`: per file its `path`, `change` (`added`, `changed` or `removed`) and `old` text, null when there is none to show, and `same`: the paths that stay; `files` then holds only the added and changed ones), `files` (the other files of a skill,
+`[{"path": "...", "text": "..."}]` sorted by path, for an MCP server only its `server.json`; every text is read at the commit
+`sha`), `connection` (only for an MCP server: what its `server.json` makes a program do, as a list of lines; `null` without the file, an empty list when it breaks a rule), `created`, `checks` (the pattern findings on every file and every path, at most 20 in all:
 `<path> line N: kind` for a finding in a text, for example `SKILL.md line 3: e-mail address`, and
 `path of <path>: kind` for a finding in a path, with the matched part replaced by `***`, and first why the index
 could not read the frontmatter, if so) and `review` (`null`, or
@@ -368,13 +432,13 @@ searching 10, the wait for a turn included. A search that hangs does not hold up
 not a commit id gets a 400, one that is not the current commit a 409, and a proposal that is not read in time a 503. The
 page asks once more after a 503. Approve and reject do not use the preview.
 
-**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`
-or `share-mcp/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull
+**What counts as a proposal.** A pull request that is open, comes from a share branch (`share/...`, `share-update/...`,
+`share-mcp/...` or `share-mcp-update/...`) of the shared repository itself (not from a fork) and goes into its default branch. Any other pull
 request is not listed, and approving or rejecting it through Commonbook answers 404.
 
 **What can be approved.** A proposal that only adds new files inside its
-own folder: `skills/<name>/SKILL.md` and at most 50 more under `skills/<name>/` for a skill, only `mcps/<name>/MCP.md`
-for an MCP server. Nothing else may be modified, renamed or deleted; every file must be a plain or executable file
+own folder, or a new version that adds, changes or removes files there: `skills/<name>/SKILL.md` and at most 50 more under `skills/<name>/` for a skill, only `mcps/<name>/MCP.md` and
+`mcps/<name>/server.json` for an MCP server. Nothing outside that folder may change; every file must be a plain or executable file
 (git mode `100644` or `100755`; no symlink `120000`, no submodule `160000`) and its path must follow the
 [path and character rules](#path-and-character-rules); for the list and for approve its text must also be UTF-8 text
 that keeps those rules.
@@ -579,6 +643,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `/admin/api/tokens`, `/admin/api/people`, `/admin/api/administrators`, `/admin/api/audit`, `/admin/api/review` and the routes under them | an administrator's token, or an administrator's session cookie | agent tokens, people and roles, and the audit. See [Tokens, people and the audit](#tokens-people-and-the-audit) |
 | `GET /admin/login`, `GET /admin/callback`, `POST /admin/logout`, `GET /admin/api/me` | no | sign-in with an identity provider; only when `COMMONBOOK_OIDC_*` is set. See [Sign-in with an identity provider](#sign-in-with-an-identity-provider) |
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
+| `GET /v0.1/servers` and the routes under it | yes, or no with `COMMONBOOK_REGISTRY=open` | the [MCP registry](#mcp-registry); only when `COMMONBOOK_REGISTRY` is set |
 | `GET /healthz` | no | `ok` when the server process is up |
 | `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`), prompts of which a hint was held back per agent and reason (`commonbook_hints_held_total`); 503 when the database is unreachable or a query fails |
 
@@ -646,3 +711,53 @@ skill: a request that has waited 10 seconds gets a 429 with `Retry-After: 5`. 50
 
 The token goes in `Authorization: Bearer <token>`. Without any token configured the server refuses to listen on
 anything but `127.0.0.1`, `localhost` or `::1`.
+
+## MCP registry
+
+With `COMMONBOOK_REGISTRY` set to `token` or `open`, the server answers the read-only part of the
+[MCP registry API](https://github.com/modelcontextprotocol/registry/tree/main/docs/reference/api), v0.1, over HTTP. What it
+lists, who can read it and how to connect a program is in [Your own MCP registry](../../guides/mcp-registry/).
+
+| Path | Answer |
+|---|---|
+| `GET /v0.1/servers` | `{"servers": [...], "metadata": {"count": n, "nextCursor": "..."}}`, sorted by name. No `nextCursor` on the last page |
+| `GET /v0.1/servers/<name>/versions` | the same shape with the one version that is shared now |
+| `GET /v0.1/servers/<name>/versions/latest` | that version: `{"server": {...}, "_meta": {...}}` |
+| `GET /v0.1/servers/<name>/versions/<version>` | the same, when `<version>` is the version that is shared now |
+
+`<name>` is the `name` in `server.json`, URL-encoded: `com.example%2Ftickets`. `server` is the `server.json` as it was
+approved. `_meta` has, under `io.modelcontextprotocol.registry/official`, `status` (always `active`), `isLatest` (always
+true), and `publishedAt`, `updatedAt` and `statusChangedAt`: all three are when this version was approved. They are left out
+while the server still looks that up, for a file that somebody pushed to the repository without an approval, and for an
+approval further back than about 500 commits.
+
+All parameters of `/v0.1/servers` may be left out:
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | servers per page, default 30. More than 100 counts as 100. A page also ends after about 256,000 characters, so use `nextCursor` and not the number of servers to see whether there is more |
+| `cursor` | the `nextCursor` of the page before |
+| `search` | only names that hold this text, case ignored |
+| `updated_since` | only what was approved at or after this time, for example `2026-12-01T10:00:00Z`, and what has no date |
+| `version` | `latest`, or one exact version |
+| `include_deleted` | `true` or `false`. It changes nothing: a withdrawn server is never listed, also not with `updated_since` |
+
+So a program that keeps a copy and only asks for `updated_since` does not see a withdrawal. It must read the whole list
+for that.
+
+| Status | Meaning |
+|---|---|
+| 400 | a parameter is not valid; the message names it |
+| 401 | no valid token; only with `COMMONBOOK_REGISTRY=token` |
+| 404 | no such server or version |
+| 405 | another method than `GET` |
+| 503 | there is no list yet, or the shared repository does not answer and the last list is more than 5 minutes old. With `Retry-After`. Never an empty list |
+
+An error is `{"error": "..."}`; that of a 405 is plain text. Every answer below `/v0.1/servers`, errors too, has the headers GitHub asks for:
+`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, OPTIONS` and
+`Access-Control-Allow-Headers: Authorization, Content-Type`. `OPTIONS` answers 204 without a token.
+
+The server keeps the list in memory. When it is older than 10 seconds, the next request asks the forge whether the
+default branch moved, which takes two small calls, and only what changed is read again. A request waits at most about 5
+seconds for the forge. At most 50 requests with a token and 50 without one wait at the same time, so requests without a token
+cannot take the places of the others. Reading goes on after that, for at most 60 seconds.

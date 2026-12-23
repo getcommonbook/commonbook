@@ -6,14 +6,15 @@
 
 *See what your org already built, and who to ask.*
 
-Every engineer now has a small army of agents, and each one only sees what its owner has tried or built. Teams end up reinventing the same skills, scripts, tools and docs. Commonbook lets an agent search what already exists in your organisation *before* it starts building, so it can reuse what fits, extend it with the owner, or build its own knowing what exists. Commonbook is designed to make reuse the easy path. It also counts how often the hits it shows are used, so your team can check on its own work whether that happens.
+Every engineer now has a small army of agents, and each one only sees what its owner has tried or built. Teams end up reinventing the same skills, MCP servers and scripts. Commonbook lets an agent search what your organisation shares *before* it starts building, so it can reuse what fits, extend it with the owner, or build its own knowing what exists. Commonbook is designed to make reuse the easy path. It also counts how often the hits it shows are used, so your team can check on its own work whether that happens.
 
 ## What it does
 
-- **`find_existing`**: an MCP tool that searches an index of your git repositories (skills, MCP servers, scripts and CLIs with a README, docs) and shows owner, version and how recently it changed per hit. Hits below a relevance floor (cosine similarity 0.40, `COMMONBOOK_FIND_MIN_SIM`) are left out; when nothing passes, it says so with the best score.
+- **`find_existing`**: an MCP tool that searches the skills and MCP servers an administrator approved, and what is found in your git repositories if you [switch that on](docs-site/src/content/docs/guides/configure.md#what-the-index-takes), and shows owner, version and how recently it changed per hit. Hits below a relevance floor (cosine similarity 0.40, `COMMONBOOK_FIND_MIN_SIM`) are left out; when nothing passes, it says so with the best score.
 - **Sharing**: an agent proposes a skill or an MCP server from someone's own machine, an administrator approves it on the `/admin` page, and other agents can use it. See [Share skills](docs-site/src/content/docs/guides/share-skills.md).
+- **MCP registry**: programs that read an MCP registry, such as GitHub Copilot in VS Code, can list the approved MCP servers. Off until you switch it on. See [your own MCP registry](docs-site/src/content/docs/guides/mcp-registry.md).
 - **Portal**: `/portal`, the same knowledge for people in a browser, with help for new colleagues, news, and guidelines to confirm. Optional. See [the portal](docs-site/src/content/docs/guides/portal.md).
-- **Skills as code**: a skill is a folder in git. A pull request runs the [skill gate](integrations/skill-gate/README.md) first: structure, a security check, and an eval with and without the skill. `integrations/skill-gate/template/` is a ready skills repository for GitHub and Gitea.
+- **Skills as code**: a skill is a folder in git. A pull request runs the [skill gate](integrations/skill-gate/README.md) first: structure, a security check, and an eval with and without the skill. `integrations/skill-gate/template/` is a ready skills repository for GitHub and Gitea. Commonbook lists the merged skills when `index_found` has `skill`, or when it is your shared repository.
 - **Documentation site**: `docs-site/` (Astro Starlight, with search), published to GitHub Pages: install, configuration, the skill gate and the FAQ.
 
 Scope is Claude (Claude Code, Claude.ai org skills, Agent SDK).
@@ -27,14 +28,16 @@ Commonbook is built in spare time. Expect gaps, breaking changes and slow replie
 ## Quick start
 
 This runs the index and the search from a checkout. It needs [uv](https://docs.astral.sh/uv/)
-and Python 3.14 (uv fetches it), plus Postgres with pgvector (`compose.yaml`). For a full install with Docker Compose,
-see the documentation site (`docs-site/`, page *Install*).
+and Python 3.14 (uv fetches it). It also needs a Postgres with pgvector that this machine can reach: the one in
+`compose.yaml` is not reachable from the host. Set `COMMONBOOK_DSN` and `PGPASSWORD` for your database, and replace the
+example sources in `repos.yaml` with your own. For a full install with Docker Compose, which brings its own database, see
+[Install](https://getcommonbook.github.io/commonbook/start/install/).
 
 ```sh
 uv sync --extra server                       # Python 3.14 environment from uv.lock
-cp repos.example.yaml repos.yaml             # which forges and repositories to index
+cp repos.example.yaml repos.yaml             # which forges and repositories to read; for a first look, set index_found: [skill, mcp]
 export GITEA_TOKEN=...                       # read-only token, see .env.example
-uv run commonbook-index -c repos.yaml        # find skills, MCP servers, tools and docs
+uv run commonbook-index -c repos.yaml        # read the approved items, and the kinds in index_found
 uv run commonbook-load                       # embed them and load them into Postgres
 uv run commonbook-search "parse a pdf invoice"
 ```
@@ -61,7 +64,7 @@ With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 60
 
 The hook (`hooks/commonbook_hint.py`, Python 3.9+, stdlib only) never blocks and always exits 0.
 
-- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest existing tools, skills, scripts and docs into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it. A prompt that asks for no new work gets nothing, and items from test and attachment folders are left out: see [When you get no hint](docs-site/src/content/docs/guides/claude-code.md#when-you-get-no-hint).
+- **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest skills, MCP servers and other indexed work into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it. A prompt that asks for no new work gets nothing, and items from test and attachment folders are left out: see [When you get no hint](docs-site/src/content/docs/guides/claude-code.md#when-you-get-no-hint).
 - **A build prompt** ("write a script that…", "maak een skill voor…") also gets a reminder to call `find_existing`. The hook does not ask the agent to call `report_outcome`; that tool stays, optional.
 - **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, by default `/tmp`, `$TMPDIR` and the like) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
 - **No server, no answer or no `hint.json`**: a short plain hint, once per session.
@@ -99,7 +102,7 @@ It reads the frontmatter of `~/.claude/skills/*/SKILL.md` (more folders with `--
 
 Without the installer, on a machine that has only the MCP connection, the `compare_skills` tool does the same comparison: ask the agent which of your skills are not in Commonbook yet. The agent then reads the frontmatter and sends the names and descriptions itself, so there is no `--dry-run`; the tool tells it to show them to you first and to wait for your OK.
 
-A skill that is not in the index can be shared with the `share_skill` tool. The user needs no repository, token or git: the agent collects the `SKILL.md` and the other text files of the skill folder, removes private details from all of them, shows the user every file and waits for their OK. Only then does it send them, and the server checks every file again for secrets and private details. An administrator approves or rejects each proposal on Commonbook's `/admin` page, optionally with a first judgement from an AI model, and other agents fetch an approved skill with `get_skill`. MCP servers go the same way with `share_mcp` and `get_mcp`: what is shared is a description (`MCP.md`), never the code. The administrator sets this up once (Gitea only for now); see [Share skills](docs-site/src/content/docs/guides/share-skills.md).
+A skill that is not in the index can be shared with the `share_skill` tool. The user needs no repository, token or git: the agent collects the `SKILL.md` and the other text files of the skill folder, removes private details from all of them, shows the user every file and waits for their OK. Only then does it send them, and the server checks every file again for secrets and private details. An administrator approves or rejects each proposal on Commonbook's `/admin` page, optionally with a first judgement from an AI model, and other agents fetch an approved skill with `get_skill`. MCP servers go the same way with `share_mcp` and `get_mcp`: what is shared is a description (`MCP.md`) and, if you have them, the connection details (`server.json`), never the code. The administrator sets this up once (Gitea only for now); see [Share skills](docs-site/src/content/docs/guides/share-skills.md).
 
 ### `POST /hint` and `POST /signal`
 

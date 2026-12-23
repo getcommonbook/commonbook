@@ -82,7 +82,11 @@ class FakeGitea:
         self.removed: set[tuple[str, str]] = set()  # (branch, path) of a snapshot file the branch deletes
         self.trees: dict[str, list[dict]] = {}  # tree id -> its entries, for every tree built so far
         self.log: list[dict] = []  # commits of the default branch as record() keeps them, oldest first
+        self.merged: list[dict] = []  # the merge commits, oldest first: only a commit list without a path shows them
         self.commit_page = 50  # Gitea's COMMITS_RANGE_SIZE: the page of a commit list with a path
+        self.branch_status = None  # an error status for reading the default branch
+        self.is_empty = False  # with 404 for the branch: a repository without a commit, as Gitea says it
+        self.slow_history = 0.0  # seconds before a page of the whole commit list
         self.messages: dict[str, str] = {}  # branch -> the message of its commit
         self.before_merge = None  # called when a merge comes in, before it is made
         self.checks = 0  # how often a new pull request is read as "mergeable": false, while Gitea still checks it
@@ -150,7 +154,7 @@ class FakeGitea:
                 path = urllib.parse.unquote(path)
                 rest = path.split("/repos/acme/skills", 1)[1]
                 if self.command == "GET" and rest == "":
-                    return self._answer(200, {"default_branch": "main"})
+                    return self._answer(200, {"default_branch": "main", "empty": fake.branch_status == 404 and fake.is_empty})
                 if rest == "/contents" and self.command == "POST":  # change files: one commit, a new branch
                     if fake.change_status:
                         return self._answer(fake.change_status, {"message": "refused"})
@@ -175,7 +179,11 @@ class FakeGitea:
                     return self._answer(201, {"files": [{"content": f.get("content")} for f in body["files"]], "commit": {}})
                 if rest == "/commits" and self.command == "GET":
                     asked = urllib.parse.parse_qs(query)
-                    found, start = fake.touching(asked["path"][0]), (int(asked["page"][0]) - 1) * fake.commit_page
+                    start = (int(asked["page"][0]) - 1) * fake.commit_page
+                    if "path" not in asked:  # every commit, the merges too, and an empty list past the end
+                        time.sleep(fake.slow_history)
+                        return self._answer(200, fake.history(asked["sha"][0])[start:start + fake.commit_page])
+                    found = fake.touching(asked["path"][0])
                     if not found:
                         return self._answer(404, {})  # as Gitea for a path that no commit changed
                     return self._answer(200, found[start:start + fake.commit_page])
@@ -225,6 +233,8 @@ class FakeGitea:
                     waiting = [p for p in fake.pulls.values() if p["state"] == "open"]
                     return self._answer(200, waiting[(page - 1) * size:page * size])
                 if rest.startswith("/branches/") and self.command == "GET":
+                    if fake.branch_status:
+                        return self._answer(fake.branch_status, {"message": "not found"})
                     return self._answer(200, {"name": "main", "commit": {"id": fake.snapshot()}})
                 if rest.startswith("/branches/"):
                     fake.deleted.append(rest[len("/branches/"):])
@@ -269,7 +279,9 @@ class FakeGitea:
                     for (branch, f), content in list(fake.files.items()):
                         if branch == ref:
                             fake.files[("main", f)] = content
-                    fake.record(fake.messages.get(ref, "merged"))  # git log leaves out the merge commit itself
+                    made = fake.record(fake.messages.get(ref, "merged"))  # git log -- path leaves out the merge commit
+                    fake.merged.append({"sha": hashlib.sha1(made.encode()).hexdigest(), "created": pull["merged_at"],
+                                        "commit": {"message": "Merge"}, "parents": [{"sha": "0" * 40}, {"sha": made}]})
                     return self._answer(fake.merge_answer, {}) if fake.merge_answer else None
                 if self.command == "PATCH":
                     if fake.close_status:
@@ -330,13 +342,28 @@ class FakeGitea:
         number = len(self.log) + 1
         sha = hashlib.sha1(f"log:{number}".encode()).hexdigest()
         self.snapshots[sha] = self._files_of("main")
-        self.log.append({"sha": sha, "created": f"2026-12-{number:02d}T10:00:00Z", "commit": {"message": title}})
+        self.log.append({"sha": sha, "created": f"2026-12-{number:02d}T10:00:00Z", "commit": {"message": title},
+                         "parents": [{"sha": self.log[-1]["sha"]}] if self.log else []})
         return sha
 
+    def history(self, tip: str) -> list[dict]:
+        """`git log tip`, newest first: every commit of `log`, and each that a merge brought in under that merge."""
+        brought = {merge["parents"][1]["sha"]: merge for merge in self.merged}
+        found, last = [], None
+        for commit in self.log:
+            before = [{"sha": last}] if last else []
+            found.append(commit | {"parents": before})
+            if commit["sha"] in brought:
+                found.append(brought[commit["sha"]] | {"parents": [*(before or [{"sha": "0" * 40}]), {"sha": commit["sha"]}]})
+            last = found[-1]["sha"]
+        if found:
+            found[-1] = found[-1] | {"sha": tip}
+        return found[::-1]
+
     def touching(self, path: str) -> list[dict]:
-        """The commits of `log` that changed something below `path`, newest first, as `git log -- path` gives them."""
+        """The commits of `log` that changed something at or below `path`, newest first, as `git log -- path` gives them."""
         def below(sha):
-            return {p: v for p, v in self.snapshots[sha].items() if p.startswith(path + "/")}
+            return {p: v for p, v in self.snapshots[sha].items() if p == path or p.startswith(path + "/")}
 
         found, before = [], {}
         for entry in self.log:
@@ -391,7 +418,7 @@ class FakeGitea:
 
     @property
     def target(self) -> share.Target:
-        return share.Target(f"http://127.0.0.1:{self.server.server_port}", "acme/skills", TOKEN)
+        return share.Target(f"http://127.0.0.1:{self.server.server_port}", "acme/skills", TOKEN, web_url="https://git.example")
 
     def close(self):
         self.server.shutdown()
@@ -690,7 +717,75 @@ def test_find_private_sees_no_secret_in_the_skills_and_docs_of_this_repository()
 def test_find_private_is_fast_on_a_long_hostile_line(line):
     started = time.monotonic()
     share.find_private(line)
+    share.find_secrets(line)
     assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("url", ["https://bot:" + "tr0ub4dor@git.example", "https://bot@git.example", "https://git.example?t=tr0ub4dor",
+                                 "tr0ub4dor", "https://[tr0ub4dor"])
+def test_the_indexer_refuses_the_same_addresses_as_the_server_without_repeating_them(url):
+    env = {"COMMONBOOK_SHARE_URL": url, "COMMONBOOK_SHARE_REPO": "acme/skills"}
+    for check in (share.approved_key, lambda env: share.load_target({**env, "COMMONBOOK_SHARE_TOKEN": "t"})):
+        with pytest.raises(ValueError, match="COMMONBOOK_SHARE_URL must be a plain base URL") as e:
+            check(env)
+        assert "tr0ub4dor" not in str(e.value)
+    assert share.approved_key({"COMMONBOOK_SHARE_REPO": "none"}) == "" and share.approved_key({}) is None
+    assert share.load_target({**env, "COMMONBOOK_SHARE_REPO": "none"}) is None
+    env = {**env, "COMMONBOOK_SHARE_URL": "https://git.example", "COMMONBOOK_SHARE_WEB_URL": url}
+    for check in (share.approved_key, lambda env: share.load_target({**env, "COMMONBOOK_SHARE_TOKEN": "t"})):
+        with pytest.raises(ValueError, match="COMMONBOOK_SHARE_WEB_URL must be a plain base URL"):
+            check(env)
+
+
+def test_the_server_and_the_sync_name_the_same_repository():
+    env = {"COMMONBOOK_SHARE_URL": "https://gitea:3000", "COMMONBOOK_SHARE_REPO": "Acme/Skills", "COMMONBOOK_SHARE_TOKEN": "t"}
+    row = {"repo": "Git.example/acme/skills", "path": "skills/x", "name": "x"}
+    assert share.load_target(env).key == share.approved_key(env) == "gitea:3000/acme/skills"
+    assert share.shared_path(share.load_target(env), row) == ""  # it can be a repository on another forge
+    env["COMMONBOOK_SHARE_WEB_URL"] = "https://git.example/"
+    assert share.load_target(env).key == share.approved_key(env) == "git.example/acme/skills"
+    assert share.shared_path(share.load_target(env), row) == "skills/x" and share.shared_folder(share.load_target(env), row) == "x"
+
+
+def test_find_secrets_tells_secrets_from_private_details_and_examples():
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    details = "server 10.1.2.3\n" * 30  # more than find_private lists
+    assert share.find_secrets(details + f"key {key} on 10.1.2.3\n") == ([(31, "access token")], 30)
+    for login in ("postgresql://user:password@localhost:5432/db", "https://x:${GIT_TOKEN}@git.example/r.git",
+                  "https://bot:<your token>@git.example", "https://bot:{{TOKEN}}@git.example"):
+        assert share.find_secrets(login)[0] == [], login
+    assert share.find_secrets("https://bot:" + "tr0ub4dor@git.example")[0] == [(1, "password in a URL")]
+    # a real token is found, whatever stands around it
+    real = "ghp_" + "a1B2c3D4e5" * 4
+    for text in (f"https://{real}:token@git.example/r", f"https://{real}:x-oauth-basic@git.example", f"https://{real}:xxx@h",
+                 f"https://bot:password@git.example?t={real}", "sk-" + "x" * 20 + f" {real}", f"{real}" + "x" * 9):
+        assert share.find_secrets(text)[0] == [(1, "access token")], text
+    unknown = "a1b2c3d4" * 5  # a token without a known form, as the user name
+    assert share.find_secrets(f"https://{unknown}:token@git.example")[0] == [(1, "password in a URL")]
+    for text in ("https://admin:" + "$uperS3cret9@git.example", "redis://:" + "tr0ub4dor@cache.example", "redis://:" + "$ecretpw9@cache",
+                 "https://" + "a1b2c3d4e5" * 4 + "@git.example/r.git", "https://" + "a1b2c3d4e5" * 4 + ":@git.example"):
+        assert share.find_secrets(text)[0] == [(1, "password in a URL")], text
+    for text in ("https://admin:$PASSWORD@git.example", "https://$USER:${TOKEN}@git.example", "redis://:$REDIS_PASSWORD2@cache",
+                 "redis://:${REDIS_PASSWORD}@cache", "redis://:<password>@cache", "https://bot:$db_password@h", "https://bot:$token@h",
+                 "https://bot:{{ token }}@h".replace(" ", ""), "https://bot@git.example", "http://localhost:8080/a@b"):
+        assert share.find_secrets(text)[0] == [], text
+    # examples of a program on this machine, and a token that is only a row of x
+    for text in ("postgres://postgres:" + "postgres@localhost:5432/db", "amqp://guest:" + "guest@127.0.0.1", "KEY=sk-" + "x" * 24,
+                 "ghp_" + "x" * 36):
+        assert share.find_secrets(text)[0] == [], text
+    for text in ("postgres://postgres:" + "postgres@db.example", "amqp://guest:" + "guest@localhost.example",
+                 "mongodb://root:" + "example@mongo"):
+        assert share.find_secrets(text)[0] == [(1, "password in a URL")], text
+    assert {kind for kind, _, _ in share._FINDINGS} - share.SECRET_KINDS == {
+        "e-mail address", "private IP address", "home folder path"}
+
+
+@pytest.mark.parametrize("line", ["://a:" * 20_000, "://" * 30_000, ("://" + "a" * 90 + ":{{") * 1_000,
+                                  "://a:<" + "a " * 40_000, "://a:" + "x" * 100_000])
+def test_the_example_of_a_sign_in_is_found_in_linear_time(line):
+    started = time.monotonic()
+    share._EXAMPLE_LOGIN.sub("", line)
+    assert time.monotonic() - started < 1
 
 
 def test_frontmatter_ignores_a_comment_and_stops_at_the_closing_quote():
@@ -1151,7 +1246,7 @@ class FakeReviewer:
         self.answer, self.error, self.seen, self.seen_files = answer, error, [], []
         self.updates = []
 
-    def review(self, skill_md, files=None, update=""):
+    def review(self, skill_md, files=None, update="", kind="skill"):
         self.updates.append(update)
         self.seen.append(skill_md)
         self.seen_files.append(files)
@@ -1897,7 +1992,7 @@ class SlowReviewer(FakeReviewer):
         super().__init__(*args)
         self.started, self.finish = threading.Event(), threading.Event()
 
-    def review(self, skill_md, files=None, update=""):
+    def review(self, skill_md, files=None, update="", kind="skill"):
         self.started.set()
         assert self.finish.wait(10)
         return super().review(skill_md, files, update)
@@ -2121,7 +2216,7 @@ def test_a_new_version_needs_a_shared_skill_and_a_difference(gitea):
     _shared_garden(gitea)
     with pytest.raises(share.ShareError, match="nothing to update"):
         _update(gitea, SKILL, FILES)
-    with pytest.raises(share.ShareError, match="only a shared skill"):
+    with pytest.raises(share.ShareError, match="no shared MCP server named ticket-search to update"):
         share.propose(gitea.target, MCP, "mcp", update="a" * 40)
     assert gitea.pulls == {}
 
@@ -2560,7 +2655,7 @@ def test_a_preview_lists_the_closest_items_with_the_same_name_first(gitea):
     _approve(gitea, 7)
     share.propose(gitea.target, SKILL.replace("Run", "Now run"), update=_version(gitea))
     share.propose(gitea.target, SKILL.replace("Water Garden", "Soil Report"))
-    itself = _hit("Water Garden", 1.0, "skills/water-garden", "forge.internal.example/Acme/Skills")
+    itself = _hit("Water Garden", 1.0, "skills/water-garden", "Git.example/Acme/Skills")
     store = SearchStore(
         itself, *[_hit(f"garden-{i}", 0.9 - i / 100) for i in range(6)], _hit("far-away", 0.39),
         _hit("water garden ", 0.2, "tools/water", kind="tool", summary="Evil\u202e <img src=x>", web_url="javascript:alert(1)"))

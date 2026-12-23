@@ -22,9 +22,10 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO
@@ -66,6 +67,7 @@ _NO_SYMLINKS = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.symlinks", "G
 # The commit history for last_changes: a bare copy next to the working copies, in <cache>/.history/<repository>.
 HISTORY = ".history"
 HISTORY_DEPTH = 2000  # commits; an item that last changed before them has no date
+LEFT_BEHIND_SECONDS = 3600.0  # a temporary folder older than this is of a run that was stopped: no git command takes so long
 HISTORY_TIMEOUT = 120.0  # seconds per git command: a repository whose history takes longer has no dates
 _HISTORY_REF = "refs/commonbook/head"
 _PARTIAL = "commonbook.partial"  # in the copy's git config, set last: whether the forge leaves the file contents out
@@ -116,17 +118,80 @@ def _git(args: list[str], cwd: Path | None, env: dict, timeout: float = 600) -> 
     return _run(args, cwd, env, timeout).stdout.strip()
 
 
-def _symlinks_off(dest: Path, env: dict) -> bool:
-    r = subprocess.run(["git", "config", "--local", "--get", "core.symlinks"], cwd=dest, env=env,
-                       capture_output=True, text=True, timeout=60)
-    return r.stdout.strip() == "false"
+def _mark_file(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}.made")
+
+
+def _mark(folder: Path) -> None:
+    """Note beside a copy that we made it, so that it is still known as ours when its git files are damaged. The inode
+    number ties the note to this folder: another folder put in its place is not ours."""
+    with suppress(OSError):
+        _mark_file(folder).write_text(str(folder.stat().st_ino))
+
+
+def _made_here(folder: Path) -> bool:
+    """Whether this module made a folder: the note beside it says so (_mark), or the folder shows it."""
+    with suppress(OSError, ValueError):
+        if _mark_file(folder).read_text() == str(folder.stat().st_ino):
+            return True
+    if ours := _looks_ours(folder):
+        _mark(folder)
+    return ours
+
+
+def _looks_ours(folder: Path) -> bool:
+    """Whether the git settings of a folder are ours, for copies made before there was a note beside them. Every version
+    cloned one branch with core.symlinks=false (_clone), and wrote its own settings and its own ref in a history copy
+    (_new_history)."""
+    working = (folder / ".git").is_dir()
+    r = subprocess.run(["git", "config", "--file", str(folder / ".git" / "config" if working else folder / "config"), "--list"],
+                       capture_output=True, text=True, errors="replace", timeout=60)
+    lines = r.stdout.splitlines()
+    if working:
+        return "core.symlinks=false" in lines and any(
+            line.startswith("remote.origin.fetch=+refs/heads/") and "*" not in line for line in lines)
+    return "gc.autodetach=false" in lines or (folder / _HISTORY_REF).parent.is_dir()
 
 
 def _remove_clone(dest: Path, cache: Path) -> None:
-    """Delete a cached clone, after checking it is a real directory inside the cache."""
+    """Delete a cached copy, after checking that it is a real directory inside the cache and that we made it."""
     if dest.is_symlink() or not dest.resolve().is_relative_to(cache.resolve()) or dest.resolve() == cache.resolve():
         raise RuntimeError(f"refusing to remove {dest}: not a directory inside the cache {cache}")
+    if not _made_here(dest):
+        raise RuntimeError(f"refusing to remove {dest}: Commonbook did not make it. Move it away, or use another cache folder")
     shutil.rmtree(dest)
+    _mark_file(dest).unlink(missing_ok=True)  # last: what a failed removal leaves behind is still ours
+
+
+def _folders(folder: Path) -> list[Path]:
+    try:
+        return [p for p in folder.iterdir() if p.is_dir() and not p.is_symlink()]
+    except OSError:
+        return []
+
+
+def remove_copies(cache: Path, stays: Callable[[str], bool]) -> list[str]:
+    """Delete the cached copies of every repository that does not stay, and what a stopped clone left behind. A folder
+    that we did not make is left alone. Returns a line for each one that could not be deleted."""
+    gone = [name for top in (cache, cache / HISTORY) if not top.is_symlink()
+            for host in _folders(top) if not host.name.startswith(".")
+            for owner in _folders(host) for name in _folders(owner)
+            if not stays(f"{host.name}/{owner.name}/{name.name}")]
+    gone += [left / "repo" for left in _folders(cache) if left.name.startswith((".clone-", HISTORY + "-"))
+             and time.time() - left.stat().st_mtime > LEFT_BEHIND_SECONDS]
+    failed = []
+    for folder in gone:
+        try:
+            if not _made_here(folder):
+                continue
+            _remove_clone(folder, cache)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            failed.append(f"could not remove the cached copy {folder.relative_to(cache)}: {e}")
+            continue
+        for parent in list(folder.relative_to(cache).parents)[:-1]:  # the owner and the host, when this was the last one
+            with suppress(OSError):
+                (cache / parent).rmdir()
+    return failed
 
 
 def _clone(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
@@ -139,17 +204,17 @@ def _clone(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
             _remove_clone(dest, cache)
         dest.parent.mkdir(parents=True, exist_ok=True)
         fresh.rename(dest)
+        _mark(dest)
 
 
 def checkout(repo: Repo, cache: Path) -> tuple[Path, str]:
     """Bring the cached copy to the default branch head; return (path, sha). A cached copy git cannot update (a lock
-    a stopped run left behind, a damaged file) is replaced by a new clone. The clone URL is given on every fetch, so a
-    changed one takes effect."""
+    a stopped run left behind, a damaged file) is replaced by a new clone; a folder that we did not make is not touched
+    (RuntimeError). The clone URL is given on every fetch, so a changed one takes effect."""
     dest = cache / repo.key
     cache.mkdir(parents=True, exist_ok=True)
     with _credentials(repo) as env:
-        # A copy made before core.symlinks=false has its symlinks on disk: start over.
-        if not (dest / ".git").exists() or not _symlinks_off(dest, env):
+        if not dest.exists() or not _made_here(dest):
             _clone(repo, dest, cache, env)
         else:
             try:
@@ -200,6 +265,7 @@ def _new_history(repo: Repo, dest: Path, cache: Path, env: dict) -> None:
             _remove_clone(dest, cache)
         dest.parent.mkdir(parents=True, exist_ok=True)
         fresh.rename(dest)
+        _mark(dest)
 
 
 def _history_fetch(repo: Repo) -> tuple[list[str], list[str]]:

@@ -940,8 +940,10 @@ dialog .actions{margin-block-start:var(--s5)}
     return pre;
   }
 
+  function mainFile(proposal) { return proposal.kind === "mcp" ? "MCP.md" : "SKILL.md"; }
+
   function newText(proposal, path) {
-    if (path === "SKILL.md") { return proposal.skill_md; }
+    if (path === mainFile(proposal)) { return proposal.skill_md; }
     var file = (proposal.files || []).filter(function (f) { return f.path === path; })[0];
     return file ? file.text : null;
   }
@@ -956,10 +958,11 @@ dialog .actions{margin-block-start:var(--s5)}
     return details;
   }
 
-  // Every file the new version changes, adds or removes, open, as differences; the whole new SKILL.md stays at hand.
+  // Every file the new version changes, adds or removes, open, as differences; the whole new SKILL.md or MCP.md stays at hand.
   function renderUpdate(card, proposal, name) {
-    var id = "proposal-" + String(proposal.id);
-    card.appendChild(make("p", "hint update", "This replaces the shared skill of this name. Lines with + are new, lines with - go away."));
+    var id = "proposal-" + String(proposal.id), file = mainFile(proposal);
+    card.appendChild(make("p", "hint update", "This replaces the shared " + sharedLabel(proposal) +
+      " of this name. Lines with + are new, lines with - go away."));
     proposal.update.changes.forEach(function (change, i) {
       var details = fileBox(change.path, true, change.change);
       var after = change.change === "removed" ? "" : newText(proposal, change.path);
@@ -973,15 +976,32 @@ dialog .actions{margin-block-start:var(--s5)}
       details.appendChild(pre);
       card.appendChild(details);
     });
-    var whole = fileBox("SKILL.md, whole new text", false);
+    var whole = fileBox(file + ", whole new text", false);
     var text = make("pre", "raw", proposal.skill_md);
     text.id = id + "-text";
     text.tabIndex = 0;
-    text.setAttribute("aria-label", "SKILL.md text of " + name);
+    text.setAttribute("aria-label", file + " text of " + name);
     whole.appendChild(text);
     card.appendChild(whole);
     if (proposal.update.same.length) {
       card.appendChild(make("p", "hint", "Not changed: " + proposal.update.same.join(", ")));
+    }
+  }
+
+  // What the server.json of an MCP server makes a program do. The server reads it; the file itself is shown below.
+  function renderConnection(card, proposal) {
+    card.appendChild(make("h4", "", "For the MCP registry (server.json)"));
+    var lines = stringList(proposal.connection);
+    if (lines.length) {
+      card.appendChild(make("p", "hint", "When the MCP registry is on, programs that read it get this after approval:"));
+      var list = make("ul", "");
+      lines.forEach(function (line) { list.appendChild(make("li", "", line)); });
+      card.appendChild(list);
+    } else if (Array.isArray(proposal.connection)) {
+      card.appendChild(make("p", "error", "Its server.json breaks a rule, so this proposal cannot be approved. The automatic checks say why."));
+    } else {
+      card.appendChild(make("p", "none", "It has no server.json, so it will not be in the MCP registry. Agents can find and " +
+        "fetch it all the same."));
     }
   }
 
@@ -1013,8 +1033,8 @@ dialog .actions{margin-block-start:var(--s5)}
 
   function showPreview(box, preview) {
     if (preview.problem) {
-      box.appendChild(make("p", "error", "This proposal cannot be approved as it is. The index cannot use its text: " +
-        String(preview.problem) + "."));
+      box.appendChild(make("p", "error", "This proposal cannot be approved as it is. " +
+        "Commonbook cannot use its text: " + String(preview.problem) + "."));
       return;
     }
     var entry = preview.entry;
@@ -1078,8 +1098,8 @@ dialog .actions{margin-block-start:var(--s5)}
     }, function (err) { if (serial === loadSerial) { done(null, err.message); } });
   }
 
-  function renderFiles(card, proposal, name, isMcp) {
-    var file = isMcp ? "MCP.md" : "SKILL.md";
+  function renderFiles(card, proposal, name) {
+    var file = mainFile(proposal);
     card.appendChild(make("h4", "", file));
     var pre = make("pre", "raw", proposal.skill_md);
     pre.id = "proposal-" + String(proposal.id) + "-text";
@@ -1139,7 +1159,8 @@ dialog .actions{margin-block-start:var(--s5)}
     preview.appendChild(make("p", "hint", "Loading the preview..."));
     card.appendChild(preview);
 
-    if (proposal.update) { renderUpdate(card, proposal, name); } else { renderFiles(card, proposal, name, isMcp); }
+    if (isMcp) { renderConnection(card, proposal); }
+    if (proposal.update) { renderUpdate(card, proposal, name); } else { renderFiles(card, proposal, name); }
 
     var actions = make("div", "actions");
     var approve = actionButton("Approve", "btn", name);
@@ -1148,7 +1169,7 @@ dialog .actions{margin-block-start:var(--s5)}
     var sha = String(proposal.sha || "");
     approve.addEventListener("click", function () {
       askConfirm(approve, "Approve " + name + "?", (proposal.update ?
-        "You approve the changes shown on this page; they replace the shared skill (commit " :
+        "You approve the changes shown on this page; they replace the shared " + sharedLabel(proposal) + " (commit " :
         "You approve the text shown on this page (commit ") +
         sha.slice(0, 12) + "). If it changed since, the server refuses. Agents can find it after the next index run.",
         "Yes, approve", false, function () { perform(approve, buttons, proposal, name, card, "approve"); });
@@ -1394,6 +1415,7 @@ dialog .actions{margin-block-start:var(--s5)}
       typeof item.name !== "string") { return false; }
     return item.unreadable === true || typeof item.skill_md === "string" &&
       (item.files === undefined || (Array.isArray(item.files) && item.files.every(validFile))) &&
+      (item.connection === undefined || item.connection === null || Array.isArray(item.connection)) &&
       (item.update === undefined || item.update === null || validUpdate(item));
   }
 

@@ -28,7 +28,7 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.5
+## Known limitations in v0.6
 
 - **Static bearer tokens, no limit on how often an agent asks.** Use long random tokens (`openssl rand -hex 32`). The
   server refuses a `COMMONBOOK_MCP_TOKEN` under 32 characters, and so does `commonbook-mcp --hash-token`, but it cannot
@@ -40,9 +40,17 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   many outcomes it reported, and how many hook hits were shown, used and held back. The default bind is `127.0.0.1`. When
   the server is reachable beyond localhost, set `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` or block `/metrics` at the proxy.
 - **Every token sees all indexed metadata.** There is no per-agent or per-team scoping. Any valid token can search
-  everything the sync job indexed: names, summaries, paths and owners of the work in every repository you list. Index
+  everything the sync job indexed: names, summaries, paths and owners, also of what `index_found` takes from a private repository. Index
   only what every holder of a token may know exists. Per-agent tokens give you attribution and revocation, not
   access control. People who get into the portal see the same in its catalogue.
+- **An open MCP registry can be read by any website.** With `COMMONBOOK_REGISTRY=open`, `/v0.1/servers` needs no token and
+  has the header `Access-Control-Allow-Origin: *`, because GitHub asks for it. Everybody who can reach the server, and
+  every website such a person visits, can read the names, descriptions, addresses and packages of the approved MCP
+  servers. It is off by default; `token` keeps it behind a Commonbook token. The registry says what an administrator
+  approved. It does not stop anybody from using another MCP server.
+- **The check on secrets in a `server.json` looks at names and shapes.** A value in the place of a secret is refused, but a
+  secret under an ordinary name or in the path of an address can pass. The administrator reads the file before approving
+  it. Once approved, everybody who can read the registry can read it.
 - **One database role.** The sync job and the MCP server share one Postgres role, which may change every table and the
   schema. The MCP server uses it to read the index, to write its own tables (searches, outcomes, tokens, people, settings)
   and to make those when they are missing. There is no role with fewer rights yet.
@@ -51,9 +59,14 @@ Vulnerabilities in Commonbook itself. Issues in third-party dependencies are bes
   instead of whole files, which reduces the risk. `get_skill` and `get_mcp` do return the whole text, of what an
   administrator approved into the shared repository. An agent can still be influenced by text it reads, so agents should
   treat results as data too.
-- **Anyone who can push to an indexed repository can put text in front of your agents.** A description in a
+- **Anyone who can push to a repository that `index_found` reads can put text in front of your agents.** Nobody approves
+  what it finds, and it is off by default. A description in a
   `SKILL.md`, a README or a script header ends up in search results. Index repositories and organisations you trust,
   and list them with `include` instead of `"*"` when the organisation has many contributors or you do not control it.
+- **Approved means: on the default branch of the shared repository.** Whoever can push to that branch can skip the
+  administrator, so protect it.
+- **The check for secrets in indexed items looks for known patterns.** An item with a hit is not indexed. A secret in a form
+  the check does not know, or in another file of a found skill, is not noticed.
 - **The skill gate is a lint, not a security boundary.** `skill-gate` checks that a skill is findable and well formed.
   Its security check looks for known patterns, so it does not stop a determined author. A person still has to read the
   pull request.

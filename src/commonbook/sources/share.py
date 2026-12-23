@@ -6,7 +6,9 @@ COMMONBOOK_SHARE_TOKEN); a user needs no repository, token or git. A proposal is
 SKILL.md and the other text files of the skill's folder, plus a pull request, so nothing reaches the index until
 somebody with rights on that repository merges it: the merge is the approval, and the indexer picks the skill up
 afterwards like any other file in git. A new version of a skill that is already there goes the same way: its commit
-changes, adds and removes files in that skill's folder only.
+changes, adds and removes files in that skill's folder only. An MCP server is its MCP.md and, when a program must be
+able to connect to it from the MCP registry (mcp/registry.py), a server.json beside it, held to the rules of
+server_json.py when it is proposed, approved and put back.
 
 Before anything is sent, every text is checked for secrets and for private details (see find_private). The check
 names the file, the line and the kind of finding, never the value. The proposal does not name who sent it: it carries
@@ -33,19 +35,22 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
 from ..indexer.codeowners import GITEA_LOCATIONS, read_as_gitea
 from ..indexer.detect import MAX_BYTES, NAME_CHARS, Deadline, FrontmatterError, clean_line, hidden, read_frontmatter
+from . import server_json
 from .forges import _OPENER, Repo, check_url
 
 log = logging.getLogger("commonbook.share")
 
 URL_ENV = "COMMONBOOK_SHARE_URL"  # base URL of the Gitea server, for example https://git.example
 REPO_ENV = "COMMONBOOK_SHARE_REPO"  # owner/name of the shared skills repository
+NO_REPO = "none"  # as its value: there is no shared repository
+WEB_URL_ENV = "COMMONBOOK_SHARE_WEB_URL"  # the address in the links of that Gitea, when it is not the one in URL_ENV
 TOKEN_ENV = "COMMONBOOK_SHARE_TOKEN"  # a token that may write to that one repository
 ALLOW_HTTP_ENV = "COMMONBOOK_SHARE_ALLOW_HTTP"  # "true": allow plain http (the token is then readable on the wire)
 
@@ -64,7 +69,10 @@ TIMEOUT_SECONDS = 20
 ANSWER_MAX = 1024 * 1024  # bytes read of one answer of the forge
 # What can be shared: kind -> (folder in the shared repository, file name, branch prefix of a proposal).
 SHARED = {"skill": ("skills", "SKILL.md", "share"), "mcp": ("mcps", "MCP.md", "share-mcp")}
-UPDATE_PREFIX = "share-update"  # branch prefix of a proposal for a new version of a shared skill
+# Branch prefix of a proposal for a new version of what is shared already.
+UPDATE_PREFIXES = {"skill": "share-update", "mcp": "share-mcp-update"}
+LABELS = {"skill": "skill", "mcp": "MCP server"}
+SERVER_JSON = "server.json"  # beside an MCP.md, optional: what a program needs to connect (server_json.py)
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")  # no leading dot, so no hidden file and no ".."
 _SLUG_DROP = re.compile(r"[^a-z0-9]+")
@@ -97,9 +105,53 @@ class Target:
     repo: str
     token: str
     until: float | None = None  # time.monotonic() after which no call is made or waited for; see _within
+    web_url: str = ""  # the address in the links of this Gitea, when it is not base_url
+
+    @property
+    def key(self) -> str:
+        return _key(self.web_url or self.base_url, self.repo)
 
     def __repr__(self) -> str:  # the token must not end up in a log line or a traceback
         return f"Target(base_url={self.base_url!r}, repo={self.repo!r})"
+
+
+def _check_address(url: str, web_url: str, repo: str) -> None:
+    """ValueError when these are no plain base URLs and owner/name; never with the value, which can hold a password."""
+    if not _REPO.fullmatch(repo) or ".." in repo:
+        raise ValueError(f"{REPO_ENV} must be owner/name")
+    for name, value in ((URL_ENV, url), (WEB_URL_ENV, web_url or url)):
+        try:
+            parsed = urllib.parse.urlparse(value)
+        except ValueError:
+            parsed = urllib.parse.urlparse("")
+        if not parsed.netloc or "@" in parsed.netloc or parsed.query or parsed.fragment:
+            raise ValueError(f"{name} must be a plain base URL")
+
+
+def _key(url: str, repo: str) -> str:
+    """The index key (host/owner/name, in lower case) of a repository on the Gitea with this address in its links."""
+    return f"{urllib.parse.urlparse(url).netloc}/{repo}".lower()
+
+
+def approved_key(env: Mapping[str, str] | None = None) -> str | None:
+    """The index key of the shared repository, for the indexer, which has no token. None: not set. "": the operator says
+    that there is none. ValueError for half a setup or a wrong value."""
+    env = os.environ if env is None else env
+    url, web_url, repo = ((env.get(k) or "").strip() for k in (URL_ENV, WEB_URL_ENV, REPO_ENV))
+    if repo.lower() == NO_REPO:
+        return ""
+    if not (url or repo):
+        return None
+    if not (url and repo):
+        raise ValueError(f"{URL_ENV if repo else REPO_ENV} is not set for the sync, and {REPO_ENV if repo else URL_ENV} is")
+    _check_address(url, web_url, repo)
+    return _key(web_url or url, repo)
+
+
+def approved_place(kind: str, path: str) -> bool:
+    """Whether approving puts an item of this kind at this path (its folder) of the shared repository."""
+    folder, _, name = path.partition("/")
+    return kind in SHARED and folder == SHARED[kind][0] and bool(name) and "/" not in name
 
 
 def _within(target: Target, seconds: float) -> Target:
@@ -111,19 +163,15 @@ def load_target(env: Mapping[str, str] | None = None) -> Target | None:
     """The shared skills repository from the environment; None when sharing is not set up (none of the three
     variables is set). A partial or invalid setup raises ValueError, so a typo does not silently switch it off."""
     env = os.environ if env is None else env
-    url, repo, token = ((env.get(k) or "").strip() for k in (URL_ENV, REPO_ENV, TOKEN_ENV))
-    if not (url or repo or token):
+    url, web_url, repo, token = ((env.get(k) or "").strip() for k in (URL_ENV, WEB_URL_ENV, REPO_ENV, TOKEN_ENV))
+    if not (url or repo or token) or repo.lower() == NO_REPO:
         return None
     missing = [k for k, v in ((URL_ENV, url), (REPO_ENV, repo), (TOKEN_ENV, token)) if not v]
     if missing:
         raise ValueError(f"sharing needs {URL_ENV}, {REPO_ENV} and {TOKEN_ENV}; missing: {', '.join(missing)}")
-    if not _REPO.fullmatch(repo) or ".." in repo:
-        raise ValueError(f"{REPO_ENV} must be owner/name")
+    _check_address(url, web_url, repo)
     allow_http = (env.get(ALLOW_HTTP_ENV) or "").strip().lower() == "true"
-    parsed = urllib.parse.urlparse(url)
-    if not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError(f"{URL_ENV} must be a plain base URL")
-    return Target(check_url(url, allow_http, URL_ENV).rstrip("/"), repo, token)
+    return Target(check_url(url, allow_http, URL_ENV).rstrip("/"), repo, token, web_url=web_url)
 
 
 def slug(name: str) -> str:
@@ -256,7 +304,8 @@ _FINDINGS: tuple[tuple[str, re.Pattern[str], object], ...] = (
     ("JSON web token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,4000}\.[A-Za-z0-9_-]{10,4000}\.[A-Za-z0-9_-]{5}"), None),
     ("authorization header", re.compile(r"(?i)\bauthorization:\s{0,5}(?:token|basic|bearer)\s{1,5}(?P<value>[^\s'\"<>{}$]{16,})"), _mixed),
     ("bearer token", re.compile(r"(?i)\bbearer\s{1,5}(?P<value>[A-Za-z0-9._~+/-]{20,})"), _mixed),
-    ("password in a URL", re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://[^\s/:@]{1,100}:[^\s/@]{1,200}@"), None),
+    ("password in a URL", re.compile(r"\b[a-z][a-z0-9+.-]{0,20}://(?:[^\s/:@]{0,100}:[^\s/@]{1,200}"
+                                    r"|[0-9A-Fa-f]{32,64}:?)@"), None),  # a token as the user, without a password
     # The name may be quoted ("api_key": "..."), with the quotes escaped too. _secret says which values are none.
     ("secret value", re.compile(
         r"(?i)(?:password|passwd|secret|token|api[_-]?key)(?P<about>\w{0,40})(?P<named>\\?['\"])?\s{0,5}[:=]\s{0,5}"
@@ -270,6 +319,41 @@ _FINDINGS: tuple[tuple[str, re.Pattern[str], object], ...] = (
         r"(?!(?:you|user|me|name|(?:user|your)[_-]?name)(?![A-Za-z0-9_-]|\.[A-Za-z0-9]))[A-Za-z0-9._-]+"), None),
 )
 FINDINGS_MAX = 20
+SECRET_KINDS = frozenset(("private key", "access token", "JSON web token", "authorization header", "bearer token",
+                          "password in a URL", "secret value"))
+# A sign-in that a manual writes as an example: postgresql://user:password@localhost, https://x:${TOKEN}@git.example.
+# Only with no user, a plain word or a placeholder as the user: a token can stand there too. Or the default account of a
+# program on this machine: postgres:postgres@localhost. A variable without braces is in capitals or named after what it
+# holds ($db_password): a password can start with a $ too.
+_PUT_HERE = (r"(?-i:\$[A-Z][A-Z0-9_]{0,59})|\$(?:[a-z]{1,20}_){0,3}(?:pass(?:word|wd)?|pwd|secret|token|key)"
+             r"|\$?\{{1,2}\w{1,60}\}{1,2}|<[\w -]{1,60}>")
+_EXAMPLE_LOGIN = re.compile(rf"(?i)://(?:(?:[a-z][a-z_.-]{{0,23}}\d{{0,2}}|{_PUT_HERE})?:"
+                            rf"(?:pass(?:word|wd)?|pwd|secret|token|x{{3,60}}|\*{{3,60}}|\.{{3}}|{_PUT_HERE})@"
+                            r"|([a-z]{1,16}):\1@(?=(?:localhost|127\.0\.0\.1|\[::1\])(?![\w.-])))")
+# A token that is only a row of x after its prefix.
+_EXAMPLE_TOKEN = re.compile(r"(?<![\w-])(?:sk-(?:ant-|proj-)?|gh[pousr]_|github_pat_|glpat-|npm_)(?:x{8,}+|X{8,}+)(?![\w-])")
+
+
+def find_secrets(text: str, each: Callable[[], None] = lambda: None) -> tuple[list[tuple[int, str]], int]:
+    """(line, kind) of every line that holds a secret, by the patterns of find_private, and how many lines hold only a
+    private detail (an address, an e-mail address, a home folder). For the indexer, which reads what is in git already
+    and keeps no secret; a detail is no reason to leave out what a team made for its own servers. An example of a
+    sign-in in a URL or of a token does not count, but whatever else is in its line does. `each` is called for every
+    line, and may raise to stop."""
+    found, details = [], 0
+    for number, line in enumerate(text.splitlines(), 1):
+        each()
+        kind = _finding(line)
+        if kind == "access token":
+            line = _EXAMPLE_TOKEN.sub("", line)
+            kind = _finding(line)
+        if kind == "password in a URL":  # nothing more serious in the line, so no token of a known form is taken out
+            kind = _finding(_EXAMPLE_LOGIN.sub("://", line))
+        if kind in SECRET_KINDS:
+            found.append((number, str(kind)))
+        else:
+            details += kind is not None
+    return found, details
 
 
 def find_private(text: str) -> list[str]:
@@ -294,7 +378,7 @@ def _finding(line: str) -> str | None:
     return None
 
 
-def _redacted(path: str) -> tuple[str, str | None]:
+def redacted(path: str) -> tuple[str, str | None]:
     """A path as findings name it, and the kind of finding in the path itself (None for none). A part of the path
     that is a finding is replaced by "***", so a message never carries the value."""
     kind = _finding(path)
@@ -305,7 +389,7 @@ def _redacted(path: str) -> tuple[str, str | None]:
 
 def _shown(path: object) -> str:
     """A path as a refusal names it: quoted, cut short, control characters escaped. Never the content."""
-    return json.dumps(_redacted(str(path)[:PATH_MAX + 1])[0])  # a secret in a path is never repeated, whatever the refusal
+    return json.dumps(redacted(str(path)[:PATH_MAX + 1])[0])  # a secret in a path is never repeated, whatever the refusal
 
 
 # File names the indexer reads as an index entry of their own (indexer/detect.py): a SKILL.md or MCP.md anywhere,
@@ -426,7 +510,7 @@ def findings(skill_md: str, files: list[tuple[str, str]] | None = None, main: st
     extra file, as "path of <path>: kind" with the matched part left out; at most FINDINGS_MAX."""
     found: list[str] = []
     for path, text in [(main, skill_md), *(files or [])]:
-        shown, kind = _redacted(path)
+        shown, kind = redacted(path)
         if kind:
             found.append(f"path of {shown}: {kind}")
         found.extend(f"{shown} {finding}" for finding in find_private(text))
@@ -480,32 +564,32 @@ BODY = (
 )
 
 
-def _update_operations(target: Target, base: str, name: str, texts: Mapping[str, str],
+def _update_operations(target: Target, base: str, kind: str, name: str, texts: Mapping[str, str],
                        version: str) -> tuple[list[dict], Update]:
-    """The file operations that turn the shared skill `name` into `texts` (path in its folder -> text), and what they
-    do. `version` is the one get_skill gave the sender: when the skill changed since, a new version made from that copy
-    would undo the change, so it is refused. A file that get_skill serves and that is not in `texts` is removed; one it leaves out (an image, a file that is
+    """The file operations that turn the shared skill or MCP server `name` into `texts` (path in its folder -> text), and what they
+    do. `version` is the one get_skill or get_mcp gave the sender: when the folder changed since, a new version made from that copy
+    would undo the change, so it is refused. A file that the tool serves and that is not in `texts` is removed; one it leaves out (an image, a file that is
     too big) stays, since the sender never saw it. Each operation names the object it replaces, so the forge refuses it
     when the file changed in the meantime."""
-    folder, file, _ = SHARED["skill"]
+    folder, label = SHARED[kind][0], LABELS[kind]
     cache: dict = {}
     oid = _folder_id(target, _branch_tip(target, base), folder, name, cache)
     if oid is None:
-        raise ShareError(f"there is no shared skill named {name} to update; leave update out to propose a new skill", 404)
+        raise ShareError(f"there is no shared {label} named {name} to update; leave update out to propose a new {label}", 404)
     if version != oid:
-        raise ShareError(f"the shared skill {name} is not at the version you gave; fetch it again with get_skill, make "
+        raise ShareError(f"the shared {label} {name} is not at the version you gave; fetch it again with get_{kind}, make "
                          "your changes in that text and pass its version", 409)
     old = _tree(target, oid, cache, recursive=True, most=FOLDER_ENTRIES_MAX)
     if old is None:
-        raise ShareError(f"the shared skill {name} has more files than Commonbook can update", 409)
+        raise ShareError(f"the shared {label} {name} has more files than Commonbook can update", 409)
     old = {path: entry for path, entry in old.items() if entry[1] != "tree"}
     missing = old.keys() - texts.keys()
-    served = {path for path, _ in shared_files(target, "skill", name)[1]} if missing else set()
+    served = {SERVER_JSON} if kind == "mcp" else {p for p, _ in shared_files(target, kind, name)[1]} if missing else set()
     update = Update([], [], sorted(missing & served), sorted(missing - served))
     after = [path.split("/") for path in (old.keys() - served) | texts.keys()]
     folders = {"/".join(parts[:i]) for parts in after for i in range(1, len(parts))}
     if len(after) + len(folders) > FOLDER_ENTRIES_MAX:  # _proposal_files would not list it, so nobody could handle it
-        raise ShareError(f"the shared skill {name} would have more files than Commonbook can update", 409)
+        raise ShareError(f"the shared {label} {name} would have more files than Commonbook can update", 409)
     where = f"{folder}/{name}"
     operations = [{"operation": "delete", "path": f"{where}/{path}", "sha": old[path][2]} for path in update.removed]
     for path, text in sorted(texts.items()):
@@ -517,14 +601,19 @@ def _update_operations(target: Target, base: str, name: str, texts: Mapping[str,
             continue
         mode, _, sha = old[path]
         if mode not in _FILE_MODES:
-            raise ShareError(f"{_shown(path)} is not a plain file in the shared skill, so it cannot be updated here", 409)
+            raise ShareError(f"{_shown(path)} is not a plain file in the shared {label}, so it cannot be updated here", 409)
         if sha == _blob_id(raw, len(sha)):
             update.same.append(path)
         else:
             update.changed.append(path)
             operations.append({"operation": "update", "path": f"{where}/{path}", "content": content, "sha": sha})
     if not operations:
-        raise ShareError(f"nothing to update: the shared skill {name} already has exactly these files", 409)
+        raise ShareError(f"nothing to update: the shared {label} {name} already has exactly these files", 409)
+    if kind == "mcp" and SERVER_JSON in update.changed:
+        was = _server_at(target, old[SERVER_JSON][2])
+        if was is not None and was["version"] == server_json_of(texts[SERVER_JSON])["version"]:
+            raise ShareError(f"{SERVER_JSON} changed but its version did not; give it a new version, so programs see the "
+                             "difference")
     update.same.sort()
     return operations, update
 
@@ -534,27 +623,88 @@ def _blob_id(raw: bytes, length: int) -> str:
     return hashlib.new("sha256" if length == 64 else "sha1", b"blob %d\0" % len(raw) + raw).hexdigest()
 
 
+# ---------- the server.json of an MCP server ----------
+def server_json_files(data: object) -> dict[str, str]:
+    """What a server.json that an agent sends adds to the files of its proposal, for propose()."""
+    if data is None:
+        return {}
+    try:
+        return {SERVER_JSON: server_json.write(data)}
+    except server_json.Invalid as e:
+        raise ShareError(f"{SERVER_JSON} {e}") from None
+
+
+def server_json_of(text: str) -> dict:
+    """The server.json in `text`, held to the rules of a proposal; ShareError with the reason when it breaks one. The
+    texts are also checked as a program reads them, without the escapes of JSON."""
+    try:
+        data = server_json.read(text)
+    except server_json.Invalid as e:
+        raise ShareError(f"{SERVER_JSON}: {redacted(str(e))[0]}") from None
+    for path, value in server_json.strings(data):
+        where = f"{SERVER_JSON} at {redacted(path)[0]}"
+        check_text(where, value)
+        kind = _finding(value)
+        if kind:
+            raise ShareError(f"{where} holds a private detail: {kind}")
+    return data
+
+
+def _server_at(target: Target, oid: str) -> dict | None:
+    """The server.json with this object id; None when it is not one that a proposal could bring."""
+    raw = _blob(target, oid)
+    try:
+        return server_json_of(raw.decode("utf-8")) if raw is not None and len(raw) <= FILE_MAX * 4 else None
+    except (ShareError, UnicodeDecodeError):
+        return None
+
+
+def server_files(target: Target, commit: str, cache: dict) -> dict[str, str]:
+    """The object id of the server.json of every shared MCP server that has one, by folder name, at `commit`: the folders
+    mcps/<name>/ with an MCP.md and a server.json that are plain files, and nothing deeper."""
+    folder, file, _ = SHARED["mcp"]
+    top = _tree(target, commit, cache)
+    entry = (top or {}).get(folder)
+    inside = _tree(target, entry[2], cache, recursive=True) if entry and entry[1] == "tree" else {}
+    if top is None or inside is None:
+        raise ShareError("the shared skills repository has too many entries to list", 409)
+    plain = {path: oid for path, (mode, _, oid) in inside.items() if mode in _FILE_MODES}
+    return {name: plain[path] for path in plain if path.endswith(f"/{SERVER_JSON}")
+            and _SEGMENT.fullmatch(name := path.removesuffix(f"/{SERVER_JSON}")) and f"{name}/{file}" in plain}
+
+
+def _check_server_name(target: Target, commit: str, name: str, text: str) -> None:
+    """Refuse a server.json whose server name another shared MCP server has already: a program finds a server by it."""
+    wanted = server_json_of(text)["name"].lower()
+    others = [oid for folder, oid in server_files(target, commit, {}).items() if folder != name] if commit else []
+    with ThreadPoolExecutor(LOOK_WORKERS, thread_name_prefix="commonbook-servers") as pool:
+        if any(other and other["name"].lower() == wanted for other in pool.map(lambda oid: _server_at(target, oid), others)):
+            raise ShareError(f"another shared MCP server has the name in this {SERVER_JSON} already; choose another name", 409)
+
+
 def propose(target: Target, skill_md: str, kind: str = "skill",
             files: Mapping[str, str] | None = None, update: str = "", agent: str | None = None) -> dict:
     """Put one SKILL.md (kind "skill") or MCP.md (kind "mcp"), and for a skill its extra text files (path in the
-    skill folder -> text), in one commit on a new branch of the shared repository and open a pull request for it.
-    With `update`, the version get_skill gave of a skill that is shared already, they are a new version of that skill,
+    skill folder -> text), for an MCP server its server.json (server_json_files), in one commit on a new branch of the
+    shared repository and open a pull request for it.
+    With `update`, the version get_skill or get_mcp gave of one that is shared already, they are a new version of it,
     complete: a file left out is removed. `agent` is the caller, who can then follow the proposal (proposals_of); its
     name is not stored.
     Returns the folder name, the link and the number of the pull request, and under "update" what a new version does
     to the files (None for a new skill). Raises ShareError with a message for the caller."""
     folder, file, prefix = SHARED[kind]
-    if files and kind != "skill":
-        raise ShareError(f"only a skill can bring more files; an {file} is one text")
-    if update and kind != "skill":
-        raise ShareError("only a shared skill can be updated")
+    if files and kind == "mcp" and set(files) != {SERVER_JSON}:
+        raise ShareError(f"only a skill can bring more files; an MCP server is its {file} and {SERVER_JSON}")
     extra = check_files(skill_md, files, file)
     name = slug(frontmatter(skill_md, file)["name"])
     found = findings(skill_md, extra, file)
     if found:
         raise ShareError("not sent: remove or replace these first, then try again: " + "; ".join(found))
-    branch = f"{UPDATE_PREFIX if update else prefix}/{name}-{secrets.token_hex(4)}"
-    label = "skill" if kind == "skill" else "MCP server"
+    server = dict(extra).get(SERVER_JSON) if kind == "mcp" else None
+    if server is not None:
+        server_json_of(server)
+    branch = f"{UPDATE_PREFIXES[kind] if update else prefix}/{name}-{secrets.token_hex(4)}"
+    label = LABELS[kind]
     title = f"{'Update' if update else 'Share'} {label}: {name}"
     done: Update | None = None
     # Gitea's change-files call (POST /contents): every file in one commit on the new branch, made from `branch`.
@@ -565,8 +715,10 @@ def propose(target: Target, skill_md: str, kind: str = "skill",
         base = _default_branch(target)
         if any(isinstance(p, dict) and _proposal(p, target, base) == (kind, name) for p in _open_pulls(target)):
             raise ShareError(f"a {label} named {name} is already waiting for approval", 409)
+        if server is not None:
+            _check_server_name(target, _tip(target)[1], name, server)
         if update:
-            operations, done = _update_operations(target, base, name, {file: skill_md, **dict(extra)}, update)
+            operations, done = _update_operations(target, base, kind, name, {file: skill_md, **dict(extra)}, update)
         made = True
         try:
             _call(target, "POST", "/contents", {"branch": base, "new_branch": branch,
@@ -648,8 +800,8 @@ def _exists(target: Target, path: str, ref: str) -> bool:
 
 
 # ---------- handling proposals (the admin page) ----------
-_BRANCH = re.compile(r"(share|share-mcp|share-update)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
-_KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()} | {UPDATE_PREFIX: "skill"}
+_BRANCH = re.compile(r"(share|share-mcp|share-update|share-mcp-update)/([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{8}")
+_KIND_OF = {prefix: kind for kind, (_, _, prefix) in SHARED.items()} | {prefix: kind for kind, prefix in UPDATE_PREFIXES.items()}
 PROPOSALS_MAX = 50
 PULLS_PAGE = 25  # pull requests of one call: each can hold a review, and an answer is read up to ANSWER_MAX
 # Tree listings (GET /git/trees/{sha}): entries asked for per page (Gitea caps it at DEFAULT_GIT_TREES_PER_PAGE,
@@ -725,7 +877,7 @@ def _branch_of(pull: dict) -> re.Match[str] | None:
 
 def _is_update(pull: dict) -> bool:
     m = _branch_of(pull)
-    return m is not None and m.group(1) == UPDATE_PREFIX
+    return m is not None and m.group(1) in UPDATE_PREFIXES.values()
 
 
 def _proposal(pull: dict, target: Target, default_branch: str, state: str = "open") -> tuple[str, str] | None:
@@ -837,7 +989,7 @@ def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
     version of a shared skill, what it does to the files of that skill; or None when that commit does not change files
     the way a proposal does. Approving merges the whole pull request, so what the
     commit brings must be new files in the proposal's own folder and nothing else, its SKILL.md (or MCP.md) among
-    them, at most FILES_MAX more for a skill and none for an MCP server, plain or executable files only (no symlink,
+    them, at most FILES_MAX more for a skill and only a server.json for an MCP server, plain or executable files only (no symlink,
     no submodule): anything else would be merged without the administrator having seen it. A new version may also change
     and remove files of the skill's folder, which must be there already; files it leaves alone are only named.
 
@@ -878,7 +1030,9 @@ def _proposal_files(target: Target, pull: dict, kind: str, name: str, sha: str,
         if ids[1] and mode != (before[path][0] if path in before else _FILE_MODES[0]):
             return None  # a new version never changes whether a file can be run, and the page would not show it
         paths.append(path)
-    if file not in paths + same or len(paths) > (FILES_MAX + 1 if kind == "skill" else 1):
+    if file not in paths + same or len(paths) > FILES_MAX + 1:
+        return None
+    if kind == "mcp" and set(paths) - {file, SERVER_JSON}:
         return None
     if any(not any(p.startswith(f + "/") for p in paths + same) for f in folders):
         return None  # an empty folder: its name would never pass the path rules, so nothing that was not shown merges
@@ -930,19 +1084,20 @@ def _proposal_texts(target: Target, pull: dict, kind: str, name: str, sha: str,
         return None
 
 
-def _update_shown(target: Target, name: str, base: str, update: Update) -> dict:
+def _update_shown(target: Target, kind: str, name: str, base: str, update: Update) -> dict:
     """What the admin page needs beside the new texts to show a new version as differences: per file what happens to
     it and its text at commit `base` (None when that is not text the page can show), and the files left alone."""
+    folder, main, _ = SHARED[kind]
+
     def before(path: str) -> str | None:
         try:
-            return _text_at(target, f"{SHARED['skill'][0]}/{name}/{path}", base)
+            return _text_at(target, f"{folder}/{name}/{path}", base)
         except ValueError:  # an answer cut off at ANSWER_MAX: a file too big
             return None
 
     changes = [{"path": p, "change": "added", "old": None} for p in update.added]
     changes += [{"path": p, "change": "changed", "old": before(p)} for p in update.changed]
     changes += [{"path": p, "change": "removed", "old": before(p)} for p in update.removed]
-    main = SHARED["skill"][1]
     return {"changes": sorted(changes, key=lambda c: (c["path"] != main, c["path"])), "same": update.same}
 
 
@@ -1057,18 +1212,37 @@ def _proposal_shown(target: Target, pull: dict, kind: str, name: str, sha: str, 
     if texts is None:
         return None
     text, extra, changes = texts
-    unusable = _unusable(text, kind)
+    unusable = _unusable(text, kind, extra)
     return {"skill_md": text, "files": [{"path": path, "text": body} for path, body in extra],
-            "update": _update_shown(target, name, pull["merge_base"], changes) if changes else None,
+            "update": _update_shown(target, kind, name, pull["merge_base"], changes) if changes else None,
             "checks": ([unusable] if unusable else []) + findings(text, extra, SHARED[kind][1]),
-            "review": _review_of(target, pull.get("body"), sha)}
+            "review": _review_of(target, pull.get("body"), sha),
+            **({"connection": _connection(target, name, sha, extra, changes)} if kind == "mcp" else {})}
 
 
-def _unusable(text: str, kind: str) -> str | None:
+def _connection(target: Target, name: str, sha: str, extra: list[tuple[str, str]], changes: Update | None) -> list[str] | None:
+    """What the server.json of a proposed MCP server says, in lines for a person; None when it has none, and no lines
+    when it breaks a rule (the checks say which)."""
+    text = dict(extra).get(SERVER_JSON)
+    if text is None and changes is not None and SERVER_JSON in changes.same:
+        text = _text_at(target, f"{SHARED['mcp'][0]}/{name}/{SERVER_JSON}", sha) or ""
+    if text is None:
+        return None
+    try:
+        return server_json.summary(server_json_of(text))
+    except ShareError:
+        return []
+
+
+def _unusable(text: str, kind: str, extra: Iterable[tuple[str, str]] = ()) -> str | None:
     """Why the index could not list this SKILL.md or MCP.md by its name and description (changed on the forge, or
-    proposed before share_skill read it as the index does); None when it can."""
+    proposed before share_skill read it as the index does), or why the server.json beside an MCP.md breaks a rule; None
+    when both can be used."""
     try:
         frontmatter(text, SHARED[kind][1])
+        for path, body in extra if kind == "mcp" else ():
+            if path == SERVER_JSON:
+                server_json_of(body)
     except ShareError as e:
         return str(e)
     return None
@@ -1156,16 +1330,17 @@ def approve(target: Target, number: int, sha: str) -> str:
         raise ShareError("this proposal is no longer there", 404)
     if not sha or sha != current:
         raise ShareError("this proposal changed after you opened it; refresh and read it again", 409)
-    unusable = _unusable(texts[0], kind)
+    unusable = _unusable(texts[0], kind, texts[1])
     if unusable:
         raise ShareError(f"{unusable}. Reject this proposal and have it proposed again", 409)
     with _one_write():
-        _merge(target, number, sha, kind, name, pull)
+        _merge(target, number, sha, kind, name, pull, dict(texts[1]).get(SERVER_JSON) if kind == "mcp" else None)
     return name
 
 
-def _merge(target: Target, number: int, sha: str, kind: str, name: str, pull: dict) -> None:
-    """The last checks of approve() and the merge; the caller holds _one_write."""
+def _merge(target: Target, number: int, sha: str, kind: str, name: str, pull: dict, server: str | None) -> None:
+    """The last checks of approve() and the merge; the caller holds _one_write. `server` is the server.json that the
+    proposal brings, if any."""
     folder, file, _ = SHARED[kind]
     default = _default_branch(target)
     if _is_update(pull):
@@ -1173,13 +1348,15 @@ def _merge(target: Target, number: int, sha: str, kind: str, name: str, pull: di
         now, then = (_folder_id(target, commit, SHARED[kind][0], name, cache)
                      for commit in (_branch_tip(target, default), pull["merge_base"]))
         if now is None:
-            raise ShareError(f"the shared skill {name} was withdrawn after this new version was proposed; reject it, or "
+            raise ShareError(f"the shared {LABELS[kind]} {name} was withdrawn after this new version was proposed; reject it, or "
                              "put back the version it was made from first", 409)
         if now != then:
-            raise ShareError(f"the shared skill {name} changed after this new version was proposed; reject it and have "
+            raise ShareError(f"the shared {LABELS[kind]} {name} changed after this new version was proposed; reject it and have "
                              "it proposed again", 409)
     elif _exists(target, f"{SHARED[kind][0]}/{name}", default):
         raise ShareError(f"{name} is already in the shared list; reject this proposal", 409)
+    if server is not None:
+        _check_server_name(target, _branch_tip(target, default), name, server)
     try:
         _call(target, "POST", f"/pulls/{number}/merge",
               {"do": "merge", "delete_branch_after_merge": True, "head_commit_id": sha})
@@ -1270,14 +1447,14 @@ def _shown_proposal(target: Target, number: int, sha: str) -> tuple[str, str, di
 
 
 @_forge("read the proposal")
-def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, list[tuple[str, str]], Update | None]:
-    """(folder name, SKILL.md or MCP.md text, extra files, what a new version does to the files) of one open proposal at commit `sha`, the one the
+def proposal_texts(target: Target, number: int, sha: str) -> tuple[str, str, str, list[tuple[str, str]], Update | None]:
+    """(kind, folder name, SKILL.md or MCP.md text, extra files, what a new version does to the files) of one open proposal at commit `sha`, the one the
     administrator was shown, read with the same checks as approve()."""
     kind, name, pull, _ = _shown_proposal(target, number, sha)
     texts = _proposal_texts(target, pull, kind, name, sha)
     if texts is None:
         raise ShareError("this proposal is no longer there", 404)
-    return name, *texts
+    return kind, name, *texts
 
 
 @dataclass(frozen=True)
@@ -1286,15 +1463,16 @@ class Unindexed:
     repo: Repo
     kind: str
     path: str  # its folder in the shared repository
-    update: bool  # a new version of a shared skill
+    update: bool  # a new version of a shared skill or MCP server
     files: dict[str, bytes]  # path in the repository -> content: the SKILL.md or MCP.md, and CODEOWNERS
-    problem: str | None  # why the index cannot read its name and description, for which approve() refuses it
+    problem: str | None  # why approve() refuses it: the index cannot read its name, or its server.json breaks a rule
 
 
 @_forge("read the proposal")
 def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unindexed:
     """One open proposal at commit `sha`, for the indexer. The other files of a skill are not read: the indexer makes
-    no entries from the files of a skill folder, and check_path refuses the names it would. CODEOWNERS comes from the
+    no entries from the files of a skill folder, and check_path refuses the names it would. The server.json of an MCP
+    server is read only for `problem`. CODEOWNERS comes from the
     default branch, where the indexer reads it after the merge. `deadline` is checked between the calls."""
     kind, name, pull, default = _shown_proposal(target, number, sha)
     deadline.check()
@@ -1303,6 +1481,14 @@ def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unin
     text = _text_at(target, f"{path}/{file}", sha)
     if text is None:
         raise ShareError("this proposal is no longer there", 404)
+    server = None
+    if kind == "mcp":
+        deadline.check()
+        try:
+            server = _text_at(target, f"{path}/{SERVER_JSON}", sha) or ""  # "": not a text file, so refused
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
     files = {f"{path}/{file}": text.encode()}
     for place in GITEA_LOCATIONS:  # the first one that the indexer can read counts (codeowners.load)
         deadline.check()
@@ -1323,7 +1509,8 @@ def unindexed(target: Target, number: int, sha: str, deadline: Deadline) -> Unin
             break
     full_name = pull["head"]["repo"]["full_name"]  # as the forge writes it, which is what the index holds
     repo = Repo("gitea", full_name, "", default, f"{target.base_url}/{full_name}")
-    return Unindexed(repo, kind, path, _is_update(pull), files, _unusable(text, kind))
+    return Unindexed(repo, kind, path, _is_update(pull), files,
+                     _unusable(text, kind, [(SERVER_JSON, server)] if server is not None else []))
 
 
 @_forge("store the review")
@@ -1351,8 +1538,7 @@ def _main_text(target: Target, kind: str, name: str) -> str:
 
 
 def _not_shared(kind: str, name: str) -> ShareError:
-    label = "skill" if kind == "skill" else "MCP server"
-    return ShareError(f"no shared {label} named {name}", 404)
+    return ShareError(f"no shared {LABELS[kind]} named {name}", 404)
 
 
 @_forge("read it")
@@ -1365,6 +1551,33 @@ def shared(target: Target, kind: str, name: str) -> str:
         if e.code == 404:
             raise _not_shared(kind, slug(name)) from None
         raise
+
+
+@_forge("read it")
+def shared_mcp(target: Target, name: str) -> tuple[str, str | None, str]:
+    """The MCP.md and the server.json of an approved shared MCP server (None when it has none, "" when it breaks a rule),
+    and its version: the id of its folder's git tree, which a proposal for a new version must name. All are of one
+    commit. The version is empty when the MCP.md may be cut short: nobody can make a new version from that."""
+    folder, file, _ = SHARED["mcp"]
+    name = slug(name)
+    _, tip = _tip(target)
+    cache: dict = {}
+    version = _folder_id(target, tip, folder, name, cache) if tip else None
+    entries = (_tree(target, version, cache) or {}) if version else {}
+    if version is None or file not in entries:
+        raise _not_shared("mcp", name)
+    main = _text_at(target, f"{folder}/{name}/{file}", tip)
+    if main is None:
+        raise ValueError("not a text file")
+    server = None
+    if SERVER_JSON in entries:
+        server = _text_at(target, f"{folder}/{name}/{SERVER_JSON}", tip) or ""
+        try:
+            server_json_of(server)
+        except ShareError as e:
+            log.warning("the shared MCP server %s: %s", name, e)
+            server = ""
+    return main[:SKILL_MD_MAX], server, version if len(main) < SKILL_MD_MAX else ""
 
 
 def _too_big(size: object) -> bool:
@@ -1493,9 +1706,8 @@ NOT_NOW = "the shared skills could not be read in time; the next scan tries agai
 
 
 def shared_path(target: Target, row: Mapping[str, object]) -> str:
-    """The path of an indexed item in the shared repository; "" for one of another repository. The host is not
-    compared: the server may reach the forge at another address than the indexer."""
-    return str(row.get("path") or "") if str(row.get("repo") or "").partition("/")[2].lower() == target.repo.lower() else ""
+    """The path of an indexed item in the shared repository; "" for one of another repository."""
+    return str(row.get("path") or "") if str(row.get("repo") or "").lower() == target.key else ""
 
 
 def shared_folder(target: Target, row: Mapping[str, object]) -> str:
@@ -1658,7 +1870,6 @@ CLEAN_UP_SECONDS = 15.0  # the last part of that: closing what was not merged, a
 MERGEABLE_LOOK_SECONDS = 0.5  # Gitea merges a new pull request only after it checked it for conflicts: how often to look
 CHANGE_BODY = ("An administrator withdrew this or put back an earlier version on Commonbook's admin page. Commonbook merges "
                "this pull request itself, at once. If it is still open, that did not finish: close it.\n")
-LABELS = {"skill": "skill", "mcp": "MCP server"}
 GONE = "this is no longer in the shared skills repository"
 CHANGED = "it changed after you opened it; refresh and look again"
 OTHERS = "its folder holds other skills or MCP servers too; change it in the storage repository"
@@ -1691,6 +1902,21 @@ def _tip(target: Target) -> tuple[str, str]:
         raise
 
 
+def certain_tip(target: Target) -> str:
+    """The last commit of the default branch; "" only when the forge itself says that the repository is empty (Gitea's
+    `empty`). A branch that is not found in any other repository is a failure, not a list without entries."""
+    repo = _call(target, "GET", "")
+    base = repo.get("default_branch")
+    if not isinstance(base, str) or not base:
+        raise ValueError("no default branch")
+    try:
+        return _branch_tip(target, base)
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and repo.get("empty") is True:
+            return ""
+        raise
+
+
 def _commits(target: Target, path: str, tip: str, page: int = 1) -> list[dict]:
     """The commits up to `tip` that changed `path`, newest first, one page (50 in Gitea, whatever limit is asked):
     {"commit", "at", "title"}. git leaves out a merge that only repeats one of its sides."""
@@ -1710,6 +1936,20 @@ def _commits(target: Target, path: str, tip: str, page: int = 1) -> list[dict]:
         at, message = entry.get("created"), inner.get("message")
         found.append({"commit": sha, "at": at if isinstance(at, str) else "",
                       "title": message.strip().split("\n")[0][:200] if isinstance(message, str) else ""})
+    return found
+
+
+def history(target: Target, tip: str, page: int) -> dict[str, tuple[str, list[str]]]:
+    """One page of the commits up to `tip`: id -> (when it was committed, its parents). Empty past the end."""
+    query = urllib.parse.urlencode({"sha": tip, "page": page, "limit": 50, "stat": "false", "verification": "false",
+                                    "files": "false"})
+    found = {}
+    for entry in _call(target, "GET", f"/commits?{query}", kind=list):
+        sha, at, parents = (entry.get(k) for k in ("sha", "created", "parents")) if isinstance(entry, dict) else (None,) * 3
+        ids = [p.get("sha") if isinstance(p, dict) else None for p in parents] if isinstance(parents, list) else [None]
+        if not isinstance(sha, str) or not isinstance(at, str) or not all(isinstance(i, str) for i in ids):
+            raise ValueError("unexpected commit")
+        found[sha] = (at, ids)
     return found
 
 
@@ -1847,7 +2087,9 @@ def _plan(target: Target, kind: str, name: str, commit: str) -> _Plan:
             if path in differing and entry[0] in _FILE_MODES and not _too_big(sizes.get(entry[2], BLOB_MAX))})
         with ThreadPoolExecutor(LOOK_WORKERS, thread_name_prefix="commonbook-restore") as pool:
             plan.raw = dict(zip(ids, pool.map(lambda oid: _blob(target, oid), ids), strict=True))
-        _check_plan(plan, file, name)
+        _check_plan(plan, kind, file, name)
+        if kind == "mcp" and SERVER_JSON in plan.after:
+            _check_server_name(target, tip, name, _as_text(plan.raw[plan.after[SERVER_JSON][2]]) or "")
     except ShareError as e:
         plan.problem = str(e)
     return plan
@@ -1862,8 +2104,8 @@ def _check_listing(plan: _Plan, kind: str, file: str, sizes: Mapping[str, int]) 
         raise ShareError(f"{_shown(odd)} is a symlink or a submodule")
     if file not in plan.after:
         raise ShareError(f"it has no {file}")
-    if kind != "skill" and len(plan.after) > 1:
-        raise ShareError(f"it has more files; an {file} is one text")
+    if kind == "mcp" and plan.after.keys() - {file, SERVER_JSON}:
+        raise ShareError(f"it has more files; an MCP server is its {file} and {SERVER_JSON}")
     check_files("", {path: "" for path in plan.after if path != file}, file)  # their number and paths
     total = 0
     for path, entry in sorted(plan.after.items()):
@@ -1881,7 +2123,7 @@ def _check_listing(plan: _Plan, kind: str, file: str, sizes: Mapping[str, int]) 
                              "then put this version back")
 
 
-def _check_plan(plan: _Plan, file: str, name: str) -> None:
+def _check_plan(plan: _Plan, kind: str, file: str, name: str) -> None:
     """The checks of propose() on every file of the version; ShareError with the reason. A file that is not text keeps
     the rules of _check_listing."""
     raw = {path: plan.raw.get(entry[2]) for path, entry in plan.after.items()}
@@ -1895,6 +2137,8 @@ def _check_plan(plan: _Plan, file: str, name: str) -> None:
     if main is None:
         raise ShareError(f"its {file} is not text")
     extra = check_files(main, {path: text or "" for path, text in texts.items()}, file)
+    if kind == "mcp" and SERVER_JSON in texts:
+        server_json_of(texts[SERVER_JSON] or "")
     named = slug(frontmatter(main, file)["name"])
     found = findings(main, extra, file)
     if found:

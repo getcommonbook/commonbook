@@ -1,5 +1,8 @@
 # Skills repository (Commonbook template)
 
+Merging a skill here does not always put it in Commonbook. Commonbook lists it when this repository is in your sources and
+`index_found` has `skill`, or when this is the shared repository in `COMMONBOOK_SHARE_REPO`.
+
 Every skill is a folder `skills/<name>/` with a `SKILL.md`, and has its eval in `evals/<name>.json`.
 A pull request that changes a skill runs the skill gate (`.skillgate/skillgate.py`):
 

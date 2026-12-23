@@ -1276,11 +1276,6 @@ class Portal:
             body.append(f'<nav class="pager" aria-label="{esc(t("catalog_pages"))}">{"".join(pager)}</nav>\n')
         return await self.render(request, 200, viewer, CATALOG_PATH, title, "".join(body), search=False)
 
-    def shared_key(self) -> str | None:
-        """The index key of the shared skills repository (host/owner/name, lower case), or None without sharing."""
-        if self.share_target is None:
-            return None
-        return f"{urllib.parse.urlparse(self.share_target.base_url).netloc}/{self.share_target.repo}".lower()
 
     async def item_gone(self, request: Request, viewer: Viewer) -> Response:
         title = t("item_gone_title")
@@ -1334,7 +1329,8 @@ class Portal:
         facts.append((t("item_path"), f'<code class="mono">{esc(h["path"])}</code>'))
         parts.append(f'<section aria-labelledby="facts-h"><h2 id="facts-h">{esc(t("item_details"))}</h2><dl class="facts">'
                      + "".join(f"<dt>{esc(k)}</dt><dd>{v}</dd>" for k, v in facts) + "</dl></section>\n")
-        if kind in ("skill", "mcp") and self.shared is not None and str(row.get("repo") or "").lower() == self.shared_key():
+        if (kind in ("skill", "mcp") and self.shared is not None and self.share_target is not None
+                and share.shared_path(self.share_target, row)):
             parts.append(f"<h2>{esc(t('item_text'))}</h2>\n")
             name = posixpath.basename(str(row.get("path") or "").rstrip("/"))
             found = await run_in_threadpool(self.shared.get, kind, name, str(row.get("commit_sha") or ""))

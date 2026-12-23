@@ -13,9 +13,9 @@ are described in the [MCP reference](../../reference/mcp/), the variables in
 
 | | Skill | MCP server |
 |---|---|---|
-| Share with | `share_skill` (arguments `skill_md`, `files` and, for a new version, `update`) | `share_mcp` (argument `mcp_md`) |
-| What is sent | the text of `SKILL.md` and of the other text files in its folder | a description in `MCP.md`, never the code |
-| Stored as | `skills/<name>/SKILL.md` and `skills/<name>/<path>` | `mcps/<name>/MCP.md` |
+| Share with | `share_skill` (arguments `skill_md`, `files` and, for a new version, `update`) | `share_mcp` (arguments `mcp_md`, `server_json` and, for a new version, `update`) |
+| What is sent | the text of `SKILL.md` and of the other text files in its folder | a description in `MCP.md` and, if you have them, the connection details; never the code |
+| Stored as | `skills/<name>/SKILL.md` and `skills/<name>/<path>` | `mcps/<name>/MCP.md` and `mcps/<name>/server.json` |
 | Fetch with | `get_skill` | `get_mcp` |
 | Indexed as kind | `skill` | `mcp` |
 
@@ -40,6 +40,10 @@ leaves `files` out. The user needs no repository, no token and no git. The answe
 waiting for approval and that an administrator decides on the admin page. It has no link: the user has nothing to
 open. The proposal does not name who sent it; the server log has the caller's name and the skill's folder name.
 
+**A script worth reusing** is shared this way too. Make a skill of it: put the script in the skill's folder, for example
+`scripts/check.sh`, and say in `SKILL.md` what it does and when to run it. The administrator reads the script before
+anyone can find it, and every new version of it needs approval again.
+
 The tool is only there when the administrator has set sharing up (see [Setup](#setup-for-the-administrator)).
 
 ### What became of my proposal
@@ -60,7 +64,7 @@ change, shows the user the texts and calls `share_skill` with the whole skill, a
 the version it got from `get_skill` as `update`. When somebody else's change was approved in between, the call is
 refused and the agent starts again from the current version. A text file it leaves out is removed; an image or another file that cannot be shared as text stays.
 Anyone who can propose a skill can propose a new version of any shared skill: the administrator decides. Until then
-agents get the current version. MCP server descriptions cannot be updated this way yet.
+agents get the current version. The same works for [an MCP server](#a-new-version-of-a-shared-mcp-server).
 
 Somebody who installed the skill earlier keeps their own copy. With the Claude Code hook, the next scan tells them that it
 [differs from the shared version](../claude-code/#does-my-copy-differ-from-the-shared-version), and they decide what to do.
@@ -113,11 +117,43 @@ says what the server does, which tools it offers, how to install or connect to i
 placeholders where a host, account or token goes) and what access it needs. The agent is told to leave out every
 secret, replace private details with neutral examples, show the user the exact text and wait for their OK.
 
-An MCP server is one file: `share_mcp` takes no other files. The checks are those of a skill: frontmatter, the
+An MCP server is its `MCP.md` and at most one other file, `server.json`. The checks are those of a skill: frontmatter, the
 pattern check for secrets and private details, the hourly limit
 (skills and MCP servers share the five), and a name that is not yet waiting or stored. The proposal is stored as
-`mcps/<name>/MCP.md` and waits on a branch `share-mcp/<name>-<random>`. The admin page shows it as `MCP.md`, and the
+`mcps/<name>/` and waits on a branch `share-mcp/<name>-<random>`. The admin page shows both files, and the
 administrator approves or rejects it the same way.
+
+### Connection details for the MCP registry
+
+[Your own MCP registry](../mcp-registry/) lists an MCP server only when it has a `server.json`: the official format that
+tells a program where the server is (its address and transport) or which package to run. The agent sends it as
+`server_json`, next to `MCP.md`. It is optional.
+
+- Here the real address or package is needed, not a placeholder. The agent is told never to make one up, and to leave
+  `server_json` out when it does not have the details.
+- Everybody who can read the registry sees it. The agent shows it to you first, with the `MCP.md`.
+- A value in the place of a secret is refused. A header or variable that needs a token says only that: `isSecret` is true,
+  and there is no value. Each user fills in their own. A secret in a place with an ordinary name, such as the path of an
+  address, can look like any other word: read the file for that, as sender and as administrator.
+- The server checks it against the official schema and says what to change. All rules are in the
+  [reference](../../reference/mcp/#serverjson).
+- The pattern check refuses private IP addresses here too, so a server needs a host name.
+
+The administrator sees in plain lines what a program would do with it, such as "Connects to
+https://tickets.example.com/mcp" and "Header Authorization: the user is asked for it (secret, required)". The file itself
+is below that. "Other name, which a program can show instead" is a name that the sender put in the file beside the title: VS Code
+shows such a name in place of the title. Reject a server that uses it to pass for another one.
+
+### A new version of a shared MCP server
+
+This works as for [a skill](#a-new-version-of-a-shared-skill). The agent fetches the server with `get_mcp`, which also gives
+its version, and calls `share_mcp` with the whole `MCP.md`, the whole `server_json` and that version as `update`.
+
+- A `server.json` that is left out is removed, and the server leaves the registry.
+- When `server.json` changes, the `version` in it must change too.
+- The administrator sees the differences per file.
+
+This is also how a server that was shared without connection details gets them.
 
 After approval, `get_mcp` fetches the description by name at once. The indexer lists a folder with an `MCP.md` as an
 MCP server (kind `mcp`), with its name and summary from the frontmatter, unless code in that folder already made it
@@ -141,7 +177,8 @@ and key above are placeholders: use the ones your provider documents.
 
 The model sees every file of a skill: `SKILL.md` first, then each other file after a header line with its path and
 its number of lines. Of a new version it sees `SKILL.md`, the added and changed files, and the names of the files that
-are removed or stay the same. The review runs in the background after the proposal is stored, so the user does not wait for it. Its result is shown
+are removed or stay the same. Of an MCP server it sees `MCP.md` and `server.json` in the same way. The review runs in the
+background after the proposal is stored, so the user does not wait for it. Its result is shown
 on the admin page next to the proposal. It has a verdict, a one-line summary and at most 8 short points. The model is
 told to judge three things: hidden, harmful or out-of-scope instructions; private details that are still in the
 text; and whether the skill is clear enough for another agent to follow. For an MCP server description it also looks at
@@ -204,9 +241,9 @@ have it proposed again.
 
 Only a real proposal can be approved: an open pull request from a share branch of the shared repository itself (not a
 fork) into its default branch whose head commit adds new files inside the proposal's own folder and nothing else
-(no file changed, renamed or deleted anywhere; a new version, on a `share-update/` branch, may change and delete files
-in the folder of its own skill), with its `SKILL.md` among them, at most 51 files for a skill and only
-`MCP.md` for an MCP server, as plain or executable UTF-8 text files (no symlinks, no submodules) that keep the
+(no file changed, renamed or deleted anywhere; a new version, on a `share-update/` or `share-mcp-update/` branch, may
+change and delete files in its own folder), with its `SKILL.md` or `MCP.md` among them, at most 51 files for a skill and only
+`MCP.md` and `server.json` for an MCP server, as plain or executable UTF-8 text files (no symlinks, no submodules) that keep the
 [path and character rules](../../reference/mcp/#path-and-character-rules). Approving merges the whole pull request,
 so this is what makes sure you saw every file that is merged.
 
@@ -277,6 +314,8 @@ withdrawn. Only administrators can open it.
 commit on a new branch, opens a pull request for it and merges that at once.
 
 - `get_skill` and `get_mcp` no longer find it from that moment.
+- The [MCP registry](../mcp-registry/#when-something-changes) no longer lists it from that moment, or within about 10
+  seconds when you run more than one Commonbook process.
 - `find_existing` can show it until the next index run. A run starts at most 15 minutes after the last one ended,
   unless you set another [`COMMONBOOK_SYNC_INTERVAL`](../../reference/environment/).
 - Copies that people installed earlier stay on their machines. Tell them yourself when they must remove it.
@@ -350,7 +389,8 @@ skill that somebody removed on the forge itself is not in it.
 
 `get_skill` reads from the shared repository, not from the index. It finds a skill the moment it is approved, but only
 skills that were shared through `share_skill` (or are stored in that repository under `skills/<name>/SKILL.md`).
-`get_mcp` does the same for MCP servers, under `mcps/<name>/MCP.md`, and returns that one file as plain text. It
+`get_mcp` does the same for MCP servers, under `mcps/<name>/`, and returns the `MCP.md` as plain text, after its
+`server.json` when there is one. It
 refuses an `MCP.md` that holds the words of Commonbook's fence markers, in any case or spelled with look-alike
 characters.
 
@@ -386,6 +426,7 @@ at start.
 | `COMMONBOOK_SHARE_REPO` | `owner/name` of the storage repository |
 | `COMMONBOOK_SHARE_TOKEN` | the bot's token |
 | `COMMONBOOK_SHARE_ALLOW_HTTP` | `true` allows a plain `http` URL; the token is then readable on the wire |
+| `COMMONBOOK_SHARE_WEB_URL` | the address in the links Gitea makes, only when it is not `COMMONBOOK_SHARE_URL` |
 
 The shipped `compose.yaml` does not pass these variables to the `mcp` service. Add the ones you use under its
 `environment:`, next to `COMMONBOOK_MCP_TOKENS`, and put the values in `.env`.
@@ -410,9 +451,10 @@ proxy forwards (see [Running it for a team](../production/)).
 
 ### 4. Add the repository to the indexed sources
 
-The storage repository must be one of the indexed sources in `repos.yaml` (see
-[Configure](../configure/#sources-reposyaml)), or approved skills and MCP servers are not found by `find_existing`. The
-indexer reads `skills/<name>/SKILL.md` like any other skill in git, and `mcps/<name>/MCP.md` as an MCP server.
+The storage repository must be in one of the sources in `repos.yaml` (see
+[Configure](../configure/#sources-reposyaml)), and the sync must have `COMMONBOOK_SHARE_URL` and `COMMONBOOK_SHARE_REPO`
+(see [What the index takes](../configure/#what-the-index-takes)). When one of these is missing or wrong, the sync fails and
+its log says what to fix. The indexer reads `skills/<name>/SKILL.md` as a skill and `mcps/<name>/MCP.md` as an MCP server.
 
 ### 5. Optional: the AI review
 
@@ -642,7 +684,8 @@ when someone leaves. These rules keep the installation safe:
   themselves or remove their own record, whatever made them an administrator (group, e-mail address or role). So
   nobody can give themselves a role that outlasts their group, and nobody locks themselves out. Another administrator
   can make the change. A token administrator has no person record, so this rule does not touch them.
-- **Everything is audited.** Each token made or revoked, role given or taken away, person removed and change of the AI review is written to
+- **Everything is audited.** Each token made or revoked, role given or taken away, person removed, proposal approved or rejected, shared item
+  withdrawn or put back, and change of the AI review is written to
   the audit trail with who did it, what and to whom, in the same database transaction as the change.
 
 The section **Administrators and why** lists the administrator tokens, groups and e-mail addresses from the
@@ -696,8 +739,9 @@ returns up to 500.
   [Sharing the skills you make](../claude-code/#sharing-the-skills-you-make). Only the server checks for secrets and
   private details, whether the name is already indexed, waiting or stored, and the hourly limit. A skill that passes
   `--bundle` can still be refused.
-- **An MCP server is shared as a description.** The code is not shared, only `MCP.md`. The description can be wrong
-  about what the code does, and the administrator cannot see the code in this route.
+- **An MCP server is shared as a description.** The code is not shared, only `MCP.md` and `server.json`. The description can
+  be wrong about what the code does, and the administrator cannot see the code in this route. Commonbook does not connect
+  to the server or look the package up, so it does not know whether the details in `server.json` work.
 - **The pattern check is a pattern check.** It catches the common shapes of secrets and private details. It cannot
   recognise a host name, a person or a customer.
 - **An AI review is advice.** It can be wrong, and a skill can be written to fool it. The administrator reads the

@@ -8,28 +8,32 @@ building the same scripts, skills and tools again. Commonbook gives every agent 
 
 ## The three parts
 
-1. **Sync** reads the repositories you list in `repos.yaml` on GitHub or Gitea, read-only. It finds four kinds of
-   work in them and loads their descriptions and the start of their text into Postgres with pgvector. Every 15
-   minutes it fetches again, and it
-   only re-reads repositories whose head commit changed.
+1. **Sync** reads the repositories you list in `repos.yaml` on GitHub or Gitea, read-only. It takes the
+   approved skills and MCP servers, and the kinds you switched on, and loads their descriptions and the start of their text into Postgres with pgvector. Every 15
+   minutes it fetches again. It only re-reads a repository when its head commit or your choice of what to index changed.
 2. **The MCP server** answers the agent. `find_existing` takes a sentence about what the agent is about to do and
    returns the closest existing work that is close enough to count, with owner, version and age. `report_outcome`
    can record what the agent then decided; it is optional.
 3. **Claude Code integration**: a skill that tells the agent when to search, and a small hook that puts the closest
    hits into the agent's context on every task, so it sees them even when it forgets to ask.
 
-The MCP server can do two more things when you set them up: agents can [share skills](../../guides/share-skills/) that
-an administrator approves, and people can use the [portal](../../guides/portal/) in their browser.
+The MCP server can do three more things when you set them up: agents can [share skills](../../guides/share-skills/) that
+an administrator approves, people can use the [portal](../../guides/portal/) in their browser, and programs can read the
+approved MCP servers from your own [MCP registry](../../guides/mcp-registry/).
 
 ## What it finds
 
-Nothing has to be registered. Commonbook detects work from files that already exist:
+By default Commonbook lists only the skills and MCP servers that an administrator
+[approved](../../guides/share-skills/). With `index_found` it also lists what it finds in your repositories, per kind, and
+no person checks that first. An item in which Commonbook finds a secret is left out. See [What the index takes](../../guides/configure/#what-the-index-takes).
+
+It detects work from files that already exist:
 
 | Kind | Detected from |
 |---|---|
 | `skill` | a folder with a `SKILL.md` (Claude Code and Agent Skills); name and description from its frontmatter |
 | `mcp` | a `package.json` or `pyproject.toml` that depends on an MCP SDK, or a folder with an `MCP.md` that describes an MCP server without its code (see [Share skills and MCP servers](../../guides/share-skills/)). Code wins: a folder that the first rule already made an MCP server is not listed twice |
-| `tool` | an executable script with a shebang in a place like `bin/`, `scripts/` or `tools/` |
+| `tool` | a script with a shebang that is executable, or in a folder such as `bin/`, `scripts/` or `tools/` |
 | `doc` | `README.md` files and Markdown under `docs/` |
 
 A skill folder is one entry. Nothing in or below a folder with a `SKILL.md` becomes a `tool` or `doc` of its own: its

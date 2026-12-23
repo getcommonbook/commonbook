@@ -11,7 +11,7 @@ updated: 2026-12-18
 
 - Use the assistants the organisation provides for your work.
 - Let an assistant draft text, code and analyses. You check the result before anyone else relies on it.
-- Reuse skills, tools and MCP servers from Commonbook, and improve them with their owners.
+- Reuse skills and MCP servers from Commonbook, and improve them with their owners.
 
 ## Not allowed
 

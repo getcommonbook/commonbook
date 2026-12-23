@@ -16,6 +16,9 @@ only structure and security run), and open a pull request that adds a skill. The
 `ANTHROPIC_API_KEY` (pay per token) or `CLAUDE_CODE_OAUTH_TOKEN` (a Claude subscription: run `claude setup-token`
 once and paste the token as the secret). Locally the gate uses your logged-in `claude` when no key is set.
 
+Merging a skill in that repository does not always put it in Commonbook. Commonbook lists it when the repository is in your sources and
+`index_found` has `skill`, or when it is the shared repository in `COMMONBOOK_SHARE_REPO`.
+
 The eval runs each case twice in a clean model call: with the skill as system prompt, and with a neutral one. With
 the CLI that is `claude -p --setting-sources "" --tools ""` in an empty folder, so no settings, hooks, CLAUDE.md or
 tools leak in. Measured on 2026-12-06 on a subscription: `change-note` 100% with, 0% without (pass); a skill that

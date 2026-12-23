@@ -5,7 +5,7 @@ description: At the start of a task that touches tooling, and before writing a n
 
 # Search before you build
 
-Commonbook indexes the skills, MCP servers, scripts, CLIs and docs in your organisation's git, with the owner of each. Its hook already puts the closest matches for each task into your context (lines starting with `[commonbook:task]`); use those first.
+Commonbook lists the skills and MCP servers your organisation approved, and more of what is in its git when an administrator switched that on, with the owner of each. Its hook already puts the closest matches for each task into your context (lines starting with `[commonbook:task]`); use those first.
 
 ## Ideal State
 

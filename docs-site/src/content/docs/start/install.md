@@ -54,7 +54,7 @@ Without the `docker` group, every `docker` command in this guide needs `sudo`.
 ```sh
 git clone https://github.com/getcommonbook/commonbook.git
 cd commonbook
-git checkout <release-tag>      # the newest tag under Releases, e.g. v0.5.1
+git checkout <release-tag>      # the newest tag under Releases, e.g. v0.6.0
 ```
 
 Run a release tag rather than `main`: `main` moves between releases and is not what the releases were checked
@@ -95,6 +95,17 @@ sources:
     org: your-org
     include: ["*"]          # fine for your own organisation; for others, list the repositories you trust
 ```
+
+Commonbook lists only the skills and MCP servers an administrator approved. The sync fails until you
+[set up sharing](../../guides/share-skills/#setup-for-the-administrator) or say what else to index. Sharing needs a Gitea
+server. If all your repositories are on GitHub, use `index_found`. For a first look, add this line at the top of `repos.yaml`:
+
+```yaml
+index_found: [skill, mcp]
+```
+
+This lists the skills and MCP servers in your repositories. For scripts and documents too, use `[skill, mcp, tool, doc]`.
+[What the index takes](../../guides/configure/#what-the-index-takes) has the details.
 
 See [Configure](../../guides/configure/) for Gitea, filters and more sources. Create `repos.yaml` before you start the
 stack: if it is missing, Docker creates a directory with that name instead.
@@ -143,6 +154,8 @@ Then check that the server is up and has an index:
 curl -s http://127.0.0.1:8080/healthz              # ok
 curl -s http://127.0.0.1:8080/metrics | grep commonbook_artifacts   # counts per kind
 ```
+
+If you see only the lines with `# HELP` and `# TYPE`, the index is empty. Approve a skill first, or set `index_found`.
 
 Next: [your first search](../first-search/).
 

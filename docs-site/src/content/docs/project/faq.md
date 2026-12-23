@@ -11,8 +11,9 @@ the AI review sends the text of a shared skill to the provider you choose, and s
 
 ### Do teams have to register their tools?
 
-No. Commonbook reads your repositories as they are. A `SKILL.md`, a script with a shebang in `scripts/`, an MCP
-server's `package.json`, a README: that is enough.
+They share it once. An agent [proposes a skill or MCP server](../../guides/share-skills/) and an administrator approves it.
+If you do not want that step, [`index_found`](../../guides/configure/#what-the-index-takes) lists what Commonbook finds in
+your repositories as they are.
 
 ### Does it block my agents?
 
@@ -31,15 +32,16 @@ round.
 
 ### What about secrets in repositories?
 
-For each skill, MCP server, tool and document it indexes, Commonbook stores the name, the path, a short summary and up
-to 8000 characters of its text. The indexer does not scan for secrets, so do not index repositories that hold them in
-those texts. A skill that somebody shares is checked for secrets before it is proposed.
+For each item it indexes, Commonbook stores the name, the path, a short summary and up to 8000 characters of its text. An
+item in which it finds a secret is not stored, and the sync log says where the secret is. The check knows patterns and
+cannot recognise every secret. A skill that somebody shares is checked before it is proposed. See
+[Secrets](../../guides/configure/#secrets).
 
 ### How is this different from code search or a service catalogue?
 
 Code search finds lines of code when you know what to look for. A service catalogue needs every team to register and
-keep their entries up to date. Commonbook puts one index over every kind of reusable work in your git without anyone
-registering anything, shows the owner per hit, and counts how often agents use what they were shown.
+keep their entries up to date. In Commonbook an agent proposes the skill it just made and an administrator approves it.
+Commonbook shows the owner per hit, and counts how often agents use what they were shown.
 
 ### Why AGPL-3.0?
 

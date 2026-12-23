@@ -227,6 +227,44 @@ def test_a_kept_repository_keeps_its_rows_and_others_are_dropped(store, tmp_path
     assert store.sync(tmp_path)["dropped"] == 1
 
 
+def test_what_the_scope_does_not_take_goes_and_comes_back(store, tmp_path):
+    shared, other = "git.example/acme/shared", "git.example/acme/other"
+    rows = [_row("skill", "skills/k", "k", "A skill."), _row("skill", "old/k", "old", "Not approved."),
+            _row("doc", "README.md", "Readme", "A document.")]
+    _index(tmp_path, {shared: rows, other: rows}, version=8)
+    state = json.loads((tmp_path / "state.json").read_text())
+
+    def sync(found, **more):
+        (tmp_path / "state.json").write_text(json.dumps({**state, "found": found, "shared": shared, **more}))
+        store.sync(tmp_path)
+        return {(r["repo"], r["path"]) for r in store.browse()}
+
+    everything = {(repo, r["path"]) for repo in (shared, other) for r in rows}
+    assert sync(["skill", "doc"]) == everything
+    assert sync([]) == {(shared, "skills/k")}
+    again = store.sync(tmp_path)  # the other one is not read at all, so not loaded and dropped each time either
+    assert (again["loaded"], again["unchanged"], again["dropped"]) == (0, 1, 0)
+    assert sync(["doc"]) == {(shared, "skills/k"), (shared, "README.md"), (other, "README.md")}  # at the same commit
+    assert sync(["skill", "doc"]) == everything
+    only_shared = {shared: state["repos"][shared]}  # the other one keeps its older rows, but not what nobody approved
+    assert sync([], repos=only_shared, kept={other: 5}) == {(shared, "skills/k")}
+
+
+def test_older_rows_with_a_secret_go_without_a_forge(store):
+    from commonbook.indexer.run import Scope
+
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    repo = "git.example/acme/shared"
+    rows = [_row("skill", "skills/k", "k", "A skill."), _row("skill", "skills/s", "s", f"Uses {key}.")]
+    store.replace_repo(repo, "a" * 40, rows, 6)
+    assert {r["path"] for r in store.browse()} == {"skills/k", "skills/s"}
+    done = store.keep_only(None)
+    assert {r["path"] for r in store.browse()} == {"skills/k"}
+    assert done == {"dropped": 0, "items": 0, "refused": [f"{repo}: skills/s is removed, it holds a secret: access token"]}
+    assert store.keep_only(None)["refused"] == [] and store.keep_only(Scope("git.example/acme/other"))["dropped"] == 1
+    assert store.browse() == []
+
+
 def test_a_repository_the_index_lost_track_of_keeps_its_rows(store, tmp_path):
     _index(tmp_path, {"git.example/a/lost": [_row("skill", "skills/l", "l", "Lost.")],
                       "git.example/a/gone": [_row("skill", "skills/g", "g", "Gone.")]}, version=5)

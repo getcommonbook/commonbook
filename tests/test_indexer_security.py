@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from commonbook.indexer import codeowners, run as runmod
-from commonbook.indexer.detect import clean_line, detect, read_inside, sanitize, Artifact
+from commonbook.indexer.detect import IndexTimeout, clean_line, detect, read_inside, sanitize, Artifact
 from commonbook.sources import checkout as checkoutmod
 from commonbook.sources.forges import Repo
 
@@ -39,7 +39,8 @@ def _link(root: Path, rel: str, target: str) -> Path:
 
 
 def _everything(arts) -> str:
-    return json.dumps([a.__dict__ for a in arts])
+    """What would be stored of these artifacts; `sources` never is."""
+    return json.dumps([{k: v for k, v in a.__dict__.items() if k != "sources"} for a in arts])
 
 
 @pytest.fixture
@@ -65,7 +66,8 @@ def repo(tmp_path):
     lambda dest: (dest / ".git" / "shallow.lock").write_text(""),
     lambda dest: (dest / ".git" / "index").write_bytes(b"broken"),
     lambda dest: (dest / ".git" / "HEAD").write_text(""),
-    lambda dest: (dest / ".git").rename(dest / "git-was-here"),  # a folder with files and no clone in it
+    lambda dest: (dest / ".git" / "config").unlink(),
+    lambda dest: (dest / ".git").rename(dest / "lost"),
 ])
 def test_a_cached_clone_git_cannot_update_is_made_again(tmp_path, damage):
     origin = _origin_with_symlink(tmp_path)
@@ -76,7 +78,7 @@ def test_a_cached_clone_git_cannot_update_is_made_again(tmp_path, damage):
     _git(origin, "commit", "-qm", "more")
     damage(dest)
     _, sha = checkoutmod.checkout(repo, tmp_path / "cache")
-    assert sha == _head(origin) and (dest / "docs" / "new.md").is_file() and not (dest / "git-was-here").exists()
+    assert sha == _head(origin) and (dest / "docs" / "new.md").is_file()
     assert [p.name for p in (tmp_path / "cache").iterdir()] == ["git.example"]  # nothing half-made stays
 
 
@@ -219,17 +221,49 @@ def test_a_symlinked_codeowners_in_a_checkout_is_never_followed_or_read_as_githu
     assert [r["owners"] for r in rows if r["kind"] == "skill"] == [[owner]]
 
 
-def test_an_old_clone_with_real_symlinks_is_cloned_again(tmp_path):
+@pytest.mark.parametrize("make", [
+    lambda origin, dest: subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(dest)], check=True),
+    lambda origin, dest: _w(dest, "notes.md", "mine"),
+    lambda origin, dest: _w(dest, "config", "[core]\n\tsymlinks = false\n")])
+def test_a_folder_in_the_cache_that_commonbook_did_not_make_is_left_alone(tmp_path, make):
+    origin, cache = _origin_with_symlink(tmp_path), tmp_path / "cache"
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    for folder in (cache / repo.key, cache / ".history" / repo.key, cache / ".clone-mine" / "repo"):
+        folder.parent.mkdir(parents=True)
+        make(origin, folder)
+    os.utime(cache / ".clone-mine", (1, 1))
+    before = sorted(map(str, cache.rglob("*")))
+    assert checkoutmod.remove_copies(cache, lambda key: False) == []
+    with pytest.raises(RuntimeError, match="Commonbook did not make it"):
+        checkoutmod.checkout(repo, cache)
+    with pytest.raises(RuntimeError, match="Commonbook did not make it"):
+        checkoutmod.last_changes(repo, cache, _head(origin), ["."])
+    assert sorted(map(str, cache.rglob("*"))) == before
+
+
+def test_a_damaged_copy_that_is_no_longer_read_goes_and_a_folder_put_in_its_place_stays(tmp_path):
+    origin, cache = _origin_with_symlink(tmp_path), tmp_path / "cache"
+    repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
+    dest, sha = checkoutmod.checkout(repo, cache)
+    checkoutmod.last_changes(repo, cache, sha, ["."])
+    (dest / ".git" / "config").unlink()
+    (cache / ".history" / repo.key / "config").unlink()
+    assert checkoutmod.remove_copies(cache, lambda key: False) == []
+    assert list(cache.rglob("*")) == []
+    dest, _ = checkoutmod.checkout(repo, cache)
+    dest.rename(tmp_path / "away")
+    _w(dest, "notes.md", "mine")
+    assert checkoutmod.remove_copies(cache, lambda key: False) == [] and (dest / "notes.md").read_text() == "mine"
+
+
+def test_a_clone_has_no_symlinks_and_stays_so(tmp_path):
     origin = _origin_with_symlink(tmp_path)
     repo = Repo("gitea", "team/tools", f"file://{origin}", "main", "https://git.example/team/tools")
     dest = tmp_path / "cache" / repo.key
-    dest.parent.mkdir(parents=True)
-    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(dest)], check=True, capture_output=True)
-    assert (dest / "skills" / "passwd" / "SKILL.md").is_symlink()  # how the cache looked before the fix
     path, sha = checkoutmod.checkout(repo, tmp_path / "cache")
     assert path == dest and not (dest / "skills" / "passwd" / "SKILL.md").is_symlink()
     assert subprocess.run(["git", "config", "--get", "core.symlinks"], cwd=dest, capture_output=True, text=True).stdout.strip() == "false"
-    # and a later update keeps working on the new clone
+    # and a later update keeps working on the clone
     _w(origin, "docs/new.md", "# New\n\nAdded later.\n")
     _git(origin, "add", "-A")
     _git(origin, "commit", "-qm", "more")
@@ -448,12 +482,12 @@ def test_output_of_an_older_index_version_is_not_kept(tmp_path, monkeypatch):
     repo = Repo("gitea", "team/tools", "file:///nonexistent", "main", "https://git.example/team/tools", head_sha="a" * 40)
     monkeypatch.setattr(runmod, "list_repos", lambda _: [repo])
     cfg = tmp_path / "repos.yaml"
-    cfg.write_text("sources: []\n")
+    cfg.write_text("sources: [{type: gitea, url: 'https://git.example', owner: acme}]\nindex_found: [skill, mcp, tool, doc]\n")
     stats = runmod.run(cfg, cache, out)
     assert stats["indexed"] == 0 and stats["unchanged"] == 0 and len(stats["failed"]) == 1  # the clone fails
     assert not leaked.exists()  # same head commit, but written by version 2: gone, not kept as "unchanged"
     state = json.loads((out / "state.json").read_text())
-    assert state == {"_version": runmod.INDEX_VERSION, "repos": {}}
+    assert state["_version"] == runmod.INDEX_VERSION and state["repos"] == {} and "kept" not in state
 
 
 # ---------- super-linear parsing of crafted files (each would hang a sync for minutes to hours before) ----------
@@ -529,6 +563,49 @@ def test_one_file_with_odd_yaml_does_not_fail_its_repository(tmp_path, monkeypat
 
 
 # ---------- per-repository time budget ----------
+def test_the_check_for_secrets_reads_one_file_at_a_time(tmp_path):
+    import tracemalloc
+
+    for i in range(40):
+        _w(tmp_path / "r", f"docs/d{i}.md", "# D\n\n" + "word " * 60_000)
+    tracemalloc.start()
+    try:
+        found = detect(tmp_path / "r")
+        kept = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert len(found) == 40 and kept < 3_000_000  # the files are 12 MB
+
+
+def test_a_file_that_cannot_be_read_again_is_checked_as_it_would_be_stored(tmp_path, monkeypatch):
+    _w(tmp_path / "r", "skills/x/SKILL.md", "---\nname: x\ndescription: A skill.\n---\nAKIA" + "ABCDEFGHIJKLMNOP\n")
+    monkeypatch.setattr(runmod, "read_text", lambda root, p: "")
+    repo = Repo("gitea", "acme/tools", "", "main", "https://git.example/acme/tools")
+    assert runmod.read_tree(repo, tmp_path / "r", "a" * 40, runmod.Deadline(None))[1] == []
+
+
+def test_the_check_for_secrets_is_linear_and_keeps_to_the_timeout(tmp_path):
+    deep = "/".join(["d" * 200] * 12)
+    line = "see x://bot:" + "tr0ub4dor@git.example\n"
+    _w(tmp_path / "r", f"{deep}/SKILL.md", "---\nname: x\ndescription: A skill.\n---\n" + line * 12_000)
+    repo = Repo("gitea", "acme/tools", "", "main", "https://git.example/acme/tools")
+    started = time.monotonic()
+    refused: list[str] = []
+    runmod.read_tree(repo, tmp_path / "r", "a" * 40, runmod.Deadline(None), refused=refused)
+    assert time.monotonic() - started < 2 and "and 11995 more" in refused[0]
+
+    class Late(runmod.Deadline):
+        checks = 0
+
+        def check(self):
+            self.checks += 1
+            if self.checks > 1_000:
+                raise IndexTimeout("too long")
+
+    with pytest.raises(IndexTimeout):
+        runmod.read_tree(repo, tmp_path / "r", "a" * 40, Late(None))
+
+
 def _origin(tmp_path) -> Path:
     origin = tmp_path / "origin"
     _w(origin, "README.md", "# Origin\n\nHello.\n")
@@ -548,7 +625,7 @@ def _run_on(tmp_path, monkeypatch, origin: Path, url: str = "", **kw) -> dict:
                 head_sha=_head(origin))
     monkeypatch.setattr(runmod, "list_repos", lambda _: [repo])
     cfg = tmp_path / "repos.yaml"
-    cfg.write_text("sources: []\n")
+    cfg.write_text("sources: [{type: gitea, url: 'https://git.example', owner: acme}]\nindex_found: [skill, mcp, tool, doc]\n")
     return runmod.run(cfg, tmp_path / "cache", tmp_path / "out", **kw)
 
 
@@ -688,7 +765,7 @@ def test_clean_old_rows_are_kept_while_the_repository_fails(tmp_path, monkeypatc
     assert stats["indexed"] == 0 and stats["kept"] == [key]
     assert "kept its rows from index version 2: no symlink among their sources" in stats["failed"][0]
     state = json.loads((tmp_path / "out" / "state.json").read_text())
-    assert state == {"_version": runmod.INDEX_VERSION, "repos": {}, "kept": {key: 2}}
+    assert state["_version"] == runmod.INDEX_VERSION and state["repos"] == {} and state["kept"] == {key: 2}
     assert not (tmp_path / "out" / "git.example__team__tools.jsonl").exists()  # old output is never kept as output
     stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")  # fails again on the next cycle: still kept
     assert stats["kept"] == [key] and "still serving its rows from index version 2" in stats["failed"][0]
@@ -711,7 +788,8 @@ def test_old_rows_read_through_a_symlink_are_dropped(tmp_path, monkeypatch):
     origin.rename(gone)
     stats = _run_on(tmp_path, monkeypatch, gone, f"file://{origin}")
     assert stats["kept"] == [] and "they may have been read through a symlink" in stats["failed"][0]
-    assert json.loads((tmp_path / "out" / "state.json").read_text()) == {"_version": runmod.INDEX_VERSION, "repos": {}}
+    state = json.loads((tmp_path / "out" / "state.json").read_text())
+    assert state["_version"] == runmod.INDEX_VERSION and state["repos"] == {} and "kept" not in state
 
 
 def test_old_rows_without_a_cached_clone_at_their_commit_are_dropped(tmp_path, monkeypatch):

@@ -36,5 +36,5 @@ with its own memory limit.
 
 Gold format: `id<TAB>task<TAB>expected`, expected a `|`-separated list of `repo:path-prefix` (repo = last part of
 the repo URL, so `acme/runbooks` is written `runbooks:`). An empty `expected` marks a prompt that should find nothing. Lines
-starting with `#` are comments. A run report is a short markdown file; `results/example.md` shows one, for the
+starting with `#` are comments. A task whose item is not approved is a miss, unless `index_found` in `repos.yaml` has its kind. A run report is a short markdown file; `results/example.md` shows one, for the
 fictional set.

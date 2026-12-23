@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
 import os
+import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from commonbook.indexer import codeowners, run as runmod
 from commonbook.indexer.detect import detect
@@ -136,6 +139,305 @@ def test_detect_kinds(sample):
     assert not any(p == "web" for k, p in arts if k == "mcp")
     assert ("tool", "src/lib.py") not in arts
     assert kinds.count("skill") == 1
+
+
+# ---------- what the index takes: approved items, and index_found ----------
+SOURCES = "[{type: gitea, url: 'https://git.example', owner: acme}]"
+
+
+SHARED = "git.example/acme/shared"
+
+
+@pytest.fixture
+def places(tmp_path, monkeypatch):
+    """One Gitea source with acme/shared and acme/tools; places(found) runs the indexer with that index_found."""
+    skill = "---\nname: x\ndescription: A skill.\n---\n"
+    for repo in ("shared", "tools"):
+        for path in ("skills/x/SKILL.md", "other/y/SKILL.md", "skills/x/deeper/z/SKILL.md"):
+            _w(tmp_path / repo, path, skill)
+        _w(tmp_path / repo, "mcps/jira/MCP.md", "---\nname: jira\ndescription: A server.\n---\n")
+        _w(tmp_path / repo, "scripts/run.sh", "#!/bin/sh\n# Run it.\n", 0o755)
+        _w(tmp_path / repo, "README.md", "# Readme\n\nText.\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path / repo, check=True)
+        _commit(tmp_path / repo, "2026-01-01")
+    checked_out = []
+    down = []
+
+    def listed(sources):
+        repos = []
+        for name in ("shared", "tools"):
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path / name, capture_output=True, text=True, check=True)
+            repos.append(Repo("gitea", f"acme/{name}", str(tmp_path / name), "main", f"https://git.example/acme/{name}",
+                              head_sha=head.stdout.strip(), source=name))
+        if down:
+            raise runmod.SourcesFailed([r for r in repos if r.source not in down], {d: "no answer" for d in down})
+        return repos
+
+    checkout = runmod.checkout
+    monkeypatch.setattr(runmod, "list_repos", listed)
+    monkeypatch.setattr(runmod, "checkout", lambda repo, cache: checked_out.append(repo.full_name) or checkout(repo, cache))
+    monkeypatch.setenv("COMMONBOOK_SHARE_URL", "https://GIT.example/")
+    monkeypatch.setenv("COMMONBOOK_SHARE_REPO", "Acme/Shared")
+    out = tmp_path / "out"
+
+    def run(found=()):
+        (tmp_path / "repos.yaml").write_text(f"sources: []\nindex_found: [{', '.join(found)}]\n".replace("[]", SOURCES, 1))
+        checked_out.clear()
+        stats = runmod.run(tmp_path / "repos.yaml", tmp_path / "cache", out)
+        assert not [f for f in stats["failed"] if "could not list" not in f]
+        return stats
+
+    run.read, run.down, run.root, run.out = checked_out, down, tmp_path, out
+    run.items = lambda: {(r["repo"].rpartition("/")[2], r["path"]) for f in out.glob("*.jsonl")
+                         for r in map(json.loads, f.read_text().splitlines())}
+    return run
+
+
+APPROVED = {("shared", "skills/x"), ("shared", "mcps/jira")}
+
+
+def test_only_the_approved_items_of_the_shared_repository_by_default(places):
+    assert places()["notes"] == [] and places.items() == APPROVED
+    state = json.loads((places.out / "state.json").read_text())
+    assert state["found"] == [] and state["shared"] == SHARED
+
+
+def test_no_other_repository_is_cloned_by_default(places):
+    places()
+    assert places.read == ["acme/shared"]
+
+
+def test_index_found_adds_kinds_from_every_repository_and_reads_again_when_it_changes(places):
+    places()
+    places(["skill"])
+    skills = {(repo, path) for repo in ("shared", "tools") for path in ("skills/x", "other/y", "skills/x/deeper/z")}
+    assert places.items() == APPROVED | skills and len(places.read) == 2  # at the same commits
+    assert places(["skill"])["unchanged"] == 2
+    places(["skill", "mcp", "tool", "doc"])
+    assert {p for _, p in places.items()} >= {"scripts/run.sh", "README.md"}
+    places()
+    assert places.items() == APPROVED
+
+
+APPROVED = {("shared", "skills/x"), ("shared", "mcps/jira")}
+
+
+@pytest.mark.parametrize("settings,found,why", [
+    ({"COMMONBOOK_SHARE_URL": ""}, [], "COMMONBOOK_SHARE_URL is not set"),
+    ({"COMMONBOOK_SHARE_REPO": ""}, ["skill", "mcp"], "COMMONBOOK_SHARE_REPO is not set"),
+    ({"COMMONBOOK_SHARE_URL": "", "COMMONBOOK_SHARE_REPO": ""}, [], "are not set for the sync"),
+    ({"COMMONBOOK_SHARE_URL": "", "COMMONBOOK_SHARE_REPO": ""}, ["doc"], "are not set for the sync"),
+    ({"COMMONBOOK_SHARE_REPO": "acme/shraed"}, [], "acme/shraed is in none of the sources"),
+    ({"COMMONBOOK_SHARE_REPO": "acme/shraed"}, ["doc"], "acme/shraed is in none of the sources"),
+    ({"COMMONBOOK_SHARE_REPO": "none"}, [], "nothing to index")])
+def test_a_wrong_or_missing_setting_fails_the_run_and_changes_nothing(places, monkeypatch, settings, found, why):
+    places()
+    before = {p.name: p.read_text() for p in places.out.iterdir()}
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=why):
+        places(found)
+    assert {p.name: p.read_text() for p in places.out.iterdir()} == before and places.items() == APPROVED
+    assert (places.root / "cache" / SHARED).is_dir()
+
+
+@pytest.mark.parametrize("down", [False, True])
+def test_a_failing_upgrade_keeps_the_files_of_the_approved_items(places, monkeypatch, down):
+    places()
+    state = json.loads((places.out / "state.json").read_text())
+    (places.out / "state.json").write_text(json.dumps({"_version": 5, "repos": state["repos"], "sources": state["sources"]}))
+    if down:
+        monkeypatch.setattr(runmod, "list_repos", lambda _: (_ for _ in ()).throw(ValueError("no answer")))
+    else:
+        monkeypatch.setenv("COMMONBOOK_SHARE_REPO", "acme/shraed")
+    with pytest.raises(ValueError):
+        places()
+    assert places.items() == APPROVED
+
+
+def test_another_address_of_the_forge_is_something_to_say(places, monkeypatch):
+    places()
+    monkeypatch.setenv("COMMONBOOK_SHARE_URL", "http://gitea:3000")
+    with pytest.raises(ValueError, match="They have git.example/acme/shared. Is that the one.*COMMONBOOK_SHARE_WEB_URL"):
+        places()
+    assert places.items() == APPROVED
+    monkeypatch.setenv("COMMONBOOK_SHARE_WEB_URL", "https://git.example")
+    assert places()["unchanged"] == 1 and places.items() == APPROVED
+
+
+def test_no_shared_repository_is_something_to_say(places, monkeypatch):
+    places()
+    monkeypatch.setenv("COMMONBOOK_SHARE_REPO", "None")
+    monkeypatch.delenv("COMMONBOOK_SHARE_URL")
+    places(["mcp"])
+    assert places.items() == {("shared", "mcps/jira"), ("tools", "mcps/jira")}
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_repository_of_the_same_name_on_another_forge_never_counts_as_approved(places, monkeypatch, lost):
+    listed, here = runmod.list_repos, ["acme/shared", "acme/tools"]
+    monkeypatch.setattr(runmod, "list_repos", lambda sources: [
+        r if r.full_name == "acme/shared" else replace(r, full_name="acme/shared", web_url="https://other.example/acme/shared")
+        for r in listed(sources) if r.full_name in here])
+    places()
+    before = {p.name: p.read_text() for p in places.out.iterdir()}
+    assert set(before) == {"git.example__acme__shared.jsonl", "state.json"}
+    here.remove("acme/shared")  # the forge in the settings does not list it any more
+    if lost:
+        before.pop("state.json")
+        (places.out / "state.json").unlink()
+    with pytest.raises(ValueError, match="git.example/acme/shared is in none of the sources"):
+        places()
+    assert {p.name: p.read_text() for p in places.out.iterdir()} == before
+
+
+def test_an_index_file_that_commonbook_did_not_make_is_left_alone(places):
+    places(["skill"])
+    mine = {"train.jsonl": '{"text": "mine"}\n', "rows.jsonl": '{"repo": "git.example/acme/tools", "kind": "doc", "path": "x"}\n',
+            "broken.jsonl": "{", "empty.jsonl": ""}
+    for name, text in mine.items():
+        (places.out / name).write_text(text)
+    tools = places.out / "git.example__acme__tools.jsonl"
+    tools.write_text("{")  # damaged, but state.json names it
+    runs = [places(), places()]
+    assert not tools.exists() and {name: (places.out / name).read_text() for name in mine} == mine
+    assert not runs[1]["failed"]
+
+
+def test_a_shared_repository_without_a_commit_is_no_mistake(places, monkeypatch):
+    listed = runmod.list_repos
+    monkeypatch.setattr(runmod, "list_repos", lambda sources: [replace(r, empty=r.full_name == "acme/shared") for r in listed(sources)])
+    assert places()["indexed"] == 0 and places.items() == set()
+
+
+def test_nothing_is_kept_of_a_repository_that_is_no_longer_read(places):
+    cache = places.root / "cache"
+    tools = "git.example/acme/tools"
+    places(["skill"])
+    assert (cache / tools).is_dir() and (cache / ".history" / tools).is_dir()
+    outside = places.root / "outside"
+    _w(outside, "name/file", "stays")
+    (cache / "git.example" / "linked").symlink_to(outside)
+    (cache / "git.example" / "acme" / "link").symlink_to(outside)
+    for name in (".clone-old", ".clone-now"):
+        shutil.copytree(cache / tools, cache / name / "repo")
+    os.utime(cache / ".clone-old", (1, 1))
+    (places.out / "state.json").unlink()  # nothing says any more what was read
+    places.down.append("tools")
+    places()
+    assert not (cache / tools).exists() and not (cache / ".history" / tools).exists()
+    assert (cache / SHARED).is_dir() and (cache / ".history" / SHARED).is_dir() and places.items() == APPROVED
+    assert (outside / "name" / "file").read_text() == "stays"
+    assert not (cache / ".clone-old").exists() and (cache / ".clone-now").exists()
+
+
+def test_a_source_that_is_down_keeps_its_copies_and_only_what_is_still_taken(places):
+    places(["skill", "doc"])
+    places.down.append("tools")
+    places(["doc"])
+    assert (places.root / "cache" / "git.example/acme/tools").is_dir()
+    assert places.items() == APPROVED | {("shared", "README.md"), ("tools", "README.md")}
+
+
+def test_unapproved_items_leave_the_files_when_no_forge_answers(places, monkeypatch):
+    places(["skill"])
+    monkeypatch.setattr(runmod, "list_repos", lambda _: (_ for _ in ()).throw(OSError("no route to host")))
+    with pytest.raises(OSError):
+        places()
+    assert places.items() == APPROVED
+    assert not (places.root / "cache" / "git.example/acme/tools").exists()
+
+
+def test_older_rows_with_a_secret_go_while_their_repository_fails(places, loaded, monkeypatch):
+    places(["skill"])
+    state = json.loads((places.out / "state.json").read_text())
+    (places.out / "state.json").write_text(json.dumps({"_version": 6, "repos": state["repos"], "sources": state["sources"]}))
+    loaded()
+    tools = "git.example/acme/tools"
+    loaded.memory.secret[tools] = {("skill", "other/y"): "access token"}
+    monkeypatch.setattr(runmod, "index_repo", lambda *a: (_ for _ in ()).throw(RuntimeError("does not answer")))
+    with pytest.raises(AssertionError):  # places() wants no failure
+        places(["skill"])
+    stats = loaded()
+    assert loaded.paths(tools) == {"skills/x", "skills/x/deeper/z"}
+    assert f"{tools}: other/y is removed, it holds a secret: access token" in stats["stale"]
+
+
+@pytest.mark.parametrize("value", ["skill", "true", "[script]", "[skill, 3]", "{skill: true}", "[[skill]]"])
+def test_an_index_found_that_is_no_list_of_kinds_is_refused(tmp_path, value):
+    (tmp_path / "repos.yaml").write_text(f"sources: {SOURCES}\nindex_found: {value}\n")
+    with pytest.raises(ValueError, match="index_found"):
+        runmod.read_config(tmp_path / "repos.yaml")
+
+
+def test_the_database_keeps_only_what_the_scope_takes(places, loaded):
+    places(["skill", "doc"])
+    loaded()
+    assert loaded.paths("git.example/acme/tools") == {"skills/x", "other/y", "skills/x/deeper/z", "README.md"}
+    places.down.append("tools")  # its rows would stay while the source is down
+    places()
+    loaded()
+    assert loaded.paths("git.example/acme/tools") == set() and loaded.paths(SHARED) == {"skills/x", "mcps/jira"}
+    places.down.clear()
+    places(["doc"])  # at the same commit
+    loaded()
+    assert loaded.paths("git.example/acme/tools") == {"README.md"}
+
+
+def test_the_upgrade_removes_what_nobody_approved(places, loaded):
+    places(["skill", "mcp", "tool", "doc"])
+    state = json.loads((places.out / "state.json").read_text())
+    old = {"_version": 5, "repos": state["repos"], "sources": state["sources"]}
+    (places.out / "state.json").write_text(json.dumps(old))
+    loaded()
+    assert "README.md" in loaded.paths("git.example/acme/tools")
+    places.down.append("tools")
+    places()
+    loaded()
+    assert loaded.paths("git.example/acme/tools") == set() and loaded.paths(SHARED) == {"skills/x", "mcps/jira"}
+
+
+# ---------- secrets ----------
+KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+
+
+def test_an_item_with_a_secret_is_not_indexed_and_the_log_says_where(places):
+    tools = places.root / "tools"
+    _w(tools, "skills/x/SKILL.md", f"---\nname: x\ndescription: A skill.\n---\n{'text ' * 2000}\nuse {KEY}\n")
+    _w(tools, "other/y/SKILL.md", "---\nname: y\ndescription: Asks 10.1.2.3 and mail@acme.test.\n---\nOn 10.1.2.4.\n")
+    _commit(tools, "2026-02-01")
+    stats = places(["skill"])
+    line = "git.example/acme/tools: skills/x is not indexed, it holds a secret: skills/x/SKILL.md line 6: access token"
+    assert stats["refused"] == [line] and not stats["failed"]
+    assert [n for n in stats["notes"] if n.startswith("git.example/acme/tools: 2 lines of indexed items hold a private detail")]
+    assert ("tools", "skills/x") not in places.items() and ("tools", "other/y") in places.items()
+    assert KEY not in json.dumps(stats) + "".join(p.read_text() for p in places.out.iterdir())
+    again = places(["skill"])
+    assert again["unchanged"] == 2 and again["refused"] == [line]  # every run says it, until the file is right
+    _w(tools, "skills/x/SKILL.md", "---\nname: x\ndescription: A skill.\n---\n")
+    _commit(tools, "2026-03-01")
+    assert places(["skill"])["refused"] == [] and ("tools", "skills/x") in places.items()
+
+
+@pytest.mark.parametrize("files,where", [
+    ({"mcp/j/package.json": json.dumps({"name": "j", "description": f"use {KEY}", "dependencies": {"fastmcp": "1"}}, indent=1)},
+     "mcp/j/package.json line 3"),
+    ({"mcp/j/package.json": json.dumps({"name": "j", "dependencies": {"fastmcp": "1"}}), "mcp/j/README.md": f"# J\n\n{KEY}\n"},
+     "mcp/j/README.md line 3"),
+    ({"mcp/j/MCP.md": f"---\nname: j\ndescription: A server.\n---\n{KEY}\n"}, "mcp/j/MCP.md line 5"),
+    ({"scripts/a.sh": f"#!/bin/sh\n# Does it.\nexport KEY={KEY}\n"}, "scripts/a.sh line 3"),
+    # hidden in the file, whole in what would be stored: an escape, an invisible character
+    ({"mcp/j/package.json": json.dumps({"name": "j", "description": KEY, "dependencies": {"fastmcp": "1"}}).replace("AKIA", "\\u0041KIA")},
+     "mcp/j/package.json (summary)"),
+    ({"skills/s/SKILL.md": f"---\nname: s\ndescription: A skill.\n---\n{KEY[:9]}\u200b{KEY[9:]}\n"}, "skills/s/SKILL.md line 5"),
+    ({f"skills/{KEY}/SKILL.md": "---\nname: s\ndescription: A skill.\n---\n"}, "skills/***/SKILL.md (path)")])
+def test_secrets_are_found_in_everything_that_would_be_stored(tmp_path, files, where):
+    for path, text in files.items():
+        _w(tmp_path / "r", path, text)
+    repo = Repo("gitea", "acme/tools", "", "main", "https://git.example/acme/tools")
+    refused: list[str] = []
+    items, rows = runmod.read_tree(repo, tmp_path / "r", "a" * 40, runmod.Deadline(None), refused=refused)
+    assert items == rows == [] and len(refused) == 1 and f"{where}: access token" in refused[0] and KEY not in refused[0]
 
 
 def test_files_inside_a_skill_folder_belong_to_the_skill(tmp_path):
@@ -280,7 +582,7 @@ def two_sources(tmp_path, monkeypatch):
         repos[owner] = Repo("gitea", f"{owner}/tools", f"file://{origin}", "main", f"https://git.example/{owner}/tools")
     cfg = tmp_path / "repos.yaml"
     cfg.write_text("".join(f"{'sources:' if o == 'alpha' else ''}\n  - {{type: gitea, url: 'https://git.example', owner: {o}}}"
-                           for o in repos) + "\n")
+                           for o in repos) + "\nindex_found: [skill, mcp]\n")
 
     def run(down=(), gone=(), **kw):
         def gitea(src):
@@ -349,7 +651,7 @@ def loaded(two_sources):
 
     class Memory(store.Store):
         def __init__(self):
-            self.have = {}
+            self.have, self.items, self.secret = {}, {}, {}
             connection = type("C", (), {"execute": lambda *a: self, "fetchone": lambda *a: (True,)})()
             connection.execute = lambda *a: connection
             self.pool = type("P", (), {"connection": lambda _: nullcontext(connection)})()
@@ -357,11 +659,22 @@ def loaded(two_sources):
         def loaded_versions(self):
             return dict(self.have)
 
+        def loaded_items(self):
+            return {key: dict(items) for key, items in self.items.items()}
+
+        def _secret_items(self, repo):
+            return dict(self.secret.get(repo, {}))
+
+        def drop_items(self, repo, items):
+            self.items[repo] = {k: v for k, v in self.items[repo].items() if k not in items}
+
         def replace_repo(self, key, sha, rows, index_version=None, initial=False):
             self.have[key] = (sha, index_version)
+            self.items[key] = store._items(rows)
 
         def drop_repo(self, key):
             del self.have[key]
+            self.items.pop(key, None)
 
         def prune(self):
             return {"failed": []}
@@ -371,7 +684,8 @@ def loaded(two_sources):
     def load():
         return memory.sync(two_sources.state.parent)
 
-    load.have = memory.have
+    load.have, load.memory = memory.have, memory
+    load.paths = lambda key: {path for _, path in memory.items.get(key, {})}
     return load
 
 
@@ -493,7 +807,7 @@ def test_run_is_incremental(sample, tmp_path, monkeypatch):
 
     monkeypatch.setattr(runmod, "list_repos", fake_list)
     cfg = tmp_path / "repos.yaml"
-    cfg.write_text("sources: []\n")
+    cfg.write_text(f"sources: {SOURCES}\nindex_found: [skill, mcp, tool, doc]\n")
     out, cache = tmp_path / "out", tmp_path / "cache"
 
     s1 = runmod.run(cfg, cache, out)
@@ -607,6 +921,7 @@ def test_a_history_already_left_halfway_is_made_again(tmp_path):
     history = cache / checkoutmod.HISTORY / "git.example/team/tools"
     history.mkdir(parents=True)
     _git(history, "init", "-q", "--bare")
+
     _git(history, "config", "remote.origin.url", f"file://{origin}")
     _git(history, "fetch", "-q", "--filter=blob:none", "--depth", "1", "origin", "+refs/heads/main:refs/commonbook/head")
     assert _days(origin, cache) == {"skills/old": "2026-03-01", "scripts/run.sh": "2026-02-01"}

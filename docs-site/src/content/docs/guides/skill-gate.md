@@ -103,6 +103,9 @@ you can use it in any repository. It contains:
 - `.skillgate/skillgate.py`, the gate itself, with `requirements.txt` + `requirements.in` (hash-pinned Python
   packages) and `package.json` + `package-lock.json` (the pinned `claude` CLI).
 
+Merging a skill in that repository does not always put it in Commonbook. Commonbook lists it when the repository is in your sources and
+`index_found` has `skill`, or when it is the shared repository in `COMMONBOOK_SHARE_REPO`.
+
 ## Eval cases
 
 ```json

@@ -144,6 +144,9 @@ class Artifact:
     version: str | None = None
     owners: list[str] = field(default_factory=list)
     body: str = ""  # text for embedding and full-text search (trimmed)
+    # The file with the name and summary, then the one with the body when that is another one, as they are called in the
+    # repository. For the check on secrets (indexer/run.py), never stored.
+    sources: list[str] = field(default_factory=list, repr=False)
 
 
 def read_inside(root: Path, p: Path, limit: int = MAX_BYTES) -> str | None:
@@ -276,7 +279,8 @@ def _walk(root: Path, deadline: Deadline):
             yield here / f
 
 
-def _read(root: Path, p: Path) -> str:
+def read_text(root: Path, p: Path) -> str:
+    """The text of a file as read_inside gives it, "" when it gives none."""
     return (read_inside(root, p) or "").removeprefix("\ufeff")  # a byte order mark, as some Windows editors write
 
 
@@ -285,7 +289,7 @@ def _list(v: object) -> list:
 
 
 def _skill(root: Path, p: Path) -> Artifact:
-    text = _read(root, p)  # too large or unreadable: still a skill, named after its directory
+    text = read_text(root, p)  # too large or unreadable: still a skill, named after its directory
     meta, body = _frontmatter(text)
     d = p.parent
     name = _scalar(meta.get("name"), NAME_CHARS) or d.name
@@ -297,7 +301,7 @@ def _mcp_listing(root: Path, p: Path) -> Artifact | None:
     """A directory with MCP.md: an MCP server described for others (what it does, how to connect), without the code.
     Only with a name and a description in its frontmatter: a file that merely is called MCP.md (notes about MCP) is
     an ordinary document."""
-    text = _read(root, p)
+    text = read_text(root, p)
     meta, body = _frontmatter(text)
     d = p.parent
     name = _scalar(meta.get("name"), NAME_CHARS)
@@ -309,7 +313,7 @@ def _mcp_listing(root: Path, p: Path) -> Artifact | None:
 
 def _mcp_npm(root: Path, p: Path) -> Artifact | None:
     try:
-        pkg = json.loads(_read(root, p) or "{}")
+        pkg = json.loads(read_text(root, p) or "{}")
     except (ValueError, RecursionError):  # JSONDecodeError is a ValueError; RecursionError: absurd nesting
         return None
     if not isinstance(pkg, dict):
@@ -318,7 +322,7 @@ def _mcp_npm(root: Path, p: Path) -> Artifact | None:
     if not any(MCP_NPM.match(k) for k in deps):
         return None
     d = p.parent
-    readme = _read(root, d / "README.md")
+    readme = read_text(root, d / "README.md")
     summary = _scalar(pkg.get("description"), SUMMARY_CHARS) or _first_paragraph(readme)
     name = _scalar(pkg.get("name"), NAME_CHARS) or d.name
     return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(pkg.get("version"), VERSION_CHARS), body=readme[:BODY_CHARS])
@@ -326,7 +330,7 @@ def _mcp_npm(root: Path, p: Path) -> Artifact | None:
 
 def _mcp_py(root: Path, p: Path) -> Artifact | None:
     try:
-        data = tomllib.loads(_read(root, p))
+        data = tomllib.loads(read_text(root, p))
     except (ValueError, RecursionError):  # TOMLDecodeError is a ValueError
         return None
     proj = _mapping(data.get("project"))
@@ -337,7 +341,7 @@ def _mcp_py(root: Path, p: Path) -> Artifact | None:
     if not any(MCP_PY.match(str(x).strip()) for x in deps if isinstance(x, str)):
         return None
     d = p.parent
-    readme = _read(root, d / "README.md")
+    readme = read_text(root, d / "README.md")
     summary = _scalar(proj.get("description"), SUMMARY_CHARS) or _first_paragraph(readme)
     name = _scalar(proj.get("name"), NAME_CHARS) or d.name
     return Artifact("mcp", _rel(root, d) if d != root else ".", name, summary, _scalar(proj.get("version"), VERSION_CHARS), body=readme[:BODY_CHARS])
@@ -435,7 +439,7 @@ def _tool(root: Path, p: Path) -> Artifact | None:
         executable = False
     if not (in_tool_dir or executable):
         return None
-    text = _read(root, p)
+    text = read_text(root, p)
     if not text.startswith("#!"):
         return None
     return Artifact("tool", rel.as_posix(), p.name, _leading_comment(text), body=text[:4000])
@@ -447,7 +451,7 @@ def _doc(root: Path, p: Path) -> Artifact | None:
     in_docs = "docs" in (x.lower() for x in rel.parts[:-1])
     if not (is_readme or (in_docs and p.suffix.lower() in {".md", ".mdx"})):
         return None
-    text = _read(root, p)
+    text = read_text(root, p)
     if not text.strip():
         return None
     _, body = _frontmatter(text)
@@ -485,27 +489,32 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
     files = [p for p in _walk(root, deadline) if not p.is_symlink() and _rel(root, p) not in skip]
     mcp_dirs: set[Path] = set()
     listings: set[Path] = set()  # MCP.md files that are an MCP server: not also a document
+
+    def add(a: Artifact, *read: Path) -> None:
+        a.sources = [_rel(root, f) for f in read]
+        found.append(a)
+
     for p in files:
         deadline.check()
         if p.name in ("package.json", "pyproject.toml") and p.parent in mcp_dirs:
             continue  # this directory is already an MCP server
         if p.name == "SKILL.md":
-            found.append(_skill(root, p))
+            add(_skill(root, p), p)
             owned_dirs.add(p.parent)
             if p.parent != root:  # a SKILL.md at the top: the repository keeps its tools and docs
                 skill_dirs.add(p.parent)
         elif p.name == "package.json" and (a := _mcp_npm(root, p)):
-            found.append(a)
+            add(a, p, p.parent / "README.md")
             owned_dirs.add(p.parent)
             mcp_dirs.add(p.parent)
         elif p.name == "pyproject.toml" and (a := _mcp_py(root, p)):
-            found.append(a)
+            add(a, p, p.parent / "README.md")
             owned_dirs.add(p.parent)
             mcp_dirs.add(p.parent)
     for p in files:  # a description counts only where the code did not already make the directory an MCP server
         deadline.check()
         if p.name == "MCP.md" and p.parent not in mcp_dirs and (a := _mcp_listing(root, p)):
-            found.append(a)
+            add(a, p)
             mcp_dirs.add(p.parent)
             listings.add(p)
     for p in files:
@@ -516,5 +525,5 @@ def detect(root: Path, skip: frozenset[str] = frozenset(), deadline: Deadline | 
             continue  # every file of a skill folder (scripts, docs, references) is part of that skill
         a = _tool(root, p) or _doc(root, p)
         if a:
-            found.append(a)
+            add(a, p)
     return [sanitize(a) for a in found]

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """commonbook-sync: keep the database current. Index the forges, load the result, wait, repeat.
 
-One cycle = commonbook-index (incremental on the head commit) followed by commonbook-load. Each cycle
+One cycle = take out of the database what the settings no longer allow (Store.keep_only), then commonbook-index
+(incremental on the head commit) followed by commonbook-load. Each cycle
 logs one JSON line on stdout. With a gold set (--gold or $COMMONBOOK_EVAL_GOLD) the retrieval eval runs after
 a cycle that changed the index, when the gold set changed, or when the last run is a day old; it is stored in
 eval_runs and logged as one line too. A failed eval never fails the cycle. A failed cycle is logged and retried after the interval, and
@@ -28,7 +29,7 @@ import yaml
 
 from . import evals
 from .db.store import Store
-from .indexer.run import redact, token_envs
+from .indexer.run import read_config, redact, token_envs
 from .indexer.run import run as run_indexer
 
 EVAL_MAX_AGE = 24 * 3600  # run the eval at least once a day, also when nothing changed
@@ -52,8 +53,18 @@ def _log(event: dict) -> None:
 
 
 def cycle(config: Path, cache: Path, out: Path) -> dict:
-    """Run the indexer, then bring the database in line with its output. Raises on failure."""
+    """Run the indexer, then bring the database in line with its output. Raises on failure. What the settings do not take
+    leaves the database first: that needs no forge, and reading them all can take long or fail."""
     t0 = time.time()
+    _, scope = read_config(config)
+    store = Store()
+    try:
+        store.ensure()
+        gone = store.keep_only(scope if scope.known(store.loaded_versions()) else None)
+    finally:
+        store.close()
+    if any(gone.values()):
+        _log({"event": "removed", **gone})
     index = run_indexer(config, cache, out)
     index["failed"] = [_redact(str(f), config) for f in index.get("failed", [])]
     store = Store()  # a fresh connection pool per cycle: a restarted database heals on the next one

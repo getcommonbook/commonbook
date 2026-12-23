@@ -20,10 +20,12 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+from ..indexer.run import Scope, index_file
 from ..search import embed
+from ..sources import share
 
 log = logging.getLogger("commonbook.store")
 
@@ -36,6 +38,7 @@ OUTCOMES = ("reused", "extended", "built")  # must match the CHECK on events.out
 SIGNAL_EVENTS = ("shown", "used")  # must match the CHECK on hint_signals.event
 SIGNAL_VIAS = ("read", "bash", "skill", "webfetch", "mcp", "other")  # the tool family of a "used" signal
 ITEM_DATES_VERSION = 5  # indexer.run.INDEX_VERSION from which last_commit is the date of the item itself
+NO_SECRETS_VERSION = 8  # and from which the indexer looked for secrets in every item
 _SESSION_HASH = re.compile(r"[0-9a-f]{16}")
 _ANY_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")  # a signal field is one line: no tab or newline either
 
@@ -70,6 +73,14 @@ def _lines(text: str) -> list[str]:
     """The lines of a JSONL file: split on newline only (str.splitlines also splits on U+2028 and U+2029, which an
     indexer before ensure_ascii wrote unescaped inside strings)."""
     return [x for x in text.split("\n") if x.strip()]
+
+
+def _items(rows: list[dict]) -> dict[tuple[str, str], tuple[str, str]]:
+    """(kind, path) -> (name, summary) of index rows, as replace_repo stores them: of two with the same key the first."""
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for r in map(clean_row, rows):
+        out.setdefault((r["kind"], r["path"]), (r["name"], r["summary"]))
+    return out
 
 
 def clean_row(r: dict) -> dict:
@@ -849,6 +860,49 @@ class Store:
         with self.pool.connection() as c:
             return {k: (s, v) for k, s, v in c.execute("SELECT key, commit_sha, index_version FROM repos").fetchall()}
 
+    def loaded_items(self) -> dict[str, dict[tuple[str, str], tuple[str, str]]]:
+        """Per loaded repository what _items gives for its rows."""
+        out: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
+        with self.pool.connection() as c:
+            for repo, kind, path, name, summary in c.execute("SELECT repo, kind, path, name, summary FROM artifacts").fetchall():
+                out.setdefault(repo, {})[(kind, path)] = (name, summary)
+        return out
+
+    def drop_items(self, repo: str, items: Iterable[tuple[str, str]]) -> None:
+        """Remove these (kind, path) of one repository from the index; their terms go via CASCADE."""
+        with self.pool.connection() as c, c.transaction():
+            for kind, path in items:
+                c.execute("DELETE FROM artifacts WHERE repo = %s AND kind = %s AND path = %s", (repo, kind, path))
+
+    def _secret_items(self, repo: str) -> dict[tuple[str, str], str]:
+        """(kind, path) -> kind of secret, for the items of one repository that hold one."""
+        with self.pool.connection() as c:
+            rows = c.execute("SELECT kind, path, name, summary, coalesce(version, ''), array_to_string(owners, ' '), body"
+                             " FROM artifacts WHERE repo = %s", (repo,)).fetchall()
+        return {(kind, path): found[0][1] for kind, path, *texts in rows
+                if (found := [hit for text in (path, *texts) for hit in share.find_secrets(text or "")[0]])}
+
+    def keep_only(self, scope: Scope | None) -> dict:
+        """Remove what the scope does not take (None: that is not known), and every item with a secret from rows that an
+        older indexer wrote without looking for one. Needs no forge and no index files. {"dropped": how many
+        repositories are out of scope, "items": how many items of the others, "refused": a line for each item with a
+        secret, without the value}."""
+        done: dict = {"dropped": 0, "items": 0, "refused": []}
+        items = self.loaded_items()
+        for key, (_, version) in self.loaded_versions().items():
+            if scope is not None and not scope.reads(key):
+                self.drop_repo(key)
+                done["dropped"] += 1
+                continue
+            if scope is not None and (left_out := [i for i in items.get(key, {}) if not scope.takes(key, *i)]):
+                self.drop_items(key, left_out)
+                done["items"] += len(left_out)
+            if (version or 0) < NO_SECRETS_VERSION and (secret := self._secret_items(key)):
+                self.drop_items(key, secret)
+                done["refused"] += [f"{key}: {share.redacted(path)[0]} is removed, it holds a secret: {kind}"
+                                    for (_, path), kind in secret.items()]
+        return done
+
     def replace_repo(self, key: str, sha: str, rows: list[dict], index_version: int | None = None,
                      initial: bool = False):
         """Swap all artifacts of one repository in one transaction: searchers never see half a repo. artifact_seen
@@ -896,6 +950,10 @@ class Store:
         "unknown" leaves open (state.json was lost, and the indexer cannot tell yet whether it is gone); any other
         repository that is loaded but not in "repos" is dropped. Afterwards the search log is pruned to
         COMMONBOOK_SEARCH_RETENTION_DAYS.
+
+        Nothing stays that the indexer's Scope ("found" and "shared" in state.json) does not take, and no item with a
+        secret, also not of a repository that keeps its older rows (keep_only). A repository is reloaded when its index
+        file holds other items than the database: with another scope the indexer finds other items at the same commit.
         """
         state = json.loads((index_dir / "state.json").read_text())
         wanted: dict[str, str] = state.get("repos", {})
@@ -903,7 +961,12 @@ class Store:
         kept = {k for k in kept if isinstance(k, str)} if isinstance(kept, dict) else set()
         version = state.get("_version")
         version = version if isinstance(version, int) and not isinstance(version, bool) else None
+        scope = None  # an index file from before there was one: take it as it is
+        if isinstance(state.get("found"), list) and isinstance(state.get("shared"), str):
+            scope = Scope(state["shared"], tuple(state["found"]))
+            wanted = {key: sha for key, sha in wanted.items() if scope.reads(key)}
         have = self.loaded_versions()
+        loaded = self.loaded_items()
         with self.pool.connection() as c:
             initial = not c.execute("SELECT EXISTS (SELECT 1 FROM artifact_seen)").fetchone()[0]
         stats: dict = {"loaded": 0, "unchanged": 0, "dropped": 0, "artifacts": 0, "failed": [], "stale": [],
@@ -914,17 +977,20 @@ class Store:
             try:
                 rows = [json.loads(x) for x in _lines(f.read_text(encoding="utf-8"))]
                 if rows:
-                    files[rows[0]["repo"]] = rows
+                    files[rows[0]["repo"]] = [r for r in rows if scope is None or scope.takes(r["repo"], r["kind"], r["path"])]
             except (OSError, ValueError, KeyError, TypeError) as e:
                 broken.update(_repo_keys(f))
                 stats["failed"].append(f"{f.name}: unreadable index file ({type(e).__name__})")
         for key, sha in wanted.items():
-            if not force and have.get(key) == (sha, version):
+            rows = files.get(key, [])
+            # An empty file does not say whose it is, so it is looked up by name; no file at all says nothing.
+            read = key in files or (index_dir / index_file(key)).exists()
+            same = key in broken or not read or _items(rows) == loaded.get(key, {})
+            if not force and have.get(key) == (sha, version) and same:
                 stats["unchanged"] += 1
                 continue
             if key in broken:
                 continue  # already reported; keep what is loaded
-            rows = files.get(key, [])
             try:
                 self.replace_repo(key, sha, rows, version, initial=initial)
             except Exception as e:  # one bad repository must not stop the others (the transaction rolled back)
@@ -933,6 +999,8 @@ class Store:
             stats["loaded"] += 1
             stats["artifacts"] += len(rows)
         for key in set(have) - set(wanted):
+            if scope is not None and not scope.reads(key):
+                continue  # keep_only drops it
             if key in kept:
                 stats["stale"].append(f"{key}: kept its rows from index version {have[key][1]}; it failed to reindex")
                 continue
@@ -942,6 +1010,9 @@ class Store:
                 continue
             self.drop_repo(key)
             stats["dropped"] += 1
+        left_out = self.keep_only(scope)
+        stats["dropped"] += left_out["dropped"]
+        stats["stale"] += left_out["refused"]
         pruned = self.prune()
         stats["failed"] += pruned.pop("failed")
         return {**stats, **pruned}

@@ -2,6 +2,62 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.5.1 to 0.6.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.5.1.dump`.
+2. Choose what the index takes, as described below. The first sync removes the rest.
+3. If you changed `compose.yaml`, keep a copy and put your changes back after the checkout. The new file does not give the
+   `mcp` service the `COMMONBOOK_SHARE_*` variables, `COMMONBOOK_ADMINS` or your sign-in and portal settings. Put
+   `COMMONBOOK_SHARE_URL` and `COMMONBOOK_SHARE_REPO` in `.env`: the `sync` service gets them from there.
+4. Check out the tag `v0.6.0`, then run `docker compose build --pull` and `docker compose up -d`.
+5. Read the sync log after the first cycle: `docker compose logs sync`.
+
+Installed hooks and the tables of the database stay the same. The first sync reads every repository again, once. Search keeps
+answering meanwhile.
+
+### Only what an administrator approved
+
+Commonbook used to list every skill, MCP server, script and document it found in your repositories. From this version it
+lists only the skills and MCP servers an administrator approved. The first sync after the upgrade removes the rest from the
+search, the index files and the cached copies, also when a forge does not answer. You do not have to change the database.
+
+Before you upgrade, choose one:
+
+- **Only approved items.** Take the new `compose.yaml`, or give the `sync` service `COMMONBOOK_SHARE_URL` and
+  `COMMONBOOK_SHARE_REPO`. Keep the shared repository in your sources. If that URL is not the address in the links Gitea
+  makes, also set `COMMONBOOK_SHARE_WEB_URL` to that address, for the `sync` and the `mcp` service.
+- **Everything, as before.** Put `index_found: [skill, mcp, tool, doc]` at the top of `repos.yaml`, or only the kinds you
+  want. Without a shared repository, and without both `skill` and `mcp` in that list, also give the `sync` service
+  `COMMONBOOK_SHARE_REPO=none`.
+
+A field in `repos.yaml` that is unknown, empty or wrong is now an error too.
+
+If you do neither, or a value is wrong, the sync fails and its log says what to fix. The index then stays as it was, so also
+what nobody approved stays in the search until you fix it.
+
+[What the index takes](../../guides/configure/#what-the-index-takes) has the details. If you run the retrieval eval, tasks
+that expect something that is no longer listed become misses.
+
+If you list only approved items, the skills scan can call a skill new that was listed before, and an agent can ask to share
+it.
+
+### Items with a secret
+
+An item in which Commonbook finds a password, key or token is no longer indexed. Look at `index.refused` in the sync log
+after the first sync: it names each one with its path and line. [Secrets](../../guides/configure/#secrets) says what to do.
+When a repository cannot be read in that sync, Commonbook checks what it stored of its older items, and removes those with a
+secret. It stored only the start of long files, so the rest is checked when the repository can be read again.
+
+### MCP servers
+
+Shared MCP servers keep working. They have no `server.json`, so they are not in the new
+[MCP registry](../../guides/mcp-registry/) until somebody proposes a new version with one. The registry is off until you set
+`COMMONBOOK_REGISTRY`.
+
+If you go back to 0.5.1, reject waiting proposals of MCP servers with a `server.json` and new versions of MCP servers first:
+that version cannot show them. It also lists everything it finds again, without the check for secrets.
+
 ## From 0.4.0 to 0.5.1
 
 Skip the tag `v0.5.0`. It holds the code of 0.4.0.

@@ -6,7 +6,7 @@ How Commonbook describes itself in public text: positioning, voice, naming and v
 
 Category: **a developer portal for AI agents.**
 
-For platform and AI leads in organisations where several teams build with coding agents and keep having the same skills, scripts and tools built again, Commonbook is an open-source developer portal for AI agents. Its first job is a reuse check for coding agents: it makes every agent look first at what already exists inside the organisation, and who owns it, before it builds. Unlike code search or a service catalogue, Commonbook puts one index over every kind of work in your own git, without anyone registering anything. For each hit it shows the owner. The choice between reuse, extend or build is recorded and measured.
+For platform and AI leads in organisations where several teams build with coding agents and keep having the same skills, scripts and tools built again, Commonbook is an open-source developer portal for AI agents. Its first job is a reuse check for coding agents: it makes every agent look first at what already exists inside the organisation, and who owns it, before it builds. Unlike code search or a service catalogue, Commonbook puts one index over the skills and MCP servers an administrator approved. A setting adds what is found in your own git. For each hit it shows the owner. The choice between reuse, extend or build is recorded and measured.
 
 ## Purpose and promise
 
@@ -23,7 +23,7 @@ Use both word for word, everywhere.
 
 **Boilerplate:**
 
-> Commonbook is an open-source developer portal for AI agents. Before a coding agent builds a script, skill or tool, Commonbook shows what your teams already have, who owns it and how fresh it is, then records whether the agent reused, extended or built anew. It runs on your own infrastructure, reads your git as it is, and never phones home.
+> Commonbook is an open-source developer portal for AI agents. Before a coding agent builds a script, skill or tool, Commonbook shows what your teams already have, who owns it and how fresh it is, then records whether the agent reused, extended or built anew. It runs on your own infrastructure and never phones home.
 
 ## Pillars
 
@@ -31,7 +31,7 @@ Say nothing stronger in public text than the current state of the project suppor
 
 | Pillar | Objection or wish | Proof |
 |---|---|---|
-| **1. Finds what exists** | "We don't know what other teams have." | An index over skills, MCP servers, scripts and docs in your own git, without anyone registering anything. Retrieval quality is measured with `commonbook-eval`. |
+| **1. Finds what exists** | "We don't know what other teams have." | An index over the skills and MCP servers an administrator approved. A setting adds what is found in your own git. Retrieval quality is measured with `commonbook-eval`. |
 | **2. Respects the owner** | "Reuse without the owner goes wrong." | The owner per hit, taken from CODEOWNERS. The outcome "extend with the owner" is recorded. |
 | **3. Measures the saving** | "Does it actually save anything?" | The `events` table records reused, extended and built-with-reason. |
 | **4. Yours to run** | "No lock-in, no data leaving." | AGPL-3.0, self-hosted compose, no telemetry that phones home. Git is the source. |

@@ -29,5 +29,7 @@ The optional fields:
 Changing the text of a guideline (its title or body) gives it a new version: everyone who confirmed the old version
 is asked to confirm again. Changing only `order`, `summary`, `updated` or `change` does not.
 
+`faq/what-is-commonbook.md` says that everything listed was approved. Change that sentence when you use `index_found`.
+
 Raw HTML in these files is shown as text, images are shown as their description, and links work only for `https:`,
 `http:`, `mailto:` and links within the portal.

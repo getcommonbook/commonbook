@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.6.0 (2026-12-23)
+
+Upgrade note: the first sync removes everything from the index that no administrator approved. To keep it, put
+`index_found: [skill, mcp, tool, doc]` in `repos.yaml` before you upgrade. To list only approved items, the `sync` service
+needs `COMMONBOOK_SHARE_URL` and `COMMONBOOK_SHARE_REPO`; the new `compose.yaml` passes them. When they are missing or wrong
+the sync fails and the index stays as it was. Installed hooks need no change, and neither does the database. The MCP registry is off until you set `COMMONBOOK_REGISTRY`. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+- By default the index holds only the approved skills and MCP servers of the shared repository. `index_found` in
+  `repos.yaml` adds what is found in repositories, per kind. What these settings no longer allow also leaves the index files
+  and the cached copies, before a forge is asked. `COMMONBOOK_SHARE_REPO=none` says that there is no shared repository.
+- `COMMONBOOK_SHARE_WEB_URL`: the address in the links of your Gitea, when it is not `COMMONBOOK_SHARE_URL`. Set it for the
+  sync and the server; without it the sync refuses to guess.
+- An unknown, empty or wrong field in `repos.yaml` stops the sync before it removes anything.
+- An item that holds a secret is not indexed. The sync log names the repository, the path, the line and the kind of secret
+  in `index.refused`, never the value. Private addresses, e-mail addresses and home folders do not keep an item out; the
+  log counts them.
+- A cached copy with damaged git settings is made again. The sync only removes folders and index files it made itself.
+- Docs: how to share a script worth reusing, as a skill with the script in its folder.
+- Docs: the install, upgrade and reference pages were checked against the code. The example environment file has the new
+  variables.
+- Your own MCP registry: GitHub Copilot in VS Code and other programs that read an MCP registry can list the MCP servers an
+  administrator approved, at `/v0.1/servers`. It is read-only and holds nothing else. `COMMONBOOK_REGISTRY=token` asks for a
+  Commonbook token; `open` lets everybody who can reach the server read the list. VS Code sends no token, so it needs
+  `open` or a proxy that adds one. See `docs-site/src/content/docs/guides/mcp-registry.md`.
+- `share_mcp` takes `server_json`: the address or package of the MCP server in the official server.json format. It is
+  checked against the official schema, and a value in the place of a secret is refused. A server without it works
+  as before, but is not in the registry.
+- `share_mcp` takes `update`, for a new version of a shared MCP server. `get_mcp` gives the version to pass, and the
+  `server.json`.
+- Admin page: an MCP server shows what its `server.json` makes a program do, and a new version shows its differences.
+- API: a proposal of an MCP server has `connection`, and its `files` can hold the `server.json`.
+- `compose.yaml` passes `COMMONBOOK_REGISTRY` to the server, empty unless you set it.
+
 ## 0.5.1 (2026-12-23)
 
 There is no version 0.5.0. The tag `v0.5.0` was put on the code of 0.4.0 by mistake, and release tags cannot be moved or

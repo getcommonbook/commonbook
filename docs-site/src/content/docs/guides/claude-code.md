@@ -100,7 +100,7 @@ running anything again. Keep the file where it is.
 The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only) never blocks and always exits 0.
 
 - **Every task prompt** of four words or more: it asks the server's `/hint` endpoint (at most 2 seconds in total) and adds
-  the closest existing tools, skills, scripts and docs to the agent's context, one quoted line each. Only hits with a
+  the closest skills, MCP servers and other indexed work to the agent's context, one quoted line each. Only hits with a
   similarity of at least 0.40 count, and each hit is shown once per session. Some prompts
   [get no hint](#when-you-get-no-hint).
 - **A build prompt** ("write a script that…") also gets a reminder to call `find_existing`. The hook does not ask

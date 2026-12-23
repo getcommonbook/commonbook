@@ -512,7 +512,7 @@ def test_the_header_and_navigation(tmp_path, idp):
         tree = audit("member-home-header", client.get(portal_app.HOME_PATH))
         nav = next(n for n in tree.all("nav") if "nav" in n.classes())
         names = [" ".join(a.text().split()) for a in nav.walk() if a.tag == "a"]
-        assert names[:2] == ["Start here", "Connect"] and names[-1] == "Skills and tools"  # the brand is home
+        assert names[:2] == ["Start here", "Connect"] and names[-1] == "Skills and MCP servers"  # the brand is home
         assert any(n.startswith("Guidelines") and "2 to confirm" in n for n in names)  # the count, also in words
         assert not [a for a in nav.walk() if a.tag == "a" and a.attrs.get("aria-current")]
         brand = next(n for n in tree.all("a") if "brand" in n.classes())

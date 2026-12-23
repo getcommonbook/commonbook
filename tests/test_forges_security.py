@@ -4,6 +4,7 @@ explicit opt-in, and error text and CLI output are scrubbed of tokens and databa
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -158,10 +159,50 @@ def test_token_envs_defaults_per_forge():
     assert runmod.token_envs({"sources": "nonsense"}) == [] and runmod.token_envs(None) == []
 
 
+GITEA = "{type: gitea, url: 'https://git.example', owner: acme}"
+
+
+@pytest.mark.parametrize("text,why", [
+    ("", "empty"), ("# only a comment\n", "empty"), ("[]", "empty"), ("index_found: [skill, mcp]", "sources must be"),
+    (f"sources: [{GITEA}]\nindex_found:\n", "index_found must be a list"), ("sources:\nindex_found: [skill, mcp]", "sources must be"),
+    ("sources: []\nindex_found: [skill, mcp]", "sources must be"), (f"sources: {GITEA}", "sources must be"),
+    (f"sources: [{GITEA}]\nindex_fuond: [skill, mcp]", "unknown setting in repos.yaml: index_fuond"),
+    (f"sources: [{GITEA}, null]", "source 2: type"), ("sources: [{type: gitlab}]", "source 1: type"),
+    ("sources: [{type: gitea, url: 'https://git.example'}]", "needs url and owner"),
+    ("sources: [{type: github}]", "either org or user"), ("sources: [{type: github, org: a, user: b}]", "either org or user"),
+    (f"sources: [{GITEA[:-1]}, inclde: [a]}}]", "unknown key 'inclde'"), (f"sources: [{GITEA[:-1]}, include: }}]", "include must be"),
+    (f"sources: [{GITEA[:-1]}, include: tools}}]", "include must be"), (f"sources: [{GITEA[:-1]}, exclude: [1]}}]", "exclude must be"),
+    (f"sources: [{GITEA[:-1]}, archived: 'no'}}]", "archived must be"), ("sources: [{type: gitea, url: '', owner: a}]", "url must be"),
+    ("sources: [{type: gitea, url: 'http://git.example', owner: a}]", "not https"),
+    ("sources: [{type: gitea, url: 'https:/git.example', owner: a}]", "no host")])
+def test_a_mistake_in_the_config_is_refused_before_anything_is_removed(tmp_path, monkeypatch, text, why):
+    for name in ("COMMONBOOK_SHARE_URL", "COMMONBOOK_SHARE_REPO"):
+        monkeypatch.setenv(name, {"COMMONBOOK_SHARE_URL": "https://git.example", "COMMONBOOK_SHARE_REPO": "acme/shared"}[name])
+    monkeypatch.setattr(runmod, "list_repos", lambda _: [])
+    cfg, out = tmp_path / "repos.yaml", tmp_path / "out"
+    cfg.write_text(text)
+    out.mkdir()
+    row = {"repo": "git.example/acme/tools", "kind": "skill", "path": "skills/x"}
+    (out / "git.example__acme__tools.jsonl").write_text(json.dumps(row) + "\n")
+    (out / "state.json").write_text(json.dumps({"_version": runmod.INDEX_VERSION, "sources": {"git.example/acme/shared": "x"},
+                                                "repos": {"git.example/acme/tools": "a", "git.example/acme/shared": "b"}}))
+    before = {p.name: p.read_text() for p in out.iterdir()}
+    with pytest.raises(ValueError, match=why):
+        runmod.run(cfg, tmp_path / "cache", out)
+    assert {p.name: p.read_text() for p in out.iterdir()} == before
+
+
+def test_the_example_config_is_right(monkeypatch):
+    monkeypatch.setenv("COMMONBOOK_SHARE_URL", "https://git.example")
+    monkeypatch.setenv("COMMONBOOK_SHARE_REPO", "acme/shared")
+    assert runmod.read_config(Path(__file__).parents[1] / "repos.example.yaml")[1] == runmod.Scope("git.example/acme/shared")
+
+
 def test_index_cli_redacts_failures_and_crashes(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("MY_FORGE_CRED", "custom-forge-value-2")
     cfg = tmp_path / "repos.yaml"
-    cfg.write_text("sources:\n  - type: gitea\n    url: https://git.example\n    owner: x\n    token_env: MY_FORGE_CRED\n")
+    cfg.write_text("sources:\n  - type: gitea\n    url: https://git.example\n    owner: x\n    token_env: MY_FORGE_CRED\n"
+                   "index_found: [skill, mcp]\n")
 
     def boom(_):
         raise RuntimeError("forge said: bad token custom-forge-value-2")

@@ -1,19 +1,19 @@
 ---
 title: The portal
-description: A web portal for the people of your organisation, served by Commonbook and generated from git. Onboarding, how to connect, guidelines to confirm, questions, news, and search through the skills, MCP servers and tools.
+description: A web portal for the people of your organisation, served by Commonbook and generated from git. Onboarding, how to connect, guidelines to confirm, questions, news, and search through the skills and MCP servers.
 ---
 The portal is a set of web pages for the people of your organisation, not for their agents. Commonbook serves it
 under `/portal`. It is optional and off unless you set it up.
 
 | Page | What it shows | Where it comes from |
 |---|---|---|
-| Home (`/portal`) | a welcome line with a search field, four doors (I am new here, What am I allowed to do, connect my assistant, find a skill or tool), your first week, what you still have to confirm, and the latest news | `index.md` in the content, and the index |
+| Home (`/portal`) | a welcome line with a search field, four doors (I am new here, What am I allowed to do, connect my assistant, find a skill or MCP server), your first week, what you still have to confirm, and the latest news | `index.md` in the content, and the index |
 | Start here (`/portal/start`) | the first steps, one at a time, each with "Done when" | `onboarding/` |
 | Connect (`/portal/connect`) | per assistant the commands to set it up, with this server's address and copy buttons | `connect/` |
 | Guidelines (`/portal/guidelines`) | the guidelines, and for each one whether you confirmed its current version; your own record, to print | `guidelines/`, and the database |
 | Questions (`/portal/faq`) | the questions and answers, with a filter and a link to each question | `faq/` |
-| News (`/portal/news`) | new and updated skills, MCP servers and tools from the index, and hand-written posts | the index, and `news/` |
-| Skills and tools (`/portal/catalog`) | search and browse through everything indexed; per item its owners, its link, and for a shared skill or MCP server its text | the index, and the [shared repository](../share-skills/) |
+| News (`/portal/news`) | new and updated skills and MCP servers from the index, and hand-written posts | the index, and `news/` |
+| Skills and MCP servers (`/portal/catalog`) | search and browse through everything indexed; per item its owners, its link, and for a shared skill or MCP server its text | the index, and the [shared repository](../share-skills/) |
 | Administration (`/portal/admin`) | for administrators: the confirmations, the admin page (when skill sharing is on), and which content the portal shows | the database |
 | Confirmations (`/portal/admin/confirmations`) | per guideline how many people confirmed its current version, who has not yet, and every confirmation | the database |
 
@@ -138,7 +138,7 @@ COMMONBOOK_PUBLIC_URL: ${COMMONBOOK_PUBLIC_URL}
 
 :::caution[`network` access shows everything to everyone on the network]
 With `COMMONBOOK_PORTAL_ACCESS=network`, anyone who can reach the server reads the whole index without signing in:
-every skill, MCP server and tool, with its summary, owners, repository, path and link, the full shared texts of the
+every indexed item, with its summary, owners, repository, path and link, the full shared texts of the
 [shared repository](../share-skills/), the news and all the portal's content. Use it only on a network where everyone
 may see all of that, and keep the server off the internet. Signed-in access is the default for that reason.
 :::
@@ -245,7 +245,7 @@ page keeps the portal's menu and light or dark choice.
 
 ## Search, browse and news
 
-**Skills and tools** uses the same hybrid search as the agents' `find_existing`, with a filter by kind and pages of
+**Skills and MCP servers** uses the same hybrid search as the agents' `find_existing`, with a filter by kind and pages of
 20 results, at most five pages for a search. Without a search text it lists everything indexed by name. The search
 texts people type are not stored or logged by Commonbook, unlike the agents' searches. A reverse proxy in front of it does
 log them unless you [tell it not to](#behind-a-reverse-proxy). The portal does not apply the
@@ -258,12 +258,12 @@ Browsing without a search text is not bound: it does not use the model.
 An item's page shows its name, kind, summary, owners, version, repository, path and a link to it on the forge. For a
 skill or an MCP server in the [shared repository](../share-skills/), it also shows the shared text, as Markdown and as
 the exact text: the `SKILL.md` or `MCP.md` only. The other files of a shared skill are not shown on the page; an agent
-fetches them with `get_skill`. The text is read from the forge once per name and indexed commit and kept for 5
+fetches them with `get_skill`. The `server.json` of a shared MCP server is not shown either. The text is read from the forge once per name and indexed commit and kept for 5
 minutes (a failed read for 30 seconds), at most 128 texts; one read runs at a time, and a page that waits more than
 5 seconds for its turn shows the text as unavailable. The full text of other repositories is not shown: it stays on the forge, behind the forge's own
 access rights.
 
-**News** lists, for the last 30 days, the skills, MCP servers and tools that are new in the index or whose name,
+**News** lists, for the last 30 days, the items that are new in the index or whose name,
 summary, version, owners or text changed, together with the hand-written posts. The sync job records when it first
 loads each item and when its content changes (the table `artifact_seen`). The first load into an empty index, at
 installation or at the upgrade that adds this table, is not news: otherwise everything would be new at once. An item

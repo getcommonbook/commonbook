@@ -159,9 +159,10 @@ wheels = [
 
 [[package]]
 name = "commonbook"
-version = "0.5.1"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
+    { name = "jsonschema" },
     { name = "markdown-it-py" },
     { name = "mcp" },
     { name = "pyjwt", extra = ["crypto"] },
@@ -183,6 +184,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastembed", marker = "extra == 'server'", specifier = "==0.10.0" },
+    { name = "jsonschema", specifier = ">=4.26,<5" },
     { name = "markdown-it-py", specifier = ">=4.4,<5" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'server'", specifier = ">=3.3,<3.4" },

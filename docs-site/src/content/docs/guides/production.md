@@ -11,6 +11,8 @@ The compose file publishes the MCP server on `127.0.0.1:8080` only. To let other
    `/admin/callback`, `/admin/logout` and `/admin/api/me`). When you set up the [portal](../portal/), also proxy
    `/portal` and everything under `/portal/`, and `/admin/callback` when people sign in to it. Pass the `Host` and
    `Origin` headers through unchanged, and set `COMMONBOOK_PUBLIC_URL` to the URL browsers use to reach the proxy.
+   When you switch on the [MCP registry](../mcp-registry/), also proxy `/v0.1/servers` and everything under it, with `GET`
+   and `OPTIONS`.
    Keep the security headers the portal sends; a proxy that adds its own `Content-Security-Policy` must not loosen it.
 
    **The proxy keeps its own access log, with the query of every request.** Commonbook hides the query of
@@ -90,7 +92,7 @@ Another model can give other similarities for the same texts. Check `COMMONBOOK_
 ## Who sees what
 
 - **Every valid token sees all indexed metadata.** There is no per-agent or per-team scoping: any token can search
-  every repository the sync job reads. One token per agent gives you attribution and revocation, not access control.
+  everything the sync job indexed. One token per agent gives you attribution and revocation, not access control.
   Index only what every token holder may know exists.
 - **Search texts are visible to whoever can read the database.** Each search and hook call is stored with the name of
   the token that made it. Anyone with access to Postgres, or to a backup of it, can read what your agents asked.
@@ -99,7 +101,8 @@ Another model can give other similarities for the same texts. Check `COMMONBOOK_
   prompt (code blocks removed) go to `/hint`, and are stored like any other search. The hook does not scan for secrets.
   Use `COMMONBOOK_HINT=0` where that is not acceptable, and `COMMONBOOK_SEARCH_RETENTION_DAYS` to keep it shorter (see
   [What leaves your machine](../claude-code/#what-leaves-your-machine)).
-- **Indexed text is untrusted.** Anyone who can push to an indexed repository can put text in front of your agents.
+- **Indexed text is untrusted.** With `index_found`, anyone who can push to an indexed repository can put text in front of
+  your agents.
   Commonbook marks hits as data and shows short quoted summaries, which reduces the risk of prompt injection and does
   not remove it. List trusted repositories with `include` instead of `"*"` for organisations you do not control.
 - **The sync container holds the forge tokens of `repos.yaml`; the MCP server does not.** The MCP server does hold the
@@ -109,6 +112,10 @@ Another model can give other similarities for the same texts. Check `COMMONBOOK_
   dropped, no privilege gain and a read-only root filesystem.
 
 ## The sync log
+
+Before a cycle asks any forge, it takes out of the database what your settings no longer allow. If there was something, a
+line with `"event": "removed"` says how many repositories (`dropped`) and other items (`items`) went, and names in
+`refused` each older item that holds a secret.
 
 The `sync` container prints one JSON line per cycle (`docker compose logs sync`). The `index` and `db` parts list
 what happened, including:
@@ -130,12 +137,15 @@ what happened, including:
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
 - `stale` (in `db`): the same repositories while the database serves those kept rows, and those that stay after
   `state.json` was lost (see below). They leave the list once they index successfully.
+- `refused` (in `index`): items that are not indexed because they hold a secret, with the path, the line and the kind of
+  secret, never the value. Every cycle lists them until the file is right (see [Configure](../configure/#secrets)).
 - `notes` (in `index`): plain lines about the run, such as a repository whose CODEOWNERS file was not read in full or
   whose lookups ran out of budget, so some artifacts show the repository owner instead of their CODEOWNERS owner (see
   [Configure](../configure/#codeowners)).
 
 The job repairs its own files. A cached clone that git cannot update, for example after a run that was stopped
-half-way, is made again. A `state.json` that is missing or cannot be read counts as empty, so the next cycle reads every
+half-way, is made again. It removes only copies and index files that it can tell it made. When another folder stands in the
+place of a clone, that repository fails and the log says so. A `state.json` that is missing or cannot be read counts as empty, so the next cycle reads every
 repository again. A repository that cannot be read in that cycle, for example because its source is down, stays in search
 until it can be read or its source no longer lists it. Only rows from before index format 3 are removed.
 
@@ -156,6 +166,7 @@ The server keeps running and works again by itself when the database is back.
 | An administrator by group or e-mail address | still signed in, on the portal's pages that need no database |
 | An administrator by a role given in Commonbook | 503 after 30 seconds, like a portal member |
 | Anyone, with `COMMONBOOK_PORTAL_ACCESS=network` | the portal's pages that need no database |
+| A program that reads the [MCP registry](../mcp-registry/) | with `open` or a token from the environment, the list as usual: it comes from the forge. A token made on the admin page goes as in the second row |
 
 An unknown or revoked token, and a person who was removed, are never let in because the database is down. As long as the
 server cannot check them they get 503, and once it can they get the usual refusal.
@@ -168,7 +179,7 @@ for the lock that needs. When a long query is in the way, that cycle fails and t
 
 ## Upgrading
 
-Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format (now 5)
+Read [Upgrading](../../project/upgrading/) before you pull a new version: each new index format
 triggers a one-time full reindex.
 
 ## What is stored
@@ -191,7 +202,7 @@ Everything lives in your own Postgres. What the server sends to others is under
 | Use of environment tokens (`env_token_usage`) | per token name, when it was last used | kept |
 | Hook versions (`agent_hooks`) | per token name, the version of the Claude Code hook that last asked for a hint (12 characters of a hash of its files) and when | kept; only the latest per name |
 | AI review (`review_settings`) | when [chosen on the admin page](../share-skills/#5-optional-the-ai-review): the provider, API, base URL, model, the API key (encrypted with a key derived from `COMMONBOOK_SHARE_TOKEN`), and when and by whom it was set | until it is turned off |
-| Audit (`admin_audit`) | each token made or revoked, role given or taken away, person removed, proposal approved or rejected and change of the AI review: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
+| Audit (`admin_audit`) | each token made or revoked, role given or taken away, person removed, proposal approved or rejected, shared item withdrawn or put back, and change of the AI review: when, by which token or person, and the target | kept; a removed person shows as "a removed person" |
 
 The forge tokens are not stored in the database. `/metrics` exposes counts and scores per agent, never a search text.
 

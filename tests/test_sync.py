@@ -8,12 +8,18 @@ import threading
 import pytest
 
 from commonbook import sync
+from commonbook.indexer.run import Scope
+
+
+SHARED = "git.example/acme/shared"
 
 
 class FakeStore:
     instances: list["FakeStore"] = []
     fail_ensure: BaseException | None = None
     sync_failed: list[str] = []
+    loaded: dict = {}
+    gone: dict = {}
 
     def __init__(self):
         self.calls: list[str] = []
@@ -23,6 +29,14 @@ class FakeStore:
         self.calls.append("ensure")
         if FakeStore.fail_ensure:
             raise FakeStore.fail_ensure
+
+    def loaded_versions(self):
+        return dict(FakeStore.loaded)
+
+    def keep_only(self, scope):
+        self.calls.append("keep_only")
+        self.scope = scope
+        return FakeStore.gone
 
     def sync(self, out):
         self.calls.append("sync")
@@ -41,7 +55,10 @@ def stubs(monkeypatch):
     FakeStore.instances = []
     FakeStore.fail_ensure = None
     FakeStore.sync_failed = []
+    FakeStore.loaded = {}
+    FakeStore.gone = {"dropped": 0, "items": 0, "refused": []}
     monkeypatch.setattr(sync, "Store", FakeStore)
+    monkeypatch.setattr(sync, "read_config", lambda config: ({}, Scope(SHARED)))
     monkeypatch.setattr(sync, "run_indexer", lambda config, cache, out: {"repos": 3, "indexed": 1, "unchanged": 2, "failed": [], "kinds": {"skill": 5}, "seconds": 0.1})
 
 
@@ -61,8 +78,27 @@ def test_once_runs_one_cycle_and_does_not_sleep(capsys):
     (rec,) = lines(capsys)
     assert rec["event"] == "cycle" and rec["ok"] is True
     assert rec["index"]["indexed"] == 1 and rec["db"]["artifacts"] == 5
-    (store,) = FakeStore.instances
-    assert store.calls == ["ensure", "sync", "close"]
+    assert [s.calls for s in FakeStore.instances] == [["ensure", "keep_only", "close"], ["ensure", "sync", "close"]]
+
+
+def test_what_the_settings_do_not_allow_goes_before_the_forge_is_asked(capsys, monkeypatch):
+    monkeypatch.setattr(sync, "run_indexer", lambda *a: (_ for _ in ()).throw(RuntimeError("forge unreachable")))
+    FakeStore.loaded = {"git.example/acme/tools": ("a", 7)}  # without the shared one: its name can be a typing mistake
+    assert sync.serve(args(once=True), threading.Event()) == 1
+    assert FakeStore.instances[0].calls == ["ensure", "keep_only", "close"] and FakeStore.instances[0].scope is None
+    assert [r["event"] for r in lines(capsys)] == ["cycle"]
+    FakeStore.loaded = {"git.example/Acme/Shared": ("a", 7)}
+    FakeStore.gone = {"dropped": 1, "items": 2, "refused": []}
+    sync.serve(args(once=True), threading.Event())
+    assert FakeStore.instances[2].scope == Scope(SHARED)
+    assert [(r["event"], r.get("items")) for r in lines(capsys)] == [("removed", 2), ("cycle", None)]
+
+
+def test_a_wrong_setting_changes_nothing_in_the_database(capsys, monkeypatch):
+    monkeypatch.setattr(sync, "read_config", lambda config: (_ for _ in ()).throw(ValueError("COMMONBOOK_SHARE_URL is not set")))
+    assert sync.serve(args(once=True), threading.Event()) == 1
+    assert [s.calls for s in FakeStore.instances] == [["prune", "close"]]
+    assert "COMMONBOOK_SHARE_URL is not set" in lines(capsys)[0]["error"]
 
 
 def test_failed_cycle_is_logged_and_the_loop_keeps_going(capsys, monkeypatch):
@@ -94,8 +130,7 @@ def test_a_failed_cycle_still_deletes_old_searches(capsys, monkeypatch):
     """The retention is a promise in days; a forge that stays unreachable, or a load that fails, must not stretch it."""
     monkeypatch.setattr(sync, "run_indexer", lambda *a: (_ for _ in ()).throw(RuntimeError("forge unreachable")))
     assert sync.serve(args(once=True), threading.Event()) == 1
-    (store,) = FakeStore.instances
-    assert store.calls == ["prune", "close"]
+    assert [s.calls for s in FakeStore.instances] == [["ensure", "keep_only", "close"], ["prune", "close"]]
     (rec,) = lines(capsys)
     assert rec["ok"] is False and rec["db"] == {"searches_pruned": 3, "signals_pruned": None,
                                                 "failed": ["signal retention: OperationalError: gone"]}

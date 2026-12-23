@@ -18,8 +18,9 @@ Run a search in a one-off container with the same settings as the sync:
 docker compose run --rm --no-deps sync commonbook-search "parse a pdf invoice"
 ```
 
-You get the closest skills, tools, MCP servers and docs, each with its repository, path and owner. Ask about
-something you know exists in your repositories: a script, a runbook or a skill of your own.
+You get the closest items in the index, each with its repository, path and owner. Ask about something you know is in it,
+such as a skill that was approved. An empty answer can mean that
+[nothing is indexed yet](../../guides/configure/#what-the-index-takes).
 
 :::caution
 With a small index (a handful of repositories), the closest hits can look odd. The command line search always returns
@@ -44,5 +45,5 @@ Run it from a normal terminal, not from inside a Claude Code session. It install
 skill, the hint hook and the MCP server. Details are in [Claude Code](../../guides/claude-code/).
 
 Start a new Claude Code session and give it a task that touches tooling, for example *"write a script that checks
-whether all our containers have a health check"*. Before it writes anything, the agent sees what already exists and
-calls `find_existing`.
+whether all our containers have a health check"*. If the index has something that fits, the
+agent sees it before it writes anything, and it can call `find_existing` for more.

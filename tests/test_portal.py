@@ -1009,7 +1009,7 @@ def test_a_shared_skill_shows_its_text_safely(folder, idp, monkeypatch):
     try:
         hostile_skill = SKILL + f"\n{HOSTILE}\n\n[run](javascript:alert(1))\n"
         gitea.files[("main", "skills/water-garden/SKILL.md")] = base64.b64encode(hostile_skill.encode()).decode()
-        key = urllib.parse.urlparse(gitea.target.base_url).netloc + "/acme/skills"
+        key = gitea.target.key
         item = _hit("Water Garden", repo=key, path="skills/water-garden")
         store = FakeStore(artifacts=[item])
         with _member(folder, idp, store=store, share_target=gitea.target) as client:
@@ -1018,6 +1018,10 @@ def test_a_shared_skill_shows_its_text_safely(folder, idp, monkeypatch):
             assert "<h2>Text</h2>" in r.text and "Run <code>garden.sh water --zone front</code>" in r.text
             assert "<script>alert" not in r.text and 'href="javascript' not in r.text
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+            item["repo"] = "other.example/acme/skills"  # one of the same name on another forge is another repository
+            r = client.get(portal_app.ITEM_PATH, params={"repo": item["repo"], "kind": "skill", "path": "skills/water-garden"})
+            assert r.status_code == 200 and "garden.sh water" not in r.text
+            item["repo"] = key
             gitea.files.clear()
             r = client.get(portal_app.ITEM_PATH, params={"repo": key, "kind": "skill", "path": "skills/water-garden"})
             assert "Run <code>garden.sh water --zone front</code>" in r.text  # read once, kept SHARED_SECONDS

@@ -71,6 +71,11 @@ services:
       # Read-only forge tokens. A repos.yaml source with its own token_env needs that variable added here.
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITEA_TOKEN: ${GITEA_TOKEN:-}
+      # The repository of the approved skills and MCP servers, as you set it for sharing. The sync only needs to know which
+      # one it is, so it gets no share token.
+      COMMONBOOK_SHARE_URL: ${COMMONBOOK_SHARE_URL:-}
+      COMMONBOOK_SHARE_REPO: ${COMMONBOOK_SHARE_REPO:-}
+      COMMONBOOK_SHARE_WEB_URL: ${COMMONBOOK_SHARE_WEB_URL:-}
       # Per-repo indexing budget in seconds (empty = default 120).
       COMMONBOOK_INDEX_REPO_TIMEOUT: ${COMMONBOOK_INDEX_REPO_TIMEOUT:-}
       # Days to keep search texts; empty means the default (30), 0 keeps them forever.
@@ -91,6 +96,9 @@ services:
       COMMONBOOK_MCP_TOKENS: ${COMMONBOOK_MCP_TOKENS:-}
       # 1, true or yes makes GET /metrics require a bearer token; empty means off.
       COMMONBOOK_METRICS_TOKEN_REQUIRED: ${COMMONBOOK_METRICS_TOKEN_REQUIRED:-}
+      # token or open lists the approved MCP servers at /v0.1/servers; empty means off. Needs the COMMONBOOK_SHARE_* variables,
+      # which you add here yourself. open lets everybody who can reach the server read the list.
+      COMMONBOOK_REGISTRY: ${COMMONBOOK_REGISTRY:-}
     ports: ["127.0.0.1:8080:8080"]
     healthcheck:
       test: ["CMD", "python", "/app/healthcheck.py", "http://127.0.0.1:8080/healthz"]

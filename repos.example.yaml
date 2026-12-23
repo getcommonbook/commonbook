@@ -1,4 +1,6 @@
-# Which repositories to index (M1). Copy to repos.yaml.
+# Which repositories to read (M1). Copy to repos.yaml. Include the repository of the approved skills and MCP servers:
+# without it the sync fails. Only what is approved there is indexed. To also index what is found in every repository below, name the kinds:
+# index_found: [skill, mcp]    # of skill, mcp, tool, doc
 sources:
   - type: github
     org: your-org            # or user:
@@ -13,4 +15,4 @@ sources:
 # Options per source: include / exclude (glob on the repo name), archived: true, token_env: OTHER_VAR.
 # Forge URLs must be https://. For a forge on a trusted network without TLS, add `allow_http: true` to that source only.
 # Symlinks inside repositories are ignored.
-# A second run only re-reads repositories whose head commit changed.
+# A second run only re-reads a repository when its head commit or your choice of what to index changed.

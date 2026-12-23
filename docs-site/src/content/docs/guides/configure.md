@@ -30,14 +30,17 @@ sources:
 | `token_env` | all | read the token from this variable instead of `GITHUB_TOKEN` or `GITEA_TOKEN` |
 | `allow_http` | all | `true` to accept a plain `http://` forge URL (and clone URLs); default off, see below |
 
+The sync checks the whole file before it asks a forge or removes anything. When the file has no sources, an unknown or
+empty field or a wrong value, the cycle fails, the log says what to fix, and the index stays as it was.
+
 :::caution
-`include: ["*"]` indexes every repository the token can read, and anyone who can push to one of them can put text
-in front of your agents. For an organisation you do not fully control, list the repositories you trust instead, for
+With [`index_found`](#what-the-index-takes), `include: ["*"]` indexes every repository the token can read, and anyone who
+can push to one of them can put text in front of your agents. For an organisation you do not fully control, list the repositories you trust instead, for
 example `include: ["platform-*", "tools"]`.
 :::
 
-Empty repositories are skipped. A repository is only read again when its head commit changed, so a cycle without
-changes is quick.
+Empty repositories are skipped. A repository is only read again when its head commit or `index_found` changed, so a cycle
+without changes is quick.
 
 Forge URLs must be `https://`. A token sent over plain `http` can be read on the wire, so a source whose `url` (or
 `api`, or whose clone URLs) starts with `http://` is refused with an error that names the source. If you run a forge
@@ -55,6 +58,66 @@ plain file and never followed. Content that only exists behind a symlink is not 
 
 A source with its own `token_env` needs that variable passed to the `sync` container: add it under
 `services.sync.environment` in `compose.yaml`.
+
+## What the index takes
+
+`index_found`, at the top of `repos.yaml`, decides what agents and people can find:
+
+| `index_found` | The index holds |
+|---|---|
+| left out, or `[]` (default) | only the approved skills and MCP servers |
+| `[skill, mcp]` | those, and every skill and MCP server found in the repositories of your sources |
+| also `tool`, `doc` | those, and also scripts, or `README.md` files and Markdown under `docs/` |
+
+```yaml
+index_found: [skill, mcp]
+sources:
+  - type: github
+    org: your-org
+```
+
+**Approved** is what stands in `skills/<name>` and `mcps/<name>` on the default branch of the
+[shared repository](../share-skills/). Commonbook puts things there when an administrator approves them. Somebody who may
+push to that branch can go around the approval, so protect it.
+
+The sync must know which repository that is. It reads `COMMONBOOK_SHARE_URL` and `COMMONBOOK_SHARE_REPO`, which
+`compose.yaml` passes on from `.env`, and the repository must be in one of the sources. A repository of the same name on
+another forge never counts. If `COMMONBOOK_SHARE_URL` is not the address in the links Gitea makes, such as
+`http://gitea:3000`, set `COMMONBOOK_SHARE_WEB_URL` to the address in the links, for the `mcp` service too. Without it the
+sync fails and names the repository it did find.
+
+A wrong or missing setting never empties the index. When a variable is missing or wrong, or no source has the repository, the
+sync cycle fails, the log says what to fix, and what was approved stays in the search. If you have no shared repository,
+say so with `COMMONBOOK_SHARE_REPO=none` and fill in `index_found`. With both `skill` and `mcp` in `index_found` you may
+also leave the two variables out.
+
+**Found** items are checked by nobody but the pattern check below. Every token finds all of them, also those from a
+repository its owner cannot open.
+
+A change takes effect at the next sync: what is no longer taken leaves the search, the index files and the cached copies,
+also when a forge does not answer. It comes back when you add it again. Check the name when you change
+`COMMONBOOK_SHARE_REPO`: Commonbook cannot tell a wrong name from a move when that repository exists too.
+
+### Secrets
+
+Commonbook looks for secrets in every item before it stores it: private keys, access tokens, JSON web tokens,
+authorization headers, bearer tokens, passwords in a URL and values that look like a password or key. An item with one is
+not indexed. The sync log names it in `index.refused`, never with the value:
+
+```text
+github.com/acme/tools: skills/deploy is not indexed, it holds a secret: skills/deploy/SKILL.md line 12: access token
+```
+
+Take the secret out of the file and replace it at its source, because it is still in the history of the repository. The
+item comes back after the next commit. If it is only an example, write a placeholder such as `<your token>`, or a variable
+such as `$PASSWORD` or `${TOKEN}`. These examples pass too: `user:password@` in a URL, `postgres:postgres@localhost` (the same word twice, on `localhost` or `127.0.0.1`) and
+a token that is only a row of `x`. Others, such as `root:example@mongo`, keep the item out.
+
+Private IP addresses, e-mail addresses and home folders do not keep an item out, because a skill for your own servers may
+need them. `index.notes` says how many lines per repository have one.
+
+The check knows patterns and cannot recognise every secret. It reads only the text that Commonbook indexes, so not the
+other files in the folder of a skill.
 
 ## CODEOWNERS
 

@@ -15,6 +15,8 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   shared version.
 - v0.5.1: a preview of what approving a proposal puts in the index, withdrawing a shared skill or putting back an earlier
   version, and the outcome of a proposal for the agent that made it.
+- v0.6.0: only what an administrator approved is listed unless you choose otherwise, a check for secrets on what is found in
+  repositories, and an MCP registry with the approved MCP servers.
 
 ## Not built
 

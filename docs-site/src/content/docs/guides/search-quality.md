@@ -9,7 +9,8 @@ tasks, so you know how well it works on *your* repositories.
 
 A gold set is a tab-separated file with one task per line: an id, the sentence an agent would write, and where the
 right answer lives (`repo:path-prefix`, several separated by `|`). A line with an empty third column is a prompt
-that should find nothing.
+that should find nothing. A task counts as a miss when its answer is not in the index. The first two examples below are
+scripts, so they need `tool` in [`index_found`](../configure/#what-the-index-takes).
 
 ```text
 r01	check whether a host needs a reboot after updates	infra:tools/reboot-check/
