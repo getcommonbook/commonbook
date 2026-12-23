@@ -882,9 +882,9 @@ def test_the_page_signs_out_only_on_the_not_an_administrator_answer():
     page = srv.admin_page_html()
     assert f'var NOT_ADMIN = "{srv.NOT_ADMIN_TOKEN}";' in page
     assert "if (status === 403 && body && body.error === NOT_ADMIN) {" in page
-    # 6 in admin_page (approve or reject, starting and following an AI review, the handled list, the review list, the session's end); 6 in accounts_page (every list through
-    # fetchInto, revoking and creating a token, a change to a person, the CSV download, the AI review)
-    assert page.count("handleAuth(result.status, result.body)") == 12 and "handleAuth(result.status)" not in page
+    # 7 in admin_page (approve or reject, starting and following an AI review, the preview, the handled list, the review list, the session's end); 6 in accounts_page (every
+    # list through fetchInto, revoking and creating a token, a change to a person, the CSV download, the AI review)
+    assert page.count("handleAuth(result.status, result.body)") == 13 and "handleAuth(result.status)" not in page
     assert "This account is not an administrator." not in page
 
 
@@ -928,6 +928,7 @@ def test_a_session_reaches_only_the_admin_api(gitea, idp):
         for path in ("/mcp", "/hint", "/skills/compare", "/signal", "/metrics/x"):
             assert client.post(path, json={}).status_code == 401, path  # no Origin: RouteGuard refuses one here
         assert client.get(srv.ADMIN_API).status_code == 200
+        assert client.get(f"{srv.ADMIN_API}/7/preview").status_code == 400  # let in, but it names no commit
     finally:
         client.__exit__(None, None, None)
 

@@ -155,6 +155,9 @@ main:focus{outline:none}
 .proposal .diff .same,.proposal .diff .gap{padding-inline-start:calc(var(--s2) + 3px)}
 .proposal .diff .gap{font-style:italic}
 .proposal ul{padding-inline-start:1.25rem}
+.proposal h5{font-size:var(--t-m);font-family:var(--sans);margin-block:var(--s4) var(--s2)}
+.proposal .preview li{margin-block-end:var(--s2);overflow-wrap:anywhere}
+.proposal .preview li .hint{margin:0}
 .handled{border-block-start:1px solid var(--line)}
 .handled>summary{cursor:pointer;padding-block:var(--s3)}
 .handled>summary h3{display:inline;font-size:var(--t-m);margin:0;overflow-wrap:anywhere}
@@ -729,6 +732,82 @@ dialog .actions{margin-block-start:var(--s5)}
     }
   }
 
+  // ----- what approving would put in the index: made by the indexer on the server, asked for one proposal at a time
+  // after the list is there, so the list never waits for it. It is information: the buttons do not depend on it. -----
+  var KINDS = { skill: "Skill", mcp: "MCP server", tool: "Tool", doc: "Document" };
+
+  function ownerText(entry) {
+    var owners = stringList(entry.owners).join(", ") || "unknown";
+    return entry.owner_source === "repo" ? owners + " (owner of the repository; CODEOWNERS names nobody)" : owners;
+  }
+
+  function similarItem(hit) {
+    var item = make("li", "");
+    var url = typeof hit.web_url === "string" && /^https?:\/\//i.test(hit.web_url) ? hit.web_url : "";
+    var name = make(url ? "a" : "strong", "", hit.name);
+    if (url) { name.href = url; name.rel = "nofollow noopener noreferrer"; }
+    item.appendChild(name);
+    if (hit.same_name === true) {
+      item.appendChild(document.createTextNode(" "));
+      item.appendChild(make("span", "chip sun", "Same name"));
+    }
+    item.appendChild(make("div", "hint", (KINDS[hit.kind] || String(hit.kind)) + " in " + String(hit.repo) + "/" + String(hit.path) +
+      " · owner: " + (stringList(hit.owners).join(", ") || "unknown") +
+      " · similarity: " + (typeof hit.sim === "number" ? hit.sim.toFixed(2) + " of 1" : "unknown")));
+    if (hit.summary) { item.appendChild(make("div", "", hit.summary)); }
+    return item;
+  }
+
+  function showPreview(box, preview) {
+    if (preview.problem) {
+      box.appendChild(make("p", "error", "The index cannot use this text as it is: " + String(preview.problem) + "."));
+    }
+    var entry = preview.entry;
+    if (!entry || typeof entry !== "object") {
+      box.appendChild(make("p", "none", "It would not be in the index."));
+      return;
+    }
+    var facts = make("dl", "facts");
+    [["Name", entry.name], ["Kind", KINDS[entry.kind] || entry.kind], ["Owner", ownerText(entry)],
+      ["Summary", entry.summary || "none"], ["Path", entry.path], ["Version", entry.version]].forEach(function (fact) {
+      if (!fact[1]) { return; }
+      facts.appendChild(make("dt", "", fact[0]));
+      facts.appendChild(make("dd", "", fact[1]));
+    });
+    box.appendChild(facts);
+    box.appendChild(make("h5", "", "Closest items in the index now"));
+    if (!Array.isArray(preview.similar)) {
+      box.appendChild(make("p", "none", "Not available now: the search did not answer."));
+    } else if (!preview.similar.length) {
+      box.appendChild(make("p", "none", "Nothing in the index is close to it."));
+    } else {
+      var list = make("ul", "");
+      preview.similar.forEach(function (hit) { if (hit && typeof hit === "object") { list.appendChild(similarItem(hit)); } });
+      box.appendChild(list);
+    }
+  }
+
+  // Fill the previews of `waiting` ({proposal, box}) one after another; a new load of the list ends it.
+  function loadPreviews(waiting, serial) {
+    var next = waiting.shift();
+    if (!next || serial !== loadSerial || !mode) { return; }
+    if (!next.box.isConnected) { loadPreviews(waiting, serial); return; }  // approved or rejected meanwhile
+    function done(preview, why) {
+      next.box.textContent = "";
+      next.box.removeAttribute("aria-busy");
+      if (preview) { showPreview(next.box, preview); } else {
+        next.box.appendChild(make("p", "none", "The preview is not available: " + why.replace(/\.$/, "") +
+          ". You can still approve or reject this proposal."));
+      }
+      loadPreviews(waiting, serial);
+    }
+    request("GET", API + "/" + encodeURIComponent(String(next.proposal.id)) + "/preview?sha=" +
+            encodeURIComponent(String(next.proposal.sha || ""))).then(function (result) {
+      if (serial !== loadSerial || handleAuth(result.status, result.body)) { return; }
+      if (result.status === 200 && result.body) { done(result.body, ""); } else { done(null, errorText(result.status, result.body)); }
+    }, function (err) { if (serial === loadSerial) { done(null, err.message); } });
+  }
+
   function renderFiles(card, proposal, name, isMcp) {
     var file = isMcp ? "MCP.md" : "SKILL.md";
     card.appendChild(make("h4", "", file));
@@ -784,6 +863,11 @@ dialog .actions{margin-block-start:var(--s5)}
     card.appendChild(summaryLine(proposal, isMcp));
     addList(card, "Automatic checks", stringList(proposal.checks), "No findings", "h4");
     card.appendChild(reviewBox(proposal, name, card));
+    card.appendChild(make("h4", "", "In the index after approval"));
+    var preview = make("div", "preview");
+    preview.setAttribute("aria-busy", "true");
+    preview.appendChild(make("p", "hint", "Loading the preview..."));
+    card.appendChild(preview);
 
     if (proposal.update) { renderUpdate(card, proposal, name); } else { renderFiles(card, proposal, name, isMcp); }
 
@@ -1071,10 +1155,15 @@ dialog .actions{margin-block-start:var(--s5)}
         el.listError.hidden = false;
         return;
       }
+      var waiting = [];
       result.body.proposals.filter(validProposal).forEach(function (proposal) {
-        el.proposals.appendChild(renderProposal(proposal));
+        var card = renderProposal(proposal);
+        el.proposals.appendChild(card);
+        var box = card.querySelector(".preview");
+        if (box) { waiting.push({ proposal: proposal, box: box }); }
       });
       updateEmpty();
+      loadPreviews(waiting, serial);
     }, function (err) {
       if (serial !== loadSerial) { return; }
       loaded();

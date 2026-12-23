@@ -177,7 +177,7 @@ describe("proposals", () => {
     await settle();
     const card = d.querySelector("article.proposal")!;
     expect(card.querySelector("h3")!.textContent).toBe("disk-report");
-    expect([...card.querySelectorAll("h4")].map((h) => h.textContent)).toEqual(["Automatic checks", "AI review", "SKILL.md"]);
+    expect([...card.querySelectorAll("h4")].map((h) => h.textContent)).toEqual(["Automatic checks", "AI review", "In the index after approval", "SKILL.md"]);
     const time = card.querySelector("time")!;
     expect(time.textContent).toBe("18 Dec 2026, 10:00 UTC");
     expect(time.getAttribute("datetime")).toBe("2026-12-18T10:00:00.000Z");
@@ -189,7 +189,7 @@ describe("proposals", () => {
     await settle();
     const card = d.querySelector("article.proposal")!;
     expect([...card.querySelectorAll("h4")].map((h) => h.textContent)).toEqual(
-      ["Automatic checks", "AI review", "SKILL.md", "reference.md", "scripts/run.sh"]);
+      ["Automatic checks", "AI review", "In the index after approval", "SKILL.md", "reference.md", "scripts/run.sh"]);
     const shown = [...card.querySelectorAll("details.file")] as HTMLDetailsElement[];
     expect(shown.map((x) => x.open)).toEqual([true, true]);
     expect(shown.map((x) => x.querySelector("pre")!.textContent)).toEqual(files.map((f) => f.text));
@@ -198,6 +198,66 @@ describe("proposals", () => {
     // The buttons come after every file.
     const approve = card.querySelector(".actions button")!;
     expect(shown[1].compareDocumentPosition(approve) & 4).toBe(4);
+  });
+
+  const PREVIEW = "GET /admin/api/proposals/7/preview?sha=" + SHA;
+  const ENTRY = { kind: "skill", name: "disk-report", summary: "<img src=x onerror=alert(1)>", path: "skills/disk-report",
+    version: null, owners: ["@ops"], owner_source: "codeowners" };
+  const previewed = async (body: unknown) => {
+    const { d } = page(adminRoutes({ [PREVIEW]: () => ({ status: 200, body }) }), "t");
+    await settle();
+    return d.querySelector("article.proposal .preview") as HTMLElement;
+  };
+
+  test("the preview shows the entry and the closest items as text, and links only to http addresses", async () => {
+    const similar = [
+      { kind: "tool", name: "disk-report", repo: "git.example/acme/tools", path: "bin/disk-report", web_url: "javascript:alert(1)",
+        summary: "<b>bold</b>", owners: [], sim: null, same_name: true },
+      { kind: "skill", name: "usage", repo: "git.example/acme/tools", path: "skills/usage", web_url: "https://git.example/usage",
+        summary: "", owners: ["@ops", "@ada"], sim: 0.816, same_name: false }];
+    const box = await previewed({ entry: ENTRY, problem: null, similar });
+    expect([...box.querySelectorAll("dl > *")].map((x) => x.textContent)).toEqual(["Name", "disk-report", "Kind", "Skill",
+      "Owner", "@ops", "Summary", ENTRY.summary, "Path", "skills/disk-report"]);
+    expect([...box.querySelectorAll("li")].map((x) => x.textContent)).toEqual([
+      "disk-report Same nameTool in git.example/acme/tools/bin/disk-report · owner: unknown · similarity: unknown<b>bold</b>",
+      "usageSkill in git.example/acme/tools/skills/usage · owner: @ops, @ada · similarity: 0.82 of 1"]);
+    expect([...box.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["https://git.example/usage"]);
+    expect(box.querySelector("img, b")).toBeNull();
+    expect(box.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  test("the preview says when the index cannot use the text, when nothing is close and when the search is down", async () => {
+    const bad = await previewed({ entry: null, problem: "MCP.md needs a name", similar: null });
+    expect(bad.textContent).toBe("The index cannot use this text as it is: MCP.md needs a name.It would not be in the index.");
+    const none = await previewed({ entry: { ...ENTRY, owner_source: "repo" }, problem: null, similar: [] });
+    expect(none.textContent).toContain("@ops (owner of the repository; CODEOWNERS names nobody)");
+    expect(none.textContent).toContain("Nothing in the index is close to it.");
+    const down = await previewed({ entry: ENTRY, problem: null, similar: null });
+    expect(down.textContent).toContain("Not available now: the search did not answer.");
+  });
+
+  test("the list and its buttons do not wait for a preview, previews come one at a time, and a failed one says so", async () => {
+    let answer: (a: Answer) => void = () => {};
+    const { d, $, calls } = page(adminRoutes({
+      "GET /admin/api/proposals": () => ({ status: 200, body: { proposals: [7, 8, 9].map((id) => ({ ...PROPOSAL, id })) } }),
+      [PREVIEW]: () => new Promise<Answer>((done) => { answer = done; }),
+      "POST /admin/api/proposals/8/approve": () => ({ status: 200, body: { ok: true } }) }), "t");
+    await settle();
+    const asked = () => calls.filter((c) => c.path.includes("/preview")).map((c) => c.path.split("/")[4]);
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(cards.map((c) => c.querySelector(".preview")!.textContent)).toEqual(Array(3).fill("Loading the preview..."));
+    expect(asked()).toEqual(["7"]);
+    (cards[1].querySelector(".actions button") as HTMLElement).click();
+    ([...d.querySelectorAll("dialog button")].find((b) => b.textContent === "Yes, approve") as HTMLElement).click();
+    await settle();
+    expect(d.querySelectorAll("article.proposal").length).toBe(2);
+    answer({ status: 503, body: { error: "too slow" } });
+    await settle();
+    expect(asked()).toEqual(["7", "9"]);  // 8 is approved
+    expect(cards[0].querySelector(".preview")!.textContent).toBe(
+      "The preview is not available: too slow. You can still approve or reject this proposal.");
+    expect(cards[2].querySelector(".preview")!.textContent).toContain("The preview is not available");
+    expect($("#signin-view").hidden).toBe(true);
   });
 
   const NEW = "---\nname: disk-report\n---\nReports disk use per folder.";
