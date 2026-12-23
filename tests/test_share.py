@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -18,8 +19,10 @@ import pytest
 from mcp import Client
 from starlette.testclient import TestClient
 
+from commonbook.indexer.run import index_repo
 from commonbook.mcp import server as srv
 from commonbook.sources import share
+from commonbook.sources.forges import Repo
 
 TOKEN = "share-token-0123456789abcdef"
 SKILL = """---
@@ -2348,3 +2351,170 @@ async def test_a_skill_installed_from_get_skill_is_the_same_until_a_side_changes
     _put(gitea, "main", "skills/water-garden/empty.txt", b"no longer")
     _put(gitea, "main", "skills/water-garden/new.md", b"new")
     assert "  - Water Garden: other text: empty.txt; only in the shared version: new.md" in run("user")
+
+
+# ---------- the preview of what approving would put in the index ----------
+def _hit(name, sim, path="", repo="git.example/acme/tools", kind="skill", **more):
+    return {"repo": repo, "kind": kind, "path": path or f"skills/{name}", "name": name, "summary": f"About {name}.",
+            "owners": ["@tools"], "owner_source": "codeowners", "version": None, "last_commit": None, "score": 0.1,
+            "web_url": f"https://git.example/{name}", "sim": sim, **more}
+
+
+class SearchStore:
+    """Only what a preview may use. It ranks like Store.search: what passes the floor or has one of the names first.
+    Any other call, such as one that writes the search log, is an AttributeError."""
+
+    def __init__(self, *hits):
+        self.hits, self.asked = list(hits), []
+
+    def search(self, q, k=5, kinds=None, min_sim=0.0, names=(), aside=()):
+        self.asked.append(q)
+        return sorted(self.hits, key=lambda h: (h["sim"] < min_sim and h["name"].strip().lower() not in names, -h["sim"]))[:k]
+
+
+def _preview_client(gitea, get_store):
+    tokens = srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}, bob:{srv.hash_token(BOB)}")
+    server = srv.build_server(get_store, share_target=gitea.target, admins=frozenset({"alice"}), reviewer=None, min_sim=0.4)
+    return TestClient(srv.http_app(server, "0.0.0.0", tokens))
+
+
+def _preview(client, number=7, token=ALICE, sha=None):
+    return client.get(f"{srv.ADMIN_API}/{number}/preview", headers=_as(token), params={"sha": sha or f"{number:040x}"})
+
+
+def _index_after_approval(gitea, folder, number):
+    """The rows of the shared repository once the proposal is approved, by the indexer's own run on a clone."""
+    _approve(gitea, number)
+    for path, (content, _) in gitea._files_of("main").items():
+        (folder / "origin" / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "origin" / path).write_bytes(base64.b64decode(content))
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                 ["-c", "user.email=t@example.org", "-c", "user.name=t", "commit", "-qm", "init"]):
+        subprocess.run(["git", *args], cwd=folder / "origin", check=True, capture_output=True)
+    repo = Repo("gitea", "acme/skills", f"file://{folder / 'origin'}", "main", "https://git.example/acme/skills")
+    return index_repo(repo, folder / "cache")[0]
+
+
+@pytest.mark.parametrize("kind", ["skill", "mcp", "update"])
+@pytest.mark.parametrize("rule", ["skills/water-garden/.* @garden\nmcps/.* @mcp-team\n", None])
+def test_a_preview_is_what_the_index_holds_after_approval(gitea, tmp_path, kind, rule):
+    if rule:
+        _put(gitea, "main", "docs/CODEOWNERS", rule.encode())
+    if kind == "mcp":
+        share.propose(gitea.target, MCP, "mcp")
+    elif kind == "skill":
+        share.propose(gitea.target, SKILL, files={"README.md": "# Zones\n", "scripts/run.sh": "#!/bin/sh\necho hi\n"})
+    else:
+        share.propose(gitea.target, SKILL)
+        _approve(gitea, 7)
+        share.propose(gitea.target, SKILL.replace("Use when", "Version 2, use when"), update=_version(gitea))
+    number = 8 if kind == "update" else 7
+    main_before = gitea._files_of("main")
+    with _preview_client(gitea, SearchStore) as client:
+        r = _preview(client, number)
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.text
+    assert gitea._files_of("main") == main_before and gitea.pulls[number]["state"] == "open"
+    shown = r.json()
+    assert shown["problem"] is None and shown["similar"] == []
+    rows = _index_after_approval(gitea, tmp_path, number)
+    assert [{k: x[k] for k in shown["entry"]} for x in rows] == [shown["entry"]]
+    team = "@mcp-team" if kind == "mcp" else "@garden"
+    assert (shown["entry"]["owners"], shown["entry"]["owner_source"]) == (([team], "codeowners") if rule else (["acme"], "repo"))
+    if kind == "update":
+        assert shown["entry"]["summary"].startswith("Version 2")
+
+
+def test_a_preview_says_why_the_index_cannot_use_a_text(gitea):
+    share.propose(gitea.target, SKILL)
+    share.propose(gitea.target, MCP, "mcp")
+    _put(gitea, gitea.pulls[7]["head"]["ref"], "skills/water-garden/SKILL.md", b"---\nname: a: b\n---\nJust text.\n")
+    _put(gitea, gitea.pulls[8]["head"]["ref"], "mcps/ticket-search/MCP.md", b"---\nname: Only A Name\n---\nText.\n")
+    with _preview_client(gitea, SearchStore) as client:
+        skill, mcp = _preview(client, 7).json(), _preview(client, 8).json()
+    assert "not YAML the index can read" in skill["problem"]
+    assert (skill["entry"]["name"], skill["entry"]["path"]) == ("water-garden", "skills/water-garden")  # the indexer's fallback
+    assert "needs a description" in mcp["problem"] and mcp["entry"] is None and mcp["similar"] is None
+
+
+def test_a_preview_lists_the_closest_items_with_the_same_name_first(gitea):
+    share.propose(gitea.target, SKILL)
+    _approve(gitea, 7)
+    share.propose(gitea.target, SKILL.replace("Run", "Now run"), update=_version(gitea))
+    share.propose(gitea.target, SKILL.replace("Water Garden", "Soil Report"))
+    itself = _hit("Water Garden", 1.0, "skills/water-garden", "forge.internal.example/Acme/Skills")
+    store = SearchStore(
+        itself, *[_hit(f"garden-{i}", 0.9 - i / 100) for i in range(6)], _hit("far-away", 0.39),
+        _hit("water garden ", 0.2, "tools/water", kind="tool", summary="Evil\u202e <img src=x>", web_url="javascript:alert(1)"))
+    with _preview_client(gitea, lambda: store) as client:
+        update, new = _preview(client, 8).json()["similar"], _preview(client, 9).json()["similar"]
+    # Not the version it replaces; the same name although it is far below the floor; no more than PREVIEW_K.
+    assert [(s["name"], s["same_name"], s["sim"]) for s in update] == [
+        ("water garden", True, 0.2), ("garden-0", False, 0.9), ("garden-1", False, 0.89), ("garden-2", False, 0.88),
+        ("garden-3", False, 0.87)]
+    assert update[0] == {"kind": "tool", "name": "water garden", "repo": "git.example/acme/tools", "path": "tools/water",
+                         "web_url": None, "summary": "Evil <img src=x>", "owners": ["@tools"], "sim": 0.2, "same_name": True}
+    assert [s["name"] for s in new][:2] == ["Water Garden", "garden-0"] and not any(s["same_name"] for s in new)
+    assert store.asked[0] == "Water Garden: Use when the user asks to water the garden or check the soil sensors."
+    store.hits = [_hit("far-away", 0.39)]
+    with _preview_client(gitea, lambda: store) as client:
+        assert _preview(client, 9).json()["similar"] == []  # the floor of find_existing
+
+
+def test_a_preview_is_for_administrators_and_the_commit_they_were_shown(gitea):
+    share.propose(gitea.target, SKILL)
+    with _preview_client(gitea, SearchStore) as client:
+        assert client.get(f"{srv.ADMIN_API}/7/preview").status_code == 401
+        assert _preview(client, token=BOB).json() == {"error": srv.NOT_ADMIN_TOKEN}
+        asked = len(gitea.calls)
+        assert _preview(client, sha="x").status_code == 400 and len(gitea.calls) == asked
+        assert _preview(client, sha="a" * 40).status_code == 409
+        assert _preview(client, number=99).status_code == 404
+        share.reject(gitea.target, 7)
+        assert _preview(client).status_code == 404
+
+
+def test_without_the_index_or_the_forge_a_preview_says_so_and_the_rest_works(gitea, caplog):
+    share.propose(gitea.target, SKILL)
+
+    class Down(SearchStore):
+        def search(self, *args, **kwargs):
+            raise RuntimeError("could not search for: Water Garden")
+
+    def closed():
+        raise srv.ToolError(srv.UNAVAILABLE)
+
+    for get_store in (Down, closed):
+        with _preview_client(gitea, get_store) as client:
+            shown = _preview(client).json()
+        assert shown["similar"] is None and shown["entry"]["name"] == "Water Garden"
+    assert "no similar items" in caplog.text and "Water Garden" not in caplog.text
+    gitea.status = 500
+    with _preview_client(gitea, SearchStore) as client:
+        r = _preview(client)
+        assert r.status_code == 502 and TOKEN not in r.text
+        gitea.status = None
+        assert client.post(f"{srv.ADMIN_API}/7/approve", headers=_as(ALICE), json={"sha": f"{7:040x}"}).json() == {"ok": True}
+
+
+def test_a_preview_that_hangs_holds_up_nothing_and_no_second_one_starts(gitea, monkeypatch):
+    share.propose(gitea.target, SKILL)
+    monkeypatch.setattr(srv, "PREVIEW_SECONDS", 1.0)
+    go, started = threading.Event(), []
+
+    class Hangs(SearchStore):
+        def search(self, *args, **kwargs):
+            started.append(1)
+            go.wait(20)
+            return []
+
+    try:
+        with _preview_client(gitea, Hangs) as client:
+            before = time.monotonic()
+            assert _preview(client).json()["similar"] is None
+            assert time.monotonic() - before < 5
+            assert _preview(client).status_code == 503 and len(started) == 1  # the first one still hangs
+            assert len(client.get(srv.ADMIN_API, headers=_as(ALICE)).json()["proposals"]) == 1
+            go.set()
+            assert _wait_for(lambda: _preview(client).json().get("similar") == [])
+    finally:
+        go.set()

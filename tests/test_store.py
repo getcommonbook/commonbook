@@ -667,3 +667,22 @@ def test_who_handled_a_proposal(store):
         c.execute("DELETE FROM people WHERE subject = 'u-9'")
     assert store.proposal_handlers([9]) == {(9, "old-tool"): "a removed person"}
     store.ensure_account_tables()  # once more on tables that have the column
+
+
+def test_the_preview_of_a_proposal_finds_the_same_name_however_far_and_writes_nothing(store):
+    from commonbook.search import results
+
+    summary = "Extract line items and totals from PDF invoices."
+    store.replace_repo("git.example/acme/tools", "a" * 40, [
+        _row("skill", "skills/pdf-invoices", "pdf-invoices", summary),
+        _row("skill", "skills/pdf-totals", "Pdf Totals", "Read the totals from PDF invoices."),
+        _row("doc", "docs/holidays.md", " PDF-Invoices", "Holiday planning for the sales team.")])
+
+    def found(own):
+        return [(g["path"], g["same_name"]) for g in results.find_similar(store, "pdf-invoices", summary, 5, 0.4, own)]
+
+    assert sorted(found(lambda hit: False)[:2]) == [("docs/holidays.md", True), ("skills/pdf-invoices", True)]
+    assert found(lambda hit: hit["path"] == "skills/pdf-invoices") == [("docs/holidays.md", True), ("skills/pdf-totals", False)]
+    with store.pool.connection() as c:
+        assert c.execute("SELECT count(*) FROM searches").fetchone() == (0,)
+        assert c.execute("SELECT count(*) FROM artifacts").fetchone() == (3,)
