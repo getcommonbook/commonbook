@@ -11,6 +11,8 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   with an identity provider, and the portal.
 - v0.3.0: new versions of shared skills, fuller search results with a date per item, more accurate reuse numbers, and
   a sync that carries on when one git source is down.
+- v0.4.0: fewer hints on prompts that ask for no new work, and a scan that says when a local skill differs from the
+  shared version.
 
 ## Not built
 

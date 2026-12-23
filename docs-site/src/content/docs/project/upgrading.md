@@ -2,7 +2,12 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
-## From 0.3.0 to the next release
+## From 0.3.0 to 0.4.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.3.0.dump`.
+2. Check out the tag `v0.4.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Install the hook again on every machine that has it, as described below.
 
 ### Fewer hints
 

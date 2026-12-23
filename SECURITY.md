@@ -28,7 +28,7 @@ Only the latest release receives fixes.
 
 Vulnerabilities in Commonbook itself. Issues in third-party dependencies are best reported upstream. There is no bug bounty.
 
-## Known limitations in v0.3
+## Known limitations in v0.4
 
 - **Static bearer tokens, no rate limiting.** Use long random tokens (`openssl rand -hex 32`); the server refuses
   shorter ones. Put the MCP server behind a reverse proxy with TLS and, if it is reachable beyond one host, a firewall
