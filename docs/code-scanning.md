@@ -101,3 +101,16 @@ check it. We ran CodeQL with `security-extended` on the two rendered pages on 23
 We leave two options off. The `security-extended` suite found nothing extra in the Python code. The threat model `local`
 also distrusts settings and files of the user who runs the program. It gave about sixty more alerts, mostly on paths that
 this user sets.
+
+## Alert 6 (24 December 2026)
+
+| Alert | Rule | Where | Closed as |
+|---|---|---|---|
+| 6 | `py/overly-large-range` | `_CONTROL` in `src/commonbook/db/store.py` | false positive |
+
+This is alert 4 under a new number. Version 0.7.0 added two lines directly below the pattern and did not change the pattern
+itself. The scan of that version closed alert 4 as fixed and opened alert 6 on the same line. We think GitHub recognises an
+alert by the lines around it.
+
+**What we tested.** We ran the test of alert 4 again on the pattern in version 0.7.0, on every Unicode code point. It matches
+the 31 control characters it is meant for and nothing else. The reason under alert 4 still holds.
