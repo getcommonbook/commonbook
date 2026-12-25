@@ -88,7 +88,7 @@ def prune(config: Path) -> dict:
         finally:
             store.close()
     except Exception as e:
-        db = {"searches_pruned": None, "signals_pruned": None,
+        db = {"searches_pruned": None, "signals_pruned": None, "counts_pruned": None,
               "failed": [f"search log retention: {type(e).__name__}: {str(e)[:300]}"]}
     return {**db, "failed": [_redact(str(f), config) for f in db["failed"]]}
 

@@ -29,7 +29,7 @@ def store():
         c.execute("DROP TABLE IF EXISTS guideline_confirmations, review_settings, admin_audit, env_token_usage, agent_hooks, "
                   "agent_tokens, "
                   "person_roles, people CASCADE")
-        c.execute("DROP TABLE IF EXISTS artifact_seen, hint_signal_totals, hint_signals, search_held_totals, search_totals, searches, events, "
+        c.execute("DROP TABLE IF EXISTS artifact_seen, item_counts, item_totals, hint_signal_totals, hint_signals, search_held_totals, search_totals, searches, events, "
                   "artifact_terms, "
                   "artifacts, repos, cb_meta CASCADE")
     s.ensure()
@@ -48,7 +48,7 @@ def test_sync_search_and_incremental(store, tmp_path):
     (tmp_path / "x.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
     assert store.sync(tmp_path) == {"loaded": 1, "unchanged": 0, "dropped": 0, "artifacts": 4, "failed": [], "stale": [],
-                                  "searches_pruned": 0, "signals_pruned": 0}
+                                  "searches_pruned": 0, "signals_pruned": 0, "counts_pruned": 0}
     assert store.sync(tmp_path)["unchanged"] == 1
 
     hits = store.search("parse a pdf invoice", k=2)
@@ -313,6 +313,52 @@ def test_hint_signals_are_idempotent_and_used_implies_shown(store):
     # skills/pdf was shown to alice and to bob (implied by bob's use): more often shown, so listed first at equal use
     assert [(r["path"], r["used"], r["shown"]) for r in report["top_used"]] == [("skills/pdf", 1, 2),
                                                                                ("scripts/backup.sh", 1, 1)]
+
+
+def test_fetches_are_counted_per_day_agent_and_item(store):
+    for agent in ("alice", "alice", "bob\x00", None):
+        store.record_item("fetched", "skill", "pdf-invoices", agent)
+    store.record_item("fetched", "mcp", "jira", "alice")
+    with store.pool.connection() as c:
+        rows = c.execute("SELECT agent, kind, name, n FROM item_counts ORDER BY 1, 2").fetchall()
+        assert rows == [("", "skill", "pdf-invoices", 1), ("alice", "mcp", "jira", 1), ("alice", "skill", "pdf-invoices", 2),
+                        ("bob", "skill", "pdf-invoices", 1)]
+        c.execute("UPDATE item_counts SET day = day - 7 WHERE agent = 'bob'")
+    store.record_item("fetched", "skill", "pdf-invoices", "bob")
+    assert sorted(store.usage()["items"]) == [
+        ("", "fetched", "skill", 1), ("alice", "fetched", "mcp", 1), ("alice", "fetched", "skill", 2), ("bob", "fetched", "skill", 2)]
+    assert store.hint_report(7)["fetched"] == [{"kind": "skill", "name": "pdf-invoices", "fetches": 4, "agents": 3},
+                                               {"kind": "mcp", "name": "jira", "fetches": 1, "agents": 1}]
+    assert store.hint_report(8, 1)["fetched"] == [{"kind": "skill", "name": "pdf-invoices", "fetches": 5, "agents": 3}]
+
+
+def test_starts_are_counted_apart_from_fetches(store):
+    store.record_item("fetched", "skill", "pdf-invoices", "alice")
+    for _ in range(2):
+        store.record_item("started", "skill", "pdf-invoices", "alice")
+    report = store.hint_report(7)
+    assert report["fetched"] == [{"kind": "skill", "name": "pdf-invoices", "fetches": 1, "agents": 1}]
+    assert report["started"] == [{"kind": "skill", "name": "pdf-invoices", "starts": 2, "agents": 1}]
+    with store.pool.connection() as c:
+        c.execute("UPDATE item_counts SET day = day - 31")
+    assert store.prune_counts(30) == 3 and store.hint_report(7)["started"] == []
+    assert sorted(store.usage()["items"]) == [("alice", "fetched", "skill", 1), ("alice", "started", "skill", 2)]
+    assert store.skills_at("skills/none") == []
+
+
+def test_fetch_retention_keeps_the_totals_and_not_the_items(store):
+    for _ in range(3):
+        store.record_item("fetched", "skill", "pdf-invoices", "alice")
+    with store.pool.connection() as c:
+        c.execute("UPDATE item_counts SET day = day - 31")
+    store.record_item("fetched", "skill", "pdf-invoices", "alice")
+    assert store.prune_counts(0) == 0 and store.prune_counts(31) == 0
+    assert store.prune_counts(30) == 3 and store.prune_counts(30) == 0
+    assert store.usage()["items"] == [("alice", "fetched", "skill", 4)]
+    with store.pool.connection() as c:
+        assert c.execute("SELECT agent, kind, n FROM item_counts").fetchall() == [("alice", "skill", 1)]
+        c.execute("UPDATE item_counts SET day = day - 31")
+    assert store.prune_counts(30) == 1 and store.usage()["items"] == [("alice", "fetched", "skill", 4)]
 
 
 def test_hint_signal_retention_keeps_usage_counts(store, tmp_path, monkeypatch):

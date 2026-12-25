@@ -266,6 +266,27 @@ def _create_signal_tables(c: _Schema) -> None:
         PRIMARY KEY (agent, event))""")
 
 
+def _create_item_counts(c: _Schema) -> None:
+    """How often an agent fetched a shared item with get_skill or get_mcp ('fetched'), or started an installed copy of
+    one ('started', from the hook): one row per day (UTC), agent ('' for none), event, kind and name. Both count only
+    what is shared, so the names are those of shared items."""
+    c.execute("""CREATE TABLE IF NOT EXISTS item_counts (
+        day   date NOT NULL,
+        agent text NOT NULL,
+        event text NOT NULL CHECK (event IN ('fetched', 'started')),
+        kind  text NOT NULL,
+        name  text NOT NULL,
+        n     bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, agent, event, kind, name))""")
+    # Counts deleted by the retention, per agent, event and kind, so /metrics counts never go down.
+    c.execute("""CREATE TABLE IF NOT EXISTS item_totals (
+        agent  text NOT NULL,
+        event  text NOT NULL,
+        kind   text NOT NULL,
+        pruned bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent, event, kind))""")
+
+
 def _create_held(c: _Schema) -> None:
     """After the searches table. Why the hint gate held something back (results.hold_reason, results.find_hint), NULL
     when it did not; and the ones deleted by the retention, per agent ('' for none), for /metrics."""
@@ -554,6 +575,7 @@ class Store:
                 artifacts int NOT NULL,
                 report    jsonb NOT NULL)""")
             _create_signal_tables(s)
+            _create_item_counts(s)
             _create_account_tables(s)
             _create_portal_tables(s)
 
@@ -566,12 +588,13 @@ class Store:
             _create_portal_tables(s)
 
     def ensure_signal_tables(self):
-        """Only the reuse-signal tables, and what the hint gate adds to the search log when that is there. The MCP server
-        calls this when it opens the store, so /hint, /signal and /metrics work right after an upgrade, before the sync
-        job's next cycle runs ensure()."""
+        """Only the reuse-signal tables, the fetch counts, and what the hint gate adds to the search log when that is
+        there. The MCP server calls this when it opens the store, so /hint, /signal and /metrics work right after an
+        upgrade, before the sync job's next cycle runs ensure()."""
         with self.pool.connection() as c:
             s = _Schema(c)
             _create_signal_tables(s)
+            _create_item_counts(s)
             if s.has_table("searches"):
                 _create_held(s)
 
@@ -1020,14 +1043,15 @@ class Store:
         return {**stats, **pruned}
 
     def prune(self) -> dict:
-        """Delete the searches and reuse signals that are past their retention: how many of each, None for one that
+        """Delete the searches, reuse signals and item counts that are past their retention: how many of each, None for one that
         failed, and why in `failed`. Never raises: this is housekeeping, no reason to fail a load. The sync also calls
         this after a cycle that failed, when the tables may not be there yet: then there is nothing to delete."""
         from psycopg.errors import UndefinedTable
 
         out: dict = {"failed": []}
         for key, what, run in (("searches_pruned", "search log", self.prune_searches),
-                               ("signals_pruned", "signal", self.prune_hint_signals)):
+                               ("signals_pruned", "signal", self.prune_hint_signals),
+                               ("counts_pruned", "count", self.prune_counts)):
             try:
                 out[key] = run()
             except UndefinedTable:
@@ -1080,6 +1104,27 @@ class Store:
                           (agent, event, int(n)))
         return sum(int(n) for _, _, n in rows)
 
+    def prune_counts(self, days: int | None = None) -> int:
+        """Delete item counts older than `days` (default: retention_days(), the same as the search log; 0 deletes
+        nothing); returns how many fetches and starts. They are first added to item_totals, without the item and the
+        day."""
+        days = retention_days() if days is None else days
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise ValueError(f"days must be 0 or a positive whole number, not {days!r}")
+        if days == 0:
+            return 0
+        with self.pool.connection() as c, c.transaction():
+            rows = c.execute(
+                """WITH gone AS (DELETE FROM item_counts WHERE day < (now() AT TIME ZONE 'UTC')::date - %s::int
+                                 RETURNING agent, event, kind, n)
+                   SELECT agent, event, kind, sum(n) FROM gone GROUP BY 1, 2, 3""", (days,)).fetchall()
+            for agent, event, kind, n in rows:
+                c.execute("""INSERT INTO item_totals (agent, event, kind, pruned) VALUES (%s, %s, %s, %s)
+                             ON CONFLICT (agent, event, kind)
+                             DO UPDATE SET pruned = item_totals.pruned + EXCLUDED.pruned""",
+                          (agent, event, kind, int(n)))
+        return sum(int(row[3]) for row in rows)
+
     # ---------- outcomes ----------
     def record_event(self, intent: str, outcome: str, repo: str | None = None, kind: str | None = None,
                      path: str | None = None, reason: str | None = None, agent: str | None = None) -> int:
@@ -1114,6 +1159,22 @@ class Store:
                 (agent, intent, int(k), kinds, json.dumps(top), int(ms), *([held] if held else []))).fetchone()
         return int(row[0])
 
+    def record_item(self, event: str, kind: str, name: str, agent: str | None = None) -> None:
+        """Count one fetch ("fetched") or start ("started") of a shared item. `agent` is the caller identity from the
+        transport, never from the request. The caller has checked that the item is a shared one."""
+        agent = _CONTROL.sub("", agent or "").strip()
+        with self.pool.connection() as c:
+            c.execute("""INSERT INTO item_counts (day, agent, event, kind, name, n)
+                         VALUES ((now() AT TIME ZONE 'UTC')::date, %s, %s, %s, %s, 1)
+                         ON CONFLICT (day, agent, event, kind, name) DO UPDATE SET n = item_counts.n + 1""",
+                      (agent, event, kind, name))
+
+    def skills_at(self, path: str) -> list[dict]:
+        """repo, path and name of the indexed skills at exactly this path, one per repository that has it."""
+        with self.pool.connection() as c:
+            rows = c.execute("SELECT repo, path, name FROM artifacts WHERE kind = 'skill' AND path = %s", (path,)).fetchall()
+        return [{"repo": r, "path": p, "name": n} for r, p, n in rows]
+
     def record_hint_signals(self, event: str, session: str, hits: list[dict], via: str | None = None,
                             agent: str | None = None) -> int:
         """Record one reuse signal from the hook; returns how many hits were new. Idempotent: a hit counts once per
@@ -1141,7 +1202,9 @@ class Store:
     def hint_report(self, days: int = 7, top: int = 10) -> dict:
         """Reuse over the last `days` days: hits shown and used per agent and in total, and the `top` most used
         artifacts with how often each was shown. `ratio` is used/shown, None when nothing was shown. `held`: on how
-        many prompts the hint gate held something back, per reason, as far back as the search log goes."""
+        many prompts the hint gate held something back, per reason, as far back as the search log goes. `fetched`: how
+        often agents fetched each shared item with get_skill or get_mcp, and how many agents did. `started`: the same for
+        starts of an installed copy of a shared skill."""
         for name, value in (("days", days), ("top", top)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive whole number, not {value!r}")
@@ -1159,6 +1222,11 @@ class Store:
             held = c.execute(
                 """SELECT held, count(*) FROM searches WHERE held IS NOT NULL
                    AND at >= now() - make_interval(days => %s::int) GROUP BY 1 ORDER BY 2 DESC, 1""", (days,)).fetchall()
+            fetched, started = (c.execute(
+                """SELECT kind, name, sum(n), count(DISTINCT agent) FROM item_counts
+                   WHERE event = %s AND day > (now() AT TIME ZONE 'UTC')::date - %s::int
+                   GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT %s""", (event, days, top)).fetchall()
+                for event in ("fetched", "started"))
         agents = [{"agent": a or "unknown", "shown": int(s), "used": int(u), "ratio": _ratio(int(u), int(s))}
                   for a, s, u in per_agent]
         shown, used = sum(a["shown"] for a in agents), sum(a["used"] for a in agents)
@@ -1166,7 +1234,9 @@ class Store:
                 "total": {"shown": shown, "used": used, "ratio": _ratio(used, shown)},
                 "top_used": [{"repo": r, "kind": k, "path": p, "used": int(u), "shown": int(s)}
                              for r, k, p, u, s in most_used],
-                "held": [{"reason": r, "prompts": int(n)} for r, n in held]}
+                "held": [{"reason": r, "prompts": int(n)} for r, n in held],
+                "fetched": [{"kind": k, "name": m, "fetches": int(n), "agents": int(a)} for k, m, n, a in fetched],
+                "started": [{"kind": k, "name": m, "starts": int(n), "agents": int(a)} for k, m, n, a in started]}
 
     def record_eval(self, report: dict) -> int:
         """Store one eval run with the number of artifacts it ran against."""
@@ -1188,9 +1258,9 @@ class Store:
 
     def usage(self) -> dict:
         """Totals for /metrics: artifacts per kind, searches per agent (hook calls end in ':hook'), outcomes per
-        agent, reuse signals per agent and event, and prompts of which the hint gate held something back per agent and
-        reason. Searches and signals removed by the retention still count (search_totals, hint_signal_totals,
-        search_held_totals), so the counts only grow."""
+        agent, reuse signals per agent and event, fetches and starts per agent, event and kind, and prompts of which the
+        hint gate held something back per agent and reason. What the retention removed still counts (search_totals,
+        hint_signal_totals, search_held_totals, item_totals), so the counts only grow."""
         with self.pool.connection() as c:
             kinds = c.execute("SELECT kind, count(*) FROM artifacts GROUP BY kind").fetchall()
             searches = c.execute(
@@ -1207,11 +1277,17 @@ class Store:
                        SELECT coalesce(agent, '') AS agent, held AS reason, count(*) AS n FROM searches
                        WHERE held IS NOT NULL GROUP BY 1, 2
                        UNION ALL SELECT agent, reason, pruned FROM search_held_totals) u GROUP BY agent, reason""").fetchall()
+            items = c.execute(
+                """SELECT agent, event, kind, sum(n) FROM (
+                       SELECT agent, event, kind, n FROM item_counts
+                       UNION ALL SELECT agent, event, kind, pruned FROM item_totals) u
+                   GROUP BY agent, event, kind""").fetchall()
         return {"artifacts": {k: int(n) for k, n in kinds},
                 "searches": {a: int(n) for a, n in searches},
                 "outcomes": [(a, o, int(n)) for a, o, n in events],
                 "hint_signals": [(a, e, int(n)) for a, e, n in signals],
-                "held": [(a, r, int(n)) for a, r, n in held]}
+                "held": [(a, r, int(n)) for a, r, n in held],
+                "items": [(a, e, k, int(n)) for a, e, k, n in items]}
 
     def outcome_stats(self, days: int = 28) -> dict[str, int]:
         """Events per outcome over the last `days` days; every outcome is present, zero when absent."""

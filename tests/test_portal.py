@@ -825,11 +825,14 @@ def test_the_starter_texts_say_what_the_hook_sends_as_the_code_does_it(monkeypat
     assert hint_url.endswith("/hint") and set(prompt) == {"intent", "k", "min_sim", "hook"}
     assert signal_url.endswith("/signal") and set(signal) == {"event", "session", "via", "hits"} == srv.SIGNAL_KEYS
     assert set(signal["hits"][0]) == {"repo", "kind", "path", "seconds"}
+    monkeypatch.setattr(hook, "shared_copy", lambda name: "water-garden")
+    hook.report_start("mine")
+    assert sent[2:] == [(signal_url, {"event": "started", "skill": "water-garden"})]
     (batch,) = scan.build_requests([{"name": "n", "description": "d", "folder": "f", "path": "/home/me/f"}])
     assert set(batch["skills"][0]) == {"name", "description", "folder"} == srv.SKILL_KEYS
     # These are the only places that send: /hint and /signal in the hook, /skills/compare in the scan.
     calls = [len(re.findall(r"(?<!def )_post_json\(", Path(m.__file__).read_text())) for m in (hook, scan)]
-    assert calls == [2, 1]
+    assert calls == [3, 1]
     assert hook.SCAN_DAYS == 7  # the texts say "about once a week"
     assert hook.TASK_MIN_WORDS == 4  # the texts say "four words or more"
     faq = " ".join((STARTER / "faq/what-does-the-portal-store.md").read_text().split())
@@ -840,6 +843,8 @@ def test_the_starter_texts_say_what_the_hook_sends_as_the_code_does_it(monkeypat
         assert "without fenced code blocks" in text and "secrets are not filtered out" in text
         assert "which suggested items it showed you and which of them your assistant used (how soon, and with what kind of tool)" in text
         assert f"with a code for the session but no text; that is kept for {RETENTION_DEFAULT} days too" in text
+        assert ("also reports when you or your assistant start an installed copy of a shared skill, with only the name of that "
+                f"skill, and Commonbook counts that per day for {RETENTION_DEFAULT} days") in text
         assert "About once a week" in text and "sends their names, folder names and descriptions, which are not stored" in text
     assert "latest version of the hook" in faq
 

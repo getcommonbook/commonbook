@@ -95,7 +95,7 @@ optional `report_outcome`, with a reason for `built`.
 ## What it does not do
 
 - It never blocks an agent. It gives advice at the right moment; the agent and you decide.
-- It does not rank people. It does keep a log of searches, reuse signals and any outcomes, per agent or team token,
+- It does not rank people. It does keep a log of searches, reuse signals, fetches, starts and any outcomes, per agent or team token,
   in your own Postgres (see [What is stored](../../guides/production/#what-is-stored)); there is no list of who built
   what twice. With the Claude Code hook on, the log includes the first 1000 characters of each task prompt: see
   [What leaves your machine](../../guides/claude-code/#what-leaves-your-machine).

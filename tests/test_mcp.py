@@ -69,6 +69,11 @@ class FakeStore:
                 self.signals.append(row + (via, h.get("seconds"), agent))
         return len(self.signals) - before
 
+    def record_item(self, event, kind, name, agent=None):
+        if getattr(self, "fail_fetch", False):
+            raise RuntimeError("db down")
+        self.fetches = [*getattr(self, "fetches", []), (kind, name, agent)]
+
     def record_hook_version(self, agent, hook):
         if getattr(self, "fail_hook", False):
             raise RuntimeError("db down")
@@ -852,7 +857,8 @@ class MetricsStore(FakeStore):
                 "searches": {"alice": 3, "alice:hook": 9, "bob:hook": 1, "": 2},
                 "outcomes": [("alice", "reused", 2), ("", "built", 1)],
                 "hint_signals": [("alice", "shown", 12), ("alice", "used", 3), ("", "shown", 1)],
-                "held": [("alice:hook", "go_ahead", 4), ("hook", "test_folder", 2)]}
+                "held": [("alice:hook", "go_ahead", 4), ("hook", "test_folder", 2)],
+                "items": [("alice", "fetched", "skill", 5), ("", "fetched", "mcp", 1), ("alice", "started", "skill", 7)]}
 
     def last_eval(self):
         return self._last
@@ -881,6 +887,10 @@ def test_metrics_needs_no_token_and_carries_scores_and_usage():
     assert 'commonbook_hint_hits_total{agent="alice",event="used"} 3' in text
     assert 'commonbook_hint_hits_total{agent="unknown",event="shown"} 1' in text
     assert "# TYPE commonbook_hint_hits_total counter" in text
+    assert 'commonbook_fetches_total{agent="alice",kind="skill"} 5' in text
+    assert 'commonbook_fetches_total{agent="unknown",kind="mcp"} 1' in text
+    assert "# TYPE commonbook_fetches_total counter" in text
+    assert 'commonbook_starts_total{agent="alice",kind="skill"} 7' in text and text.count("commonbook_starts_total{") == 1
     assert 'commonbook_hints_held_total{agent="alice",reason="go_ahead"} 4' in text
     assert 'commonbook_hints_held_total{agent="unknown",reason="test_folder"} 2' in text
 
@@ -1417,7 +1427,8 @@ def test_hint_report_shapes_ratio_and_top_list():
     st = _store_with(pool)
 
     calls = iter([[("alice", 8, 2), ("", 2, 0)], [("git.example/a/t", "tool", "scripts/x.sh", 2, 3)],
-                  [("agent_message", 6), ("go_ahead", 1)]])
+                  [("agent_message", 6), ("go_ahead", 1)], [("skill", "pdf-invoices", 4, 2)],
+                  [("skill", "pdf-invoices", 9, 1)]])
 
     class Conn:
         def __enter__(self):
@@ -1439,8 +1450,10 @@ def test_hint_report_shapes_ratio_and_top_list():
                       "total": {"shown": 10, "used": 2, "ratio": 0.2},
                       "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
                                     "shown": 3}],
-                      "held": [{"reason": "agent_message", "prompts": 6}, {"reason": "go_ahead", "prompts": 1}]}
-    assert [params for _, params in pool.executed] == [(7,), (7, 5), (7,)]
+                      "held": [{"reason": "agent_message", "prompts": 6}, {"reason": "go_ahead", "prompts": 1}],
+                      "fetched": [{"kind": "skill", "name": "pdf-invoices", "fetches": 4, "agents": 2}],
+                      "started": [{"kind": "skill", "name": "pdf-invoices", "starts": 9, "agents": 1}]}
+    assert [params for _, params in pool.executed] == [(7,), (7, 5), (7,), ("fetched", 7, 5), ("started", 7, 5)]
 
 
 @pytest.mark.parametrize("days, top", [(0, 5), (7, 0), (True, 5), (7, "3"), (-1, 1)])
@@ -1451,7 +1464,8 @@ def test_hint_report_rejects_bad_arguments(days, top):
 
 def test_hint_report_ratio_is_none_without_shown_hits():
     from commonbook.cli import format_report
-    report = {"days": 7, "agents": [], "total": {"shown": 0, "used": 0, "ratio": None}, "top_used": [], "held": []}
+    report = {"days": 7, "agents": [], "total": {"shown": 0, "used": 0, "ratio": None}, "top_used": [], "held": [],
+              "fetched": [], "started": []}
     text = format_report(report)
     assert "total" in text and " -" in text and "none in this period" in text
 
@@ -1462,10 +1476,15 @@ def test_format_report_lists_agents_and_most_used():
                           "total": {"shown": 8, "used": 2, "ratio": 0.25},
                           "top_used": [{"repo": "git.example/a/t", "kind": "tool", "path": "scripts/x.sh", "used": 2,
                                         "shown": 3}],
-                          "held": [{"reason": "agent_message", "prompts": 6}]})
+                          "held": [{"reason": "agent_message", "prompts": 6}],
+                          "fetched": [{"kind": "skill", "name": "pdf", "fetches": 4, "agents": 1},
+                                      {"kind": "mcp", "name": "jira", "fetches": 3, "agents": 2}],
+                          "started": [{"kind": "skill", "name": "pdf", "starts": 12, "agents": 2}]})
     assert "last 7 days" in text and "alice" in text and "0.25" in text
     assert "2 used /    3 shown  [tool] git.example/a/t/scripts/x.sh" in text
     assert "Held back by the server, prompts per reason:\n     6 agent_message" in text
+    assert text.endswith("Fetched with get_skill or get_mcp:\n     4 by 1 agent  [skill] pdf\n     3 by 2 agents  [mcp] jira\n"
+                         "Started, installed copies of shared skills:\n    12 by 2 agents  [skill] pdf")
 
 
 def test_ensure_creates_the_signal_tables(monkeypatch):
@@ -1479,9 +1498,10 @@ def test_ensure_creates_the_signal_tables(monkeypatch):
 
 
 @pytest.mark.parametrize("days", [-1, 2.5, True, "30"])
-def test_prune_hint_signals_rejects_bad_days(days):
-    with pytest.raises(ValueError):
-        _store_with(FakePool()).prune_hint_signals(days)
+def test_prune_rejects_bad_days(days):
+    for prune in (_store_with(FakePool()).prune_hint_signals, _store_with(FakePool()).prune_counts):
+        with pytest.raises(ValueError):
+            prune(days)
 
 
 def test_prune_hint_signals_zero_keeps_everything():
@@ -1529,7 +1549,7 @@ def test_ensure_signal_tables_runs_only_the_signal_ddl():
     pool = FakePool()
     _store_with(pool).ensure_signal_tables()
     sqls = _ddl(pool)
-    assert len(sqls) == 3 and all("hint_signal" in s for s in sqls)
+    assert len(sqls) == 5 and all("hint_signal" in s or "item_" in s for s in sqls)
 
 
 def _ddl(pool):

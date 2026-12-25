@@ -2,6 +2,25 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.7.0 to 0.8.0
+
+1. Back up the database. For example:
+   `docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook-0.7.0.dump`.
+2. Check out the tag `v0.8.0`, then run `docker compose build --pull` and `docker compose up -d`.
+3. Run `integrations/claude-code/install.sh` again on every machine with the hook. The order does not matter: an old hook
+   works with the new server and a new hook with the old one. Until then the list of tokens on the admin page says that
+   the hook is not the current one.
+4. If you have your own portal repository, compare `faq/what-does-the-portal-store.md` and `connect/claude-code.md`
+   in `integrations/portal-starter` with your copies, and take over the sentences about fetches and starts.
+
+The MCP server makes the tables `item_counts` and `item_totals` when it opens the database. Version 0.7.0 ignores
+them, so going back needs no change. The hook now also reads the git config of a folder that a tool call names, to see which repository it is a
+clone of. It sends nothing of that config.
+
+The hook reports one thing more: that an installed copy of a shared skill was started. It starts doing so after the next
+skills scan, which finds out which of your skills are copies. An old server refuses that report, and nothing else changes.
+`COMMONBOOK_HINT_SIGNALS=0` turns it off together with the other signals.
+
 ## From 0.6.0 to 0.7.0
 
 1. Back up the database. For example:

@@ -502,8 +502,6 @@ def scan(directories: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, s
 
 # --- a local copy against the shared version ------------------------------------------------------------------
 
-COPIES_FILE = "skills-copies"  # in the state folder; no .json, so the hook's prune_state_dir leaves it alone
-COPIES_BYTES_MAX = 1024 * 1024
 PATHS_SHOWN = 60  # per kind of difference in the text report, more than a shared skill has files; --json has them all
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -636,25 +634,26 @@ def compare_copy(folder: str, shared: Dict[str, str]) -> Dict[str, Any]:
 
 def load_copies() -> Dict[str, Dict[str, str]]:
     """What earlier scans saw, by skill folder: ``same`` (the name of the shared skill it was once equal to), ``seen``
-    (the mark of the difference last reported) and ``left`` (the mark of the difference the user chose to leave).
+    (the mark of the difference last reported), ``left`` (the mark of the difference the user chose to leave) and
+    ``shared`` (the folder name of the shared skill it is a copy of; the hook reports starts of that skill).
     Without a usable file nothing is known, and the user is asked again."""
     hook = _hook()
     try:
-        fd = os.open(os.path.join(hook._state_dir(), COPIES_FILE), os.O_RDONLY | _NOFOLLOW)
+        fd = os.open(os.path.join(hook._state_dir(), hook.COPIES_FILE), os.O_RDONLY | _NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            data = handle.read(COPIES_BYTES_MAX + 1)
-        found = json.loads(data.decode("utf-8")) if len(data) <= COPIES_BYTES_MAX else None
+            data = handle.read(hook.COPIES_BYTES_MAX + 1)
+        found = json.loads(data.decode("utf-8")) if len(data) <= hook.COPIES_BYTES_MAX else None
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(found, dict):
         return {}
-    return {folder: {k: v for k, v in entry.items() if k in ("same", "seen", "left") and isinstance(v, str)}
+    return {folder: {k: v for k, v in entry.items() if k in ("same", "seen", "left", "shared") and isinstance(v, str)}
             for folder, entry in found.items() if isinstance(entry, dict)}
 
 
 def save_copies(copies: Dict[str, Dict[str, str]]) -> None:
     kept = {folder: entry for folder, entry in copies.items() if entry and os.path.isdir(folder)}
-    _hook().write_private(os.path.join(_hook()._state_dir(), COPIES_FILE),
+    _hook().write_private(os.path.join(_hook()._state_dir(), _hook().COPIES_FILE),
                           json.dumps(kept, sort_keys=True).encode("utf-8", "replace"))
 
 
@@ -669,7 +668,8 @@ def add_comparisons(skills: List[Dict[str, Any]], results: List[Dict[str, Any]])
     before = json.dumps(copies, sort_keys=True)
     for skill, result in zip(skills, results):
         answer = result.get("shared")
-        if answer is None:
+        if answer is None:  # no longer shared, or another skill in the folder of an earlier copy
+            copies.get(skill["real_dir"], {}).pop("shared", None)
             continue
         out: Dict[str, Any] = {"result": "unknown", "changed": [], "missing": [], "extra": [], "same_files": 0,
                                "shared_files": len(answer.get("files", {})), "likeness": None, "left": False,
@@ -685,15 +685,20 @@ def add_comparisons(skills: List[Dict[str, Any]], results: List[Dict[str, Any]])
         out.update({kind: found[kind] for kind in ("changed", "missing", "extra")}, same_files=found["same"])
         entry = copies.setdefault(skill["real_dir"], {})
         name = skill["name"].casefold()
+        shared = result["match"]["path"].rstrip("/").rsplit("/", 1)[-1]
         if not (found["changed"] or found["missing"] or found["extra"]):
             out["result"] = "same"
-            copies[skill["real_dir"]] = {"same": name}
+            copies[skill["real_dir"]] = {"same": name, "shared": shared}
             continue
         out["result"] = "differs"
         out["likeness"] = ("earlier" if entry.get("same") == name else "files" if found["same"] else
                            "description" if answer["same_description"] else "name")
         out["left"] = entry.get("left") == found["mark"]
         entry["seen"] = found["mark"]
+        if out["likeness"] == "name":  # another skill that happens to have the same name
+            entry.pop("shared", None)
+        else:
+            entry["shared"] = shared
     if json.dumps(copies, sort_keys=True) != before:
         try:
             save_copies(copies)

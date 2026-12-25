@@ -9,10 +9,11 @@ Passwords and other secrets are not filtered out, so never put them in a prompt;
 `COMMONBOOK_HINT=0` in the environment Claude Code starts with.
 
 The hook also reports which suggested items it showed you and which of them your assistant used (how soon, and with what
-kind of tool), with a code for the session but no text; that is kept for 30 days too. About once a week it asks your
-assistant to compare your own skills with Commonbook: that sends their names, folder names and descriptions, which are not
-stored. The full list is under
-[What does this portal store about me?](/portal/faq?open=what-does-the-portal-store#q-what-does-the-portal-store)
+kind of tool), with a code for the session but no text; that is kept for 30 days too. It also reports when you or your
+assistant start an installed copy of a shared skill, with only the name of that skill, and Commonbook counts that per
+day for 30 days. About once a week it asks your assistant to compare your own skills with Commonbook: that sends their
+names, folder names and descriptions, which are not stored. The full list is under [What does this portal store about
+me?](/portal/faq?open=what-does-the-portal-store#q-what-does-the-portal-store)
 
 Save the token you got from the AI platform team in a file only you can read, for example `~/.commonbook.token`
 (`chmod 600 ~/.commonbook.token`). Then run, from a normal terminal (not inside Claude Code):

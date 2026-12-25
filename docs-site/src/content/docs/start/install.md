@@ -54,7 +54,7 @@ Without the `docker` group, every `docker` command in this guide needs `sudo`.
 ```sh
 git clone https://github.com/getcommonbook/commonbook.git
 cd commonbook
-git checkout <release-tag>      # the newest tag under Releases, e.g. v0.7.0
+git checkout <release-tag>      # the newest tag under Releases, e.g. v0.8.0
 ```
 
 Run a release tag rather than `main`: `main` moves between releases and is not what the releases were checked

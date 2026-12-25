@@ -152,6 +152,7 @@ def test_tool_calls_that_use_a_hit(hit, tool, tool_input, cwd):
     (SKILL, "mcp__commonbook__share_skill", {"skill_md": "see ~/.claude/skills/pdf-invoices/SKILL.md"}, None),
     ({**MCP, "name": "commonbook"}, "mcp__commonbook__find_existing", {"intent": "read a sensor"}, None),
     ({**MCP, "name": "commonbook"}, "mcp__commonbook__get_skill", {"name": "pdf-invoices"}, None),
+    ({**MCP, "name": "commonbook"}, "mcp__commonbook__my_proposals", {}, None),
     (TOOL, "mcp__gitea__create_issue", {"title": "x", "body": "see " + TOOL["web_url"]}, None),
     (TOOL, "mcp__links__add_bookmark", {"url": TOOL["web_url"]}, None),
     (TOOL, "mcp__gitea__get_file", {"url": "not " + TOOL["web_url"]}, None),
@@ -175,6 +176,67 @@ def test_tool_calls_that_use_a_hit(hit, tool, tool_input, cwd):
 ])
 def test_tool_calls_that_do_not_use_a_hit(hit, tool, tool_input, cwd):
     assert not used(hit, tool, tool_input, cwd)
+
+
+def _clone(folder, url):
+    (folder / ".git").mkdir(parents=True)
+    (folder / ".git" / "config").write_text(f'[core]\n\tbare = false\n[remote "origin"]\n\turl = {url}\n\tfetch = +refs/*\n')
+    return folder
+
+
+@pytest.mark.parametrize("url", [
+    "https://git.example/acme/infra.git", "https://user:secret@git.example/Acme/Infra", "git@git.example:acme/infra.git",
+    "ssh://git@10.0.0.5:2222/acme/infra.git/", "https://example.test/gitea/acme/infra"])
+def test_a_clone_under_another_name_is_known_by_its_remote(tmp_path, url):
+    root = _clone(tmp_path / "work", url)
+    assert used(GENERIC_TOOL, "Read", {"file_path": f"{root}/scripts/backup.sh"})
+    assert used(README, "Bash", {"command": "cd " + str(root) + " && cat README.md"}, "/")
+    assert used(SKILL, "Read", {"file_path": f"{root}/skills/pdf-invoices/extract.py"})
+    assert not used(README, "Read", {"file_path": f"{root}/docs/README.md"})
+    assert not used(GENERIC_TOOL, "Read", {"file_path": f"{root}/old/scripts/backup.sh"})
+
+
+@pytest.mark.parametrize("url", ["https://git.example/me/infra.git", "https://git.example/acme/infra-old", "/srv/infra", ""])
+def test_a_clone_of_another_repository_is_not_the_hit(tmp_path, url):
+    root = _clone(tmp_path / "work", url)
+    assert not used(GENERIC_TOOL, "Read", {"file_path": f"{root}/scripts/backup.sh"})
+
+
+def test_a_worktree_is_known_by_the_remote_of_its_clone(tmp_path):
+    main = _clone(tmp_path / "main", "git@git.example:acme/infra.git")
+    kept = main / ".git" / "worktrees" / "fix"
+    kept.mkdir(parents=True)
+    (kept / "commondir").write_text("../..\n")
+    tree = tmp_path / "fix"
+    tree.mkdir()
+    (tree / ".git").write_text(f"gitdir: {kept}\n")
+    assert used(GENERIC_TOOL, "Read", {"file_path": f"{tree}/scripts/backup.sh"})
+    (tree / ".git").write_text("something else\n")
+    hint._remotes_read.clear()  # one hook run looks once
+    assert not used(GENERIC_TOOL, "Read", {"file_path": f"{tree}/scripts/backup.sh"})
+
+
+def test_a_path_that_cannot_be_placed_is_not_looked_up_on_disk(tmp_path):
+    root = _clone(tmp_path / "work", "https://git.example/acme/infra")
+    path = f"{str(root)[1:]}/scripts/backup.sh"
+    assert used(GENERIC_TOOL, "Bash", {"command": "cat /" + path}, None)
+    for command in (f'cd "$X" && cat {path}', f"cat {path}"):
+        assert not used(GENERIC_TOOL, "Bash", {"command": command}, None)
+
+
+def test_a_clone_pointing_to_another_machine_or_a_very_deep_path_is_not_looked_up(tmp_path, monkeypatch):
+    read = []
+    monkeypatch.setattr(hint, "_small_text", lambda path: read.append(path) or "gitdir: //server/share/x\n")
+    assert hint._remotes(str(tmp_path / "unc")) == [] and len(read) == 1
+    deep = {**GENERIC_TOOL, "path": "a"}
+    assert not used(deep, "Read", {"file_path": "/a" * 8000}) and len(read) == 1
+
+
+def test_only_a_remote_says_whose_clone_it_is(tmp_path):
+    root = _clone(tmp_path / "work", "https://git.example/me/other")
+    with open(root / ".git" / "config", "a") as handle:
+        handle.write('[url "git@git.example:"]\n\tinsteadOf = x\n[submodule "s"]\n\turl = https://git.example/acme/infra\n')
+    assert not used(GENERIC_TOOL, "Read", {"file_path": f"{root}/scripts/backup.sh"})
 
 
 def test_a_name_that_two_shown_hits_share_counts_for_neither():
@@ -497,6 +559,50 @@ def test_a_skill_typed_as_a_slash_command_is_a_use(tmp_path, server, prompt, cou
     run_hook(dict(prompt_event(tmp_path), prompt=prompt), server["env"])
     uses = [s["body"] for s in signals(server["seen"]) if s["body"]["event"] == "used"]
     assert [(u["via"], u["hits"][0]["path"]) for u in uses] == [("skill", "skills/pdf-invoices")] * count
+
+
+@pytest.fixture
+def installed(tmp_path, server):
+    """Three installed skills: a copy of the shared skill pdf-invoices under another folder name, one of the user's own,
+    and a copy that is on the skip list."""
+    config = tmp_path / "claude"
+    for name in ("invoices", "my-own", "skipped"):
+        (config / "skills" / name).mkdir(parents=True)
+        (config / "skills" / name / "SKILL.md").write_text("x")
+    server["dir"].mkdir(exist_ok=True)
+    root = Path(os.path.realpath(config)) / "skills"
+    copies = {str(root / "invoices"): {"same": "pdf invoices", "shared": "pdf-invoices"}, str(root / "my-own"): {"seen": "0"},
+              str(root / "skipped"): {"shared": "secret-plans"}}
+    (server["dir"] / "skills-copies").write_text(json.dumps(copies))
+    (tmp_path / "skills-skip.json").write_text('["skipped"]')
+    return {**server["env"], "CLAUDE_CONFIG_DIR": str(config)}
+
+
+def test_a_start_of_a_shared_copy_is_reported_each_time_with_its_shared_name_only(tmp_path, server, installed):
+    run_hook(post_event("Skill", {"skill": "invoices", "args": "for ACME"}), installed)
+    run_hook(dict(prompt_event(tmp_path), prompt="/invoices for ACME"), installed)
+    assert [s["body"] for s in signals(server["seen"])] == [{"event": "started", "skill": "pdf-invoices"}] * 2
+    assert len(server["seen"]) == 2 and server["seen"][0]["auth"] == "Bearer secret-token"
+
+
+@pytest.mark.parametrize("skill", ["my-own", "skipped", "absent", "pdf-invoices", "acme:invoices", "../skills/invoices", "", None, 5])
+def test_no_other_skill_is_ever_named(server, installed, skill):
+    out, _ = run_hook(post_event("Skill", {"skill": skill}), installed)
+    assert out is None and not server["seen"]
+
+
+def test_no_start_is_reported_with_signals_off_or_without_a_usable_record(server, installed):
+    start = post_event("Skill", {"skill": "invoices"})
+    run_hook(start, {**installed, "COMMONBOOK_HINT_SIGNALS": "0"})
+    run_hook(post_event("Read", {"file_path": "x"}), installed)
+    copies = server["dir"] / "skills-copies"
+    shared = json.loads(copies.read_text())
+    for broken in ("[]", "{", json.dumps({k: {"shared": "Not A Folder"} for k in shared}), json.dumps({k: 1 for k in shared})):
+        copies.write_text(broken)
+        run_hook(start, installed)
+    copies.unlink()
+    run_hook(start, installed)
+    assert not server["seen"]
 
 
 def test_a_built_in_command_is_not_a_use_of_a_skill_with_that_name():

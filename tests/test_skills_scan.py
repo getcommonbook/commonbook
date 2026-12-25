@@ -1477,6 +1477,31 @@ def test_the_report_says_how_sure_it_is_that_this_is_a_copy(server):
     assert "    a copy: in an earlier scan the two were the same" in run_scan(server).stdout
 
 
+def test_the_scan_remembers_which_skill_is_a_copy_for_the_hook(server, tmp_path):
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    main = (folder / "SKILL.md").read_bytes()
+
+    def remembered():
+        run_scan(server)
+        return json.loads((tmp_path / "hook-state" / "skills-copies").read_text())[str(folder)].get("shared")
+
+    share_version(server, {"SKILL.md": b"something else"})
+    assert remembered() is None  # only the name is the same: perhaps another skill
+    share_version(server, {"SKILL.md": main})
+    assert remembered() == "m"  # the folder of the shared skill, from the match the server gave
+    share_version(server, {"SKILL.md": b"something else"})
+    assert remembered() == "m"  # it was the same once
+    share_version(server, {"SKILL.md": main})
+    (folder / "SKILL.md").write_text("---\nname: kb\ndescription: another skill\n---\nx\n")
+    copies = tmp_path / "hook-state" / "skills-copies"
+    copies.write_text(json.dumps({str(folder): {"shared": "m"}}))
+    share_version(server, {"SKILL.md": main})
+    assert remembered() is None
+    copies.write_text(json.dumps({str(folder): {"seen": "0", "shared": "m"}}))
+    server["state"].respond = None  # the server no longer has a shared version of it
+    assert remembered() is None
+
+
 def test_a_difference_the_user_leaves_is_not_asked_about_until_a_side_changes(server):
     folder = make_skill(server["skills"], "kb", "kb", "does kb")
     mine = (folder / "SKILL.md").read_bytes()

@@ -44,6 +44,10 @@ since the hit was shown go to the server: never the prompt, the tool input or it
 ``state`` next to hint.json (``COMMONBOOK_HINT_STATE_DIR`` overrides it); ``COMMONBOOK_HINT_SIGNALS=0`` switches the
 signals off and keeps the hints.
 
+Starting an installed skill (the Skill tool, or typed as ``/name``) is reported as ``started`` when an earlier skills scan
+found that its folder is a copy of a shared skill. Only the folder name of the shared skill is sent. The name of any other
+skill is not, and neither is that of one on the skip list.
+
 Sharing skills: ``<config dir>/skills/*/SKILL.md`` is compared with the folder names in ``<state dir>/skills-known``, so it
 does not matter how a skill was made. The first run records what is there and asks nothing. Nothing about a skill is
 sent by the hook: it only adds one instruction to the session, and sharing is up to the user. The scan itself is a
@@ -852,6 +856,7 @@ SIGNAL_TIMEOUT = 1.5  # seconds per POST /signal, within RUN_SECONDS for the who
 LOCK_SECONDS = 1.0  # waiting for another hook run to finish writing; after that, write anyway
 SIGNAL_TRIES = 2  # per hit: a server that did not take the signal twice is not asked again for that hit
 SIGNAL_HITS_MAX = 5  # per request; the server refuses more
+_SHARED_FOLDER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # what a shared skill's folder is called (share.py slug)
 STATE_HITS_MAX = 20  # remembered hits per session, newest kept
 STATE_TTL_SECONDS = 24 * 3600  # a hit counts as "used" only within this time; state files older than it are deleted
 STATE_BYTES_MAX = 64 * 1024  # a larger state file is not read
@@ -859,6 +864,8 @@ STATE_PRUNE_MAX = 500  # folder entries looked at per prune
 USE_SCAN_CHARS = 16 * 1024  # of a tool input's text, looked at for paths, URLs and names
 KINDS = ("skill", "mcp", "tool", "doc")
 _REPO_MAX, _PATH_MAX, _NAME_MAX = 200, 200, 120  # what the server's hits are capped to (search/results.py)
+_GIT_READ_MAX = 64 * 1024  # of a clone's .git file or config
+_CLONE_DEPTH_MAX = 64  # folders in a path that is still looked up on disk
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}")
@@ -875,8 +882,9 @@ _VIA = {"Read": "read", "Bash": "bash", "Skill": "skill", "WebFetch": "webfetch"
 # The file tools and where their path is. Their other text (what is written, what is searched for) is not looked at.
 _FILE_TOOLS = {"Read": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "Write": "file_path",
                "NotebookEdit": "notebook_path", "Grep": "path", "Glob": "path"}
-# Commonbook's own MCP tools. Searching, sharing or reporting is not using: of these only the last two count.
-_OWN_TOOLS = frozenset("find_existing report_outcome compare_skills share_skill share_mcp get_skill get_mcp".split())
+# Commonbook's own MCP tools. Searching, sharing or reporting is not using: of these only get_skill and get_mcp count.
+_OWN_TOOLS = frozenset(
+    "find_existing report_outcome compare_skills share_skill share_mcp get_skill get_mcp my_proposals".split())
 # A tool of another MCP server that reads (a word in its name) uses the file or page that one of these arguments is.
 _READING = frozenset("read get fetch download".split())
 _READ_FROM = ("url", "uri", "path", "file_path")
@@ -1131,21 +1139,77 @@ def _repo_parts(repo: str) -> Optional[Tuple[str, List[str], str]]:
 
 
 def _local_segments(word: str, cwd: Any) -> Optional[List[str]]:
-    """The path segments of a word that looks like a path (it holds a slash), relative ones resolved against cwd."""
+    """The path segments of a word that looks like a path (it holds a slash), relative ones resolved against cwd. Without
+    a folder to resolve it against, a relative path starts with an empty segment: nobody knows where it is on disk."""
     if "/" not in word and "\\" not in word:
         return None
     path = os.path.expanduser(word)
     if not os.path.isabs(path) and isinstance(cwd, str) and os.path.isabs(cwd):
         path = os.path.join(cwd, path)
-    return _segments(os.path.normpath(path)) or None
+    segments = _segments(os.path.normpath(path))
+    return (segments if os.path.isabs(path) else [""] + segments) if segments else None
+
+
+def _small_text(path: str) -> str:
+    """The start of a small regular file; empty when it is not there or cannot be read."""
+    try:
+        if not os.path.isfile(path):
+            return ""
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(_GIT_READ_MAX)
+    except (OSError, ValueError):
+        return ""
+
+
+_remotes_read: Dict[str, List[List[str]]] = {}  # per folder: one run looks at each once
+
+
+def _remotes(root: str) -> List[List[str]]:
+    """The path segments of each remote URL of the git clone or worktree at ``root``, lower case and without
+    ``.git``; nothing when it is neither. Only reads files: git itself is never started."""
+    git = os.path.join(root, ".git")
+    pointer = _small_text(git)  # a worktree has a file that says where its git folder is
+    if pointer:
+        target = pointer[len("gitdir:"):].strip()
+        if not pointer.startswith("gitdir:") or target.startswith(("//", "\\\\")):  # not one on another machine
+            return []
+        git = os.path.join(root, target)
+        git = os.path.join(git, _small_text(os.path.join(git, "commondir")).strip())
+    out, remote = [], False
+    for line in _small_text(os.path.join(git, "config")).splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            remote = line.startswith("[remote ")
+        elif remote and re.match(r"url\s*=", line):
+            url = line.split("=", 1)[1].strip().lower()
+            url = re.sub(r"^[a-z0-9+.-]+://[^/]*|^[^/:]+:", "", url)  # https://host/, ssh://host:22/, git@host:
+            out.append(_segments(re.sub(r"\.git/*$", "", url)))
+    return out
 
 
 def _path_refers_to(record: Dict[str, Any], segments: List[str]) -> bool:
-    """A local path names the hit when it holds ``<repo name>/<hit path>`` (a clone of the repository). A bare file
-    name never counts: README.md is everywhere."""
+    """A local path names the hit when it holds ``<repo name>/<hit path>`` (a clone of the repository), or when the
+    folder before ``<hit path>`` is a clone or worktree of it under another name, which its remote says. The host of the
+    remote is not compared: over SSH a forge often has another one. A bare file name never counts: README.md is
+    everywhere."""
     hit = _segments(record["path"])
     parts = _repo_parts(record["repo"])
-    return bool(hit and parts and _contains(segments, [parts[2]] + hit))
+    if not hit or not parts:
+        return False
+    if _contains(segments, [parts[2]] + hit):
+        return True
+    if not segments[0] or len(segments) > _CLONE_DEPTH_MAX:
+        return False
+    wanted = [s.lower() for s in parts[1] + [parts[2]]]
+    for i in range(1, len(segments) - len(hit) + 1):
+        if segments[i : i + len(hit)] == hit:
+            root = os.sep.join(segments[:i])
+            root = root if segments[0].endswith(":") else os.sep + root
+            if root not in _remotes_read:
+                _remotes_read[root] = _remotes(root)
+            if any(remote[-len(wanted):] == wanted for remote in _remotes_read[root]):
+                return True
+    return False
 
 
 def _installed_skill(record: Dict[str, Any], segments: List[str]) -> bool:
@@ -1414,6 +1478,45 @@ def handle_posttool(event: Dict[str, Any], now: Optional[float] = None) -> None:
     except Exception:
         return None
     return None
+
+
+# --- starts of an installed shared skill -------------------------------------------------------------------
+
+COPIES_FILE = "skills-copies"  # in the state folder, written by the skills scan; no .json, so prune_state_dir leaves it
+COPIES_BYTES_MAX = 1024 * 1024
+
+
+def shared_copy(name: Any) -> Optional[str]:
+    """The folder name of the shared skill that the user's own skill ``name`` is a copy of, as the last skills scan found
+    it; None for any other skill, one on the skip list included."""
+    if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
+        return None
+    folder = os.path.join(_skills_dir(), name)
+    skip = load_skip()
+    if skip is None or name.casefold() in skip or not os.path.isfile(os.path.join(folder, "SKILL.md")):
+        return None
+    fd = os.open(os.path.join(_state_dir(), COPIES_FILE), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        data = handle.read(COPIES_BYTES_MAX + 1)
+    copies = json.loads(data.decode("utf-8")) if len(data) <= COPIES_BYTES_MAX else {}
+    entry = copies.get(os.path.realpath(folder)) if isinstance(copies, dict) else None
+    shared = entry.get("shared") if isinstance(entry, dict) else None
+    return shared if isinstance(shared, str) and _SHARED_FOLDER.fullmatch(shared) else None
+
+
+def report_start(name: Any) -> None:
+    """Tell the server that an installed copy of a shared skill was started. Prints nothing, never raises; a start that
+    does not arrive is not sent again."""
+    if not signals_on():
+        return
+    try:
+        config = _hint_config()
+        url = _signal_url(config["url"]) if config else None
+        shared = shared_copy(name) if url else None
+        if shared:
+            _post_json(url, config["token"], {"event": "started", "skill": shared}, SIGNAL_TIMEOUT, 4096)
+    except Exception:
+        return
 
 
 # --- new skills: ask once whether they may be shared -------------------------------------------------------
@@ -1988,6 +2091,7 @@ def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         skill = typed_skill(prompt)
         if skill is not None:  # counted as the Skill tool would be; the prompt itself is not sent
             handle_posttool(dict(event, tool_name="Skill", tool_input={"skill": skill}))
+            report_start(skill)
         return None
     build, task = build_intent(prompt), is_task_prompt(prompt)
     if not build and not task:
@@ -2080,7 +2184,10 @@ def decide(raw: str) -> Optional[Dict[str, Any]]:
     if name == "PreToolUse":
         return handle_pretool(event)
     if name == "PostToolUse":
-        return handle_posttool(event)
+        handle_posttool(event)
+        if event.get("tool_name") == "Skill" and isinstance(event.get("tool_input"), dict):
+            report_start(event["tool_input"].get("skill"))
+        return None
     if name == "Stop":
         return handle_stop(event)
     return None

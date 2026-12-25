@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.0 (2026-12-25)
+
+Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The server makes two new tables by itself.
+See `docs-site/src/content/docs/project/upgrading.md`.
+
+- The server counts how often agents fetch a shared skill or MCP server with `get_skill` or `get_mcp`.
+  `commonbook-report` lists the items, and `/metrics` has `commonbook_fetches_total{agent, kind}`, without
+  their names. The counts follow `COMMONBOOK_SEARCH_RETENTION_DAYS`.
+- The hook reports when an installed copy of a shared skill is started, with the Skill tool or typed as `/name`. A skill
+  is installed once and then used many times, so fetches alone say little about use. Only the folder name of the shared
+  skill is sent, never the name of another skill. The number is in `commonbook-report` and in
+  `commonbook_starts_total{agent, kind}`. `COMMONBOOK_HINT_SIGNALS=0` turns it off.
+- The hook recognises a clone or worktree whose folder has another name than the repository, by the remote in its git
+  config. A use of a hit in such a folder was not counted before.
+- Calling `my_proposals` no longer counts as using an MCP server called `commonbook`.
+- The docs say what `used` means: the agent touched the item after it was shown. It does not say that the hint was the
+  reason.
+
 ## 0.7.0 (2026-12-24)
 
 Upgrade note: the first sync reads every repository again, once. Search keeps answering meanwhile. Installed hooks need no

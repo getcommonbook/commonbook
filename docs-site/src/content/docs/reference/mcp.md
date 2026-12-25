@@ -209,7 +209,8 @@ A refusal names the path, the line and the code of the character (`U+202E`), nev
 
 Fetches the text of one approved shared skill by its name, for an agent whose user wants to read or install a skill
 that `find_existing` or `compare_skills` showed. It is listed when `share_skill` is: it needs the same
-[`COMMONBOOK_SHARE_*`](../environment/) variables.
+[`COMMONBOOK_SHARE_*`](../environment/) variables. The server counts each fetch, per day and token name: see
+[What is stored](../../guides/production/#what-is-stored).
 
 | Parameter | Type | Meaning |
 |---|---|---|
@@ -643,7 +644,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 |---|---|---|
 | `POST /mcp` | yes | MCP (streamable HTTP) |
 | `POST /hint` | yes | for the hook: `{"intent": "...", "k": 1..5}` returns the top hits as compact JSON. Optional: `min_sim`, and `hook` (12 lower-case hex characters), the version of the hook. Anything else in `hook` is ignored. Limits below |
-| `POST /signal` | yes | for the hook: a hit it showed or that the agent used. Body below; answers `{"recorded": n}` |
+| `POST /signal` | yes | for the hook: a hit it showed or that the agent used, or the start of an installed shared skill. Body below; answers `{"recorded": n}` |
 | `POST /skills/compare` | yes | for the skills scan: which local skills the index already has. Body and answer below |
 | `GET /admin` | no | the administration page for shared skills; only when sharing is set up and administrators are named (`COMMONBOOK_ADMINS` or `COMMONBOOK_OIDC_*`). See [Admin page](#admin-page) |
 | `GET /admin/api/config` | no | whether sign-in with an identity provider and token administrators are set up. See [Admin page](#admin-page) |
@@ -654,7 +655,7 @@ curl -s http://127.0.0.1:8080/hint -H "Authorization: Bearer $TOKEN" \
 | `GET /portal` and the pages under `/portal/` | no token: a member's or administrator's session cookie, or nothing with `COMMONBOOK_PORTAL_ACCESS=network` | the [portal](../../guides/portal/) for people; only when `COMMONBOOK_PORTAL_*` is set. Without a session a browser gets 303 to `/portal/login?next=<page>`; with a token, `Accept: application/json` or another method, 401. 503 with `Retry-After` when the session cannot be checked because the database is down. `POST /portal/guideline/confirm` and `POST /portal/logout` need the page's `Origin` (and `Sec-Fetch-Site: same-origin` when sent) and a form or JSON body; a form gets a 303 to a page, JSON keeps its JSON answer. `GET /portal/admin/confirmations.json` and `GET /portal/admin/confirmations.csv` also take an administrator's token. See [Who sees what](../../guides/portal/#who-sees-what) |
 | `GET /v0.1/servers` and the routes under it | yes, or no with `COMMONBOOK_REGISTRY=open` | the [MCP registry](#mcp-registry); only when `COMMONBOOK_REGISTRY` is set |
 | `GET /healthz` | no | `ok` when the server process is up |
-| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`), prompts of which a hint was held back per agent and reason (`commonbook_hints_held_total`); 503 when the database is unreachable or a query fails |
+| `GET /metrics` | no, unless `COMMONBOOK_METRICS_TOKEN_REQUIRED=1` (set it when the server is reachable beyond localhost) | Prometheus text: eval scores, artifacts per kind, searches and outcomes per agent, hook hits shown and used per agent (`commonbook_hint_hits_total`), shared items fetched per agent and kind (`commonbook_fetches_total`), starts of installed copies of shared skills (`commonbook_starts_total`), prompts of which a hint was held back per agent and reason (`commonbook_hints_held_total`); 503 when the database is unreachable or a query fails |
 
 `POST /hint` and `POST /signal` are meant for the hook, not for browsers, and are strict:
 
@@ -682,6 +683,10 @@ The `POST /signal` body has exactly these fields; anything else is a 400:
 
 Each hit is recorded once per event and session (a repeat answers `{"recorded": 0}`), and a `used` hit also counts
 as `shown`. 503 when the database is unreachable.
+
+The start of an installed copy of a shared skill has another body, with exactly two fields: `event` is `started`, and
+`skill` is the folder name of the shared skill. Each start counts, per day and token name. The answer is
+`{"recorded": 0}` when the shared repository has no such skill; the name is then not stored.
 
 `POST /skills/compare` takes the names and descriptions of local skills and says, per skill, whether the index
 already has it. It is what the skills scan of the Claude Code integration calls. The body has exactly one field,

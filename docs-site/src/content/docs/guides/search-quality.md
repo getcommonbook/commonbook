@@ -62,7 +62,8 @@ volumes:
 (see [Running it for a team](../production/#metrics-and-who-can-read-it)): the latest eval scores and their age,
 artifacts per kind, searches per agent, outcomes per agent (only from agents that call the optional `report_outcome`),
 the hook's hits shown and used per agent (`commonbook_hint_hits_total`, see
-[Claude Code](../claude-code/#was-the-hit-used)), and the prompts of which a hint was held back, per reason
+[Claude Code](../claude-code/#was-the-hit-used)), the shared items fetched per agent and kind
+(`commonbook_fetches_total`), the starts of installed copies (`commonbook_starts_total`), and the prompts of which a hint was held back, per reason
 (`commonbook_hints_held_total`). It holds counts and scores only, never a search text or a token.
 Scrape it and alert when `commonbook_eval_score{metric="recall_at_5"}` drops, or when
 `commonbook_eval_last_run_timestamp_seconds` gets old.

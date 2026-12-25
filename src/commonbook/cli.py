@@ -105,13 +105,13 @@ def eval_(argv: list[str] | None = None) -> int:
 
 
 def format_report(report: dict) -> str:
-    """The reuse report as plain text: shown, used and used/shown per agent and in total, then the most used hits and
-    on how many prompts the hint gate held something back."""
+    """The reuse report as plain text: shown, used and used/shown per agent and in total, then the most used hits, on
+    how many prompts the hint gate held something back, and the shared items agents fetched or started."""
     def ratio(value: float | None) -> str:
         return "-" if value is None else f"{value:.2f}"
 
     lines = [f"Hook hits, last {report['days']} days (shown: put in an agent's context; used: the agent then read, ran "
-             "or called it)", f"{'agent':<24} {'shown':>7} {'used':>7} {'used/shown':>11}"]
+             "or called it, whatever the reason)", f"{'agent':<24} {'shown':>7} {'used':>7} {'used/shown':>11}"]
     for row in report["agents"]:
         lines.append(f"{row['agent']:<24} {row['shown']:>7} {row['used']:>7} {ratio(row['ratio']):>11}")
     total = report["total"]
@@ -125,6 +125,14 @@ def format_report(report: dict) -> str:
     if report["held"]:
         lines.append("Held back by the server, prompts per reason:")
         lines += [f"  {row['prompts']:>4} {row['reason']}" for row in report["held"]]
+    if report["fetched"]:
+        lines.append("Fetched with get_skill or get_mcp:")
+        lines += [f"  {row['fetches']:>4} by {row['agents']} agent{'s'[: row['agents'] != 1]}  [{row['kind']}] {row['name']}"
+                  for row in report["fetched"]]
+    if report["started"]:
+        lines.append("Started, installed copies of shared skills:")
+        lines += [f"  {row['starts']:>4} by {row['agents']} agent{'s'[: row['agents'] != 1]}  [{row['kind']}] {row['name']}"
+                  for row in report["started"]]
     return "\n".join(lines)
 
 

@@ -35,7 +35,8 @@ in `.env`** (any valid token then works, so give your Prometheus its own), **or 
 What `/metrics` reveals to anyone who can read it:
 
 - the names of your agent tokens (people, teams, bots), each with how many searches it ran, through the hook or the
-  tool, how many outcomes it reported, and how many hook hits were shown, used and held back for it;
+  tool, how many outcomes it reported, how many shared items it fetched or started, and how many hook hits were shown, used and
+  held back for it;
 - how many artifacts of each kind are indexed;
 - the latest eval scores, how many tasks the gold set holds and how many it missed.
 
@@ -55,7 +56,7 @@ container: loading the models a second time there can push it over a memory limi
 
 Back up the database. Only the index is rebuilt from git by the next sync. Everything else exists only in Postgres:
 agent tokens made on the admin page, people and their roles, guideline confirmations, the AI review settings, the audit,
-searches, reuse signals and outcomes. [What is stored](#what-is-stored) has the whole list.
+searches, reuse signals, fetches, starts and outcomes. [What is stored](#what-is-stored) has the whole list.
 
 ```sh
 docker compose exec -T postgres pg_dump -U commonbook -Fc commonbook > commonbook.dump
@@ -131,8 +132,9 @@ what happened, including:
   `commonbook_artifacts` on `/metrics`.
 - `loaded`, `unchanged` and `dropped` (in `db`): repositories written, left alone because their commit did not
   change, and removed because they left the configuration.
-- `searches_pruned` and `signals_pruned` (in `db`): how many old searches and reuse signals the retention deleted in this
-  cycle; `null` when that failed. A cycle that failed (`"ok": false`) deletes them too and has these two as well.
+- `searches_pruned`, `signals_pruned` and `counts_pruned` (in `db`): how many old searches, reuse signals, and fetches and starts the
+  retention deleted in this cycle; `null` when that failed. A cycle that failed (`"ok": false`) deletes them too and has
+  these three as well.
 - `kept` (in `index`): repositories whose rows from an older index version the database keeps after a failed
   reindex, because they were proven safe (see [Upgrading](../../project/upgrading/)). `state.json` names them too.
 - `stale` (in `db`): the same repositories while the database serves those kept rows, and those that stay after
@@ -246,6 +248,7 @@ Everything lives in your own Postgres. What the server sends to others is under
 | Index | per repository the head commit; per artifact its kind, path, name, summary, owners, version, last change, link, the indexed text (at most 8000 characters) and the embedding | until the repository changes or disappears; rebuilt by the next sync |
 | Searches | time, token name (`name:hook` for hook calls), the search text, the hits returned and the time taken. For a hook call also [why a hint was held back](../claude-code/#when-you-get-no-hint) and which hits | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, default 30; `0` keeps them forever. Pruned searches stay counted per agent in `search_totals`, and held hints per agent and reason in `search_held_totals`, so `/metrics` never goes down |
 | Reuse signals | time, token name, `shown` or `used`, a 16-character sha256 prefix of the Claude Code session id, the hit's repository, kind and path, and for `used` the tool family and the seconds since it was shown. No prompt or tool text | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, like searches; pruned signals stay counted in `hint_signal_totals` |
+| Fetches and starts (`item_counts`) | per day (UTC), token name and shared item: how often it was fetched with `get_skill` or `get_mcp`, and how often the hook saw an installed copy of it start. No text | `COMMONBOOK_SEARCH_RETENTION_DAYS` days, like searches; pruned counts stay counted per agent and kind in `item_totals` |
 | Outcomes | time, token name, the search text, the work reused or extended, `reused`, `extended` or `built`, and the reason. Only when an agent calls the optional `report_outcome` | kept until you delete them (Commonbook never prunes them) |
 | Eval runs | the scores and cases of the retrieval eval | kept |
 | People (`people`) | for everyone who signed in with the identity provider: the issuer and subject (`sub`), the name and e-mail address the provider gave, whether the e-mail address is verified, whether the provider's groups or e-mail list made them an administrator, first and last sign-in. Only with [sign-in with your identity provider](../share-skills/#sign-in-with-your-identity-provider) | until an administrator removes the person |
@@ -287,6 +290,6 @@ On the admin page, under **People and roles**, open **More** in their row, choos
 record, roles and guideline confirmations; the audit keeps its entries, without their name or e-mail address. The same through the API:
 `POST /admin/api/people/<id>/forget` (see [Tokens, people and the audit](../../reference/mcp/#tokens-people-and-the-audit)).
 Someone who signs in again is recorded again: to keep a person out, take them out of the client at your identity
-provider. Searches and outcomes are recorded per agent token, not per person, so they are not part of this; tokens the
+provider. Searches, reuse signals, fetches, starts and outcomes are recorded per agent token, not per person, so they are not part of this; tokens the
 person made stay until an administrator revokes them. A backup of the database still holds what was removed until
 the backup itself is deleted, and the server log keeps its lines until it is rotated (see above).

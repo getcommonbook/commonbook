@@ -30,7 +30,8 @@ the rest of it.
 
 For the reuse signals (`POST /signal`) it sends the hit's repository, kind and path, a 16-character sha256 prefix of
 the session id, the tool family and the seconds since the hit was shown. Never the prompt, the tool's input or
-output, file contents or the session id itself.
+output, file contents or the session id itself. When you or the agent start an installed copy of a shared skill, it sends
+the folder name of that shared skill and nothing else. The name of any other skill is not sent.
 
 The skills scan (`commonbook_skills.py`, see [Which of my skills are not in Commonbook yet](#which-of-my-skills-are-not-in-commonbook-yet))
 runs when you start it, or when the agent runs it because the hook says the [periodic scan](#sharing-the-skills-you-make)
@@ -348,7 +349,9 @@ searches. So the hook measures reuse on its own, and `report_outcome` is optiona
 as `shown`. A later tool call counts as `used` only when it points at that hit without doubt:
 
 - a local path that holds the repository name and then the hit's path, such as `~/repos/infra/scripts/backup.sh`
-  for `scripts/backup.sh` in `infra` (a clone), or `skills/<name>/` for a skill (an installed copy). A path after `cd` in
+  for `scripts/backup.sh` in `infra` (a clone), or `skills/<name>/` for a skill (an installed copy). A clone or worktree
+  in a folder with another name counts when a remote in its git config has the owner and name of the hit's repository. A
+  path after `cd` in
   the same command counts from that folder: `cd ~/repos/infra && ./scripts/backup.sh`;
 - the hit's URL, or the same file under another view or branch on the same forge (`blob`, `raw`, `src`), fetched with
   WebFetch or used in a command;
@@ -371,26 +374,50 @@ numbers lie.
 |---|---|---|
 | Your machine: `~/.claude/commonbook/state/<session>.json` (mode 600, folder 700) | per hit shown in the session: repository, kind, path, name, link, when it was shown, whether it was reported | at most 20 hits per session, each for 24 hours; files older than 24 hours are deleted |
 | Your machine: `skills-known`, `skills-scanned` and `skills-scan-asked` in the same folder | the folder names of your skills, and when the last scan was done and asked for | until `install.sh --uninstall` |
-| Your machine: `skills-copies` in the same folder (mode 600) | per skill that has a shared version: its folder, whether the two were ever the same, and a hash of the difference last reported and of the one you chose to leave | until the skill folder is gone, or `install.sh --uninstall` |
+| Your machine: `skills-copies` in the same folder (mode 600) | per skill that has a shared version: its folder, the folder name of the shared skill when yours is a copy of it, whether the two were ever the same, and a hash of the difference last reported and of the one you chose to leave | until the skill folder is gone, or `install.sh --uninstall` |
 | Your machine: `~/.claude/commonbook/skills-skip.json` (mode 600) | the skills you never want to be asked about | until you take them off |
 | The server: `hint_signals` | `shown` or `used`, the token name, a 16-character sha256 prefix of the session id, repository, kind and path, and for `used` the tool family and the seconds since it was shown | `COMMONBOOK_SEARCH_RETENTION_DAYS` (default 30 days); pruned rows stay counted in `hint_signal_totals` |
+| The server: `item_counts` | per day, token name and shared skill: how often an installed copy of it was started | the same; pruned counts stay counted in `item_totals` |
 
 The prompt, the tool's input and output, file contents and the session id itself are never sent with a signal; the
 server refuses any other field. The hint is
 printed first. Each request then takes at most 1.5 seconds, a failed one is retried once on a later use
-and then dropped, and errors never reach the agent. Set `COMMONBOOK_HINT_SIGNALS=0` to switch the signals off and
+and then dropped (the start of a skill is not sent again), and errors never reach the agent. Set `COMMONBOOK_HINT_SIGNALS=0` to switch the signals off and
 keep the hints, or `COMMONBOOK_HINT_STATE_DIR` to move the state folder.
 
 ### Reading the numbers
 
 `GET /metrics` has `commonbook_hint_hits_total{agent, event="shown"|"used"}`; divide the two `rate()`s for a
-used/shown ratio per agent. A use only counts when it is unambiguous, so the ratio is a floor, not a total. This is
-how you check, on your own team and your own work, whether agents reuse what Commonbook shows them.
+used/shown ratio per agent. This is how you check, on your own team and your own work, whether agents reuse what
+Commonbook shows them. Read the ratio as an estimate, not as proof:
+
+- `used` means that the agent touched the item after it was shown. It does not say that the hint was the reason: the user
+  may have named the item, or the agent was working on that file already.
+- Some uses are missed, such as a copy of the file in a folder that is not a clone.
+
+On the reference install 32 `used` signals were compared with the transcripts of their sessions in December 2026. Three
+were clearly the result of the hint, and about 28 quick uses had been missed. For shared skills and MCP servers there is
+a second number that needs no hook: `commonbook_fetches_total{agent, kind}` counts how often an agent fetched one with
+`get_skill` or `get_mcp`.
+
+A skill is installed once and then used many times. `commonbook_starts_total{agent, kind}` counts those uses: the hook
+reports each time the agent starts an installed copy of a shared skill, or somebody types it as `/name`. The hook sends
+only the folder name of the shared skill, and the server counts it only when it has a shared skill of that name. The count
+misses:
+
+- a copy that the [skills scan](#which-of-my-skills-are-not-in-commonbook-yet) has not compared with the shared version yet: the scan runs once in 7
+  days, or when you ask for it;
+- a copy with another name than the shared skill, or one outside `~/.claude/skills`, such as in a project or a plugin;
+- an agent that reads the `SKILL.md` itself instead of starting the skill;
+- a skill with the name of a built-in command, such as `review`, when somebody types it.
+
+Skills on your skip list are never reported.
+
 `commonbook_hints_held_total{agent, reason}` counts the prompts of which the server
 [held something back](#when-you-get-no-hint). On the server, `commonbook-report` prints the last 7 days:
 
 ```sh
-docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts, prompts held per reason
+docker compose exec mcp commonbook-report            # shown, used and used/shown per agent, most used artifacts, prompts held per reason, items fetched and skills started
 docker compose exec mcp commonbook-report --days 30 --top 20 --json
 ```
 

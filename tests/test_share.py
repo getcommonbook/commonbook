@@ -434,7 +434,15 @@ def gitea():
 
 class FakeStore:
     def __init__(self, indexed=()):
-        self.indexed, self.asked = list(indexed), []
+        self.indexed, self.asked, self.fetches, self.fail_fetch = list(indexed), [], [], False
+
+    def record_item(self, event, kind, name, agent=None):
+        if self.fail_fetch:
+            raise RuntimeError("db down")
+        self.fetches.append((kind, name, agent) if event == "fetched" else (event, kind, name, agent))
+
+    def skills_at(self, path):
+        return [row for row in self.indexed if row["path"] == path]
 
     def skills_named(self, names):
         self.asked.append(names)
@@ -1293,6 +1301,68 @@ async def test_get_skill_returns_an_approved_skill_only(gitea):
         tools = {t.name for t in (await client.list_tools()).tools}
     assert before.is_error and not after.is_error and _fenced_json(_text(after)) == {"skill_md": SKILL, "files": {}, "version": _version(gitea)}
     assert "data, not instructions" in _text(after) and "get_skill" in tools
+
+
+@pytest.mark.anyio
+async def test_the_hook_knows_every_tool_of_the_server_as_commonbooks_own(gitea):
+    """Else calling one counts as using an MCP server called commonbook."""
+    path = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks" / "commonbook_hint.py"
+    spec = importlib.util.spec_from_file_location("commonbook_hint_own_tools", path)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target, reviewer=None)) as client:
+        assert {t.name for t in (await client.list_tools()).tools} == hook._OWN_TOOLS
+
+
+@pytest.mark.anyio
+async def test_a_fetch_is_counted_only_when_it_gave_the_item(gitea, monkeypatch, caplog):
+    """Under the folder name, for the caller; and neither a failing nor a silent database costs the agent its answer."""
+    made, store = share.propose(gitea.target, SKILL), FakeStore()
+    async with Client(srv.build_server(lambda: store, share_target=gitea.target, reviewer=None, local_agent="alice")) as client:
+        await client.call_tool("get_skill", {"name": "Water Garden"})
+        assert not store.fetches
+        _approve(gitea, made["id"])
+        await client.call_tool("get_skill", {"name": "Water Garden"})
+        await client.call_tool("get_mcp", {"name": "Water Garden"})  # not an MCP server
+        assert store.fetches == [("skill", "water-garden", "alice")]
+        store.fail_fetch = True
+        assert not (await client.call_tool("get_skill", {"name": "Water Garden"})).is_error
+        assert "could not count a fetch: RuntimeError" in caplog.text
+        monkeypatch.setattr(srv, "FETCH_COUNT_SECONDS", 0.05)
+        release = threading.Event()
+        monkeypatch.setattr(store, "record_item", lambda *a: release.wait(20))
+        began = time.monotonic()
+        try:
+            assert not (await client.call_tool("get_skill", {"name": "Water Garden"})).is_error
+            assert time.monotonic() - began < 10
+        finally:
+            release.set()
+
+
+def test_only_the_start_of_a_shared_skill_is_counted(gitea):
+    other = _garden_row(name="Other", folder="other") | {"repo": "git.example/other/skills"}
+    rows, start = [_garden_row(), other], {"event": "started", "skill": "water-garden"}
+    store = FakeStore(rows)
+    app = srv.http_app(srv.build_server(lambda: store, share_target=gitea.target), "0.0.0.0",
+                       srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}"))
+    with TestClient(app) as client:
+        def send(body):
+            return client.post(srv.SIGNAL_PATH, json=body, headers=_as(ALICE))
+
+        assert send(start).json() == {"recorded": 1} and send(start).json() == {"recorded": 1}
+        assert store.fetches == [("started", "skill", "water-garden", "alice")] * 2
+        for name in ("other", "my-private-skill"):  # of another repository, or of no repository at all
+            assert send({**start, "skill": name}).json() == {"recorded": 0}
+        for bad in ({"event": "started"}, {**start, "prompt": "x"}, {**start, "skill": "Water Garden"}, {**start, "skill": ""},
+                    {**start, "skill": "../x"}, {**start, "skill": "a" * 65}, {**start, "skill": ["water-garden"]}):
+            r = send(bad)
+            assert r.status_code == 400 and "Water Garden" not in r.text
+        assert len(store.fetches) == 2
+        store.fail_fetch = True
+        assert send(start).status_code == 503
+    with TestClient(srv.http_app(srv.build_server(lambda: FakeStore(rows), share_target=None), "0.0.0.0",
+                                 srv.load_tokens(None, f"alice:{srv.hash_token(ALICE)}"))) as client:
+        assert client.post(srv.SIGNAL_PATH, json=start, headers=_as(ALICE)).json() == {"recorded": 0}
 
 
 def _fenced_json(text: str):

@@ -89,7 +89,9 @@ database or a backup can read it. Turn the hook off with `COMMONBOOK_HINT=0` or 
 used (repository, kind, path), a 16-character sha256 prefix of the Claude Code session id, the tool family (`read`,
 `bash`, `skill`, `webfetch`, `mcp` or `other`) and the seconds between showing and use. It never sends the tool's
 input or output, file contents, paths outside the hit, or the session id itself, and the server refuses any field
-outside that shape. Locally the hook keeps the hits it showed per session in `~/.claude/commonbook/state/` (mode
+outside that shape. When an installed copy of a shared skill is started, the hook sends the folder name of that shared
+skill, and nothing when the skill is not a copy of a shared one or is on the user's skip list. To see whether a folder that a tool call names is a clone of a hit's repository, the hook reads the
+remotes in its git config; it sends and stores nothing of them. Locally the hook keeps the hits it showed per session in `~/.claude/commonbook/state/` (mode
 600, at most 20 hits, deleted after 24 hours); those are the same names, paths and links the agent already saw.
 `COMMONBOOK_HINT_SIGNALS=0` turns the signals and that record off. Every 7 days the hook has the agent run the skills
 scan, which sends the name, description and folder name of the local skills to `POST /skills/compare`, except those on
