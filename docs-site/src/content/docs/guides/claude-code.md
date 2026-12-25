@@ -301,7 +301,9 @@ It says nothing when the skill of that name is in another repository than the sh
 the server is older than this check. Skills carry no version, so the scan cannot say which of the two is newer.
 
 A name alone does not prove that your skill is a copy. The report says how sure it is: the two were the same in an earlier
-scan, some files are the same, the description is the same, or only the name is.
+scan, some files are the same, the description is the same, most words of the description are the same, or only the name
+is. For "most words" the shared description, as far as the server sends it, is compared with the start of yours: at least 70%
+of the words must be the same, in the same order. All but the last count as a copy.
 
 The agent then shows you the lines that differ and asks what to do:
 
@@ -336,7 +338,7 @@ These do not count as a difference:
 
 With `--json` each skill has the field `shared`, or `null` when there was nothing to compare with. It holds `result` (`same`,
 `differs` or `unknown`), the paths in `changed`, `missing` (only in the shared version) and `extra` (only yours),
-`same_files` and `shared_files` (how many), `likeness` (`earlier`, `files`, `description` or `name`), `left`, `linked` (your skill
+`same_files` and `shared_files` (how many), `likeness` (`earlier`, `files`, `description`, `wording` or `name`), `left`, `linked` (your skill
 folder is a symlink) and `problem`.
 
 With only the MCP connection there is no such check: ask the agent to fetch the skill with `get_skill` and compare it with
@@ -407,6 +409,8 @@ misses:
 
 - a copy that the [skills scan](#which-of-my-skills-are-not-in-commonbook-yet) has not compared with the shared version yet: the scan runs once in 7
   days, or when you ask for it;
+- a copy that only has its name in common with the shared version, because its files and description are too different, the shared
+  description has fewer than 8 words, or its language puts no spaces between words;
 - a copy with another name than the shared skill, or one outside `~/.claude/skills`, such as in a project or a plugin;
 - an agent that reads the `SKILL.md` itself instead of starting the skill;
 - a skill with the name of a built-in command, such as `review`, when somebody types it.

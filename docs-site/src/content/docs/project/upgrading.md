@@ -2,6 +2,16 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.8.0 to 0.8.1
+
+1. Check out the tag `v0.8.1`, then run `docker compose build --pull` and `docker compose up -d`.
+2. Run `integrations/claude-code/install.sh` again on every machine with the hook. Until then the list of
+   tokens on the admin page says that the hook is not the current one.
+3. Run `python3 ~/.claude/commonbook/hooks/commonbook_skills.py` once on each of them, or wait for the weekly scan. From then
+   on, starts of a copy that you adapted are counted too.
+
+The database stays the same.
+
 ## From 0.7.0 to 0.8.0
 
 1. Back up the database. For example:

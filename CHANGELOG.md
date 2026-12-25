@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.1 (2026-12-25)
+
+Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+- The skills scan recognises a copy of a shared skill that somebody adapted, for example by putting their own name in it.
+  When the name is the same and so are at least 70% of the words at the start of the description, the report says "probably a copy"
+  and starts of that skill are counted. Before, it said "perhaps another skill" and 0.8.0 never counted it.
+
 ## 0.8.0 (2026-12-25)
 
 Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The server makes two new tables by itself.

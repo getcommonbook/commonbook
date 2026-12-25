@@ -40,7 +40,7 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"argparse", "functools", "hashlib", "http", "importlib", "json", "os", "re", "socket", "stat", "sys", "time",
+    assert imported <= {"argparse", "difflib", "functools", "hashlib", "http", "importlib", "json", "os", "re", "socket", "stat", "sys", "time",
                         "typing", "urllib"}
 
 
@@ -1279,13 +1279,16 @@ def object_id(data, algorithm="sha1"):
     return hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
 
 
-def share_version(server, shared, **more):
+a_match = match
+
+
+def share_version(server, shared, match=None, **more):
     """The server answers every skill as indexed, with `shared` (path -> bytes) as the shared version of it."""
     files = {path: object_id(data) for path, data in shared.items()}
 
     def respond(body):
         return {"notice": "n", "similar_min_sim": 0.75, "skills": [
-            {"name": s["name"], "status": "indexed", "match": match(name=s["name"]),
+            {"name": s["name"], "status": "indexed", "match": a_match(name=s["name"], **(match or {})),
              "shared": {"same_description": False, "files": files, **more}} for s in body["skills"]]}
     server["state"].respond = respond
 
@@ -1471,10 +1474,32 @@ def test_the_report_says_how_sure_it_is_that_this_is_a_copy(server):
     assert "    perhaps another skill: only the name is the same" in run_scan(server).stdout
     share_version(server, {"SKILL.md": b"something else"}, same_description=True)
     assert "    probably a copy: the description is the same" in run_scan(server).stdout
+    assert "most words of the description" not in run_scan(server).stdout
     share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes()})
     assert "(same as the shared version)" in run_scan(server).stdout
     share_version(server, {"SKILL.md": b"something else"})
     assert "    a copy: in an earlier scan the two were the same" in run_scan(server).stdout
+
+
+SHARED_TEXT = "Rewrites the author's English texts so they read naturally and sound like them, keeping every fact"
+
+
+@pytest.mark.parametrize("mine, theirs, copy", [
+    (SHARED_TEXT.replace("the author's", "Kim's").replace("like them", "like Kim"), SHARED_TEXT, True),
+    (SHARED_TEXT.replace("the author's", "Kim's") + " and more " * 40, SHARED_TEXT[:60] + "...", True),  # the server cuts it
+    (SHARED_TEXT.upper(), SHARED_TEXT, True),
+    (SHARED_TEXT + " and more" * 40, SHARED_TEXT, True),  # what was added at the end does not count
+    ("Makes English prose sound human by removing stock phrases, stiff openings and long dashes from it", SHARED_TEXT, False),
+    (" ".join(reversed(SHARED_TEXT.split())), SHARED_TEXT, False),  # the same words, in another order
+    ("Waters the garden daily", "Waters the garden", False),  # too short to say
+    ("Waters the garden", "", False), ("Waters the garden", "...", False)])
+def test_a_copy_with_a_few_words_changed_is_a_copy(server, tmp_path, mine, theirs, copy):
+    folder = make_skill(server["skills"], "kb", "kb", mine)
+    share_version(server, {"SKILL.md": b"something else"}, match={"summary": theirs})
+    assert shared_of(server)["likeness"] == ("wording" if copy else "name")
+    copies = json.loads((tmp_path / "hook-state" / "skills-copies").read_text())
+    assert copies[str(folder)].get("shared") == ("m" if copy else None)  # the hook counts its starts
+    assert ("probably a copy: most words of the description are the same" in run_scan(server).stdout) == copy
 
 
 def test_the_scan_remembers_which_skill_is_a_copy_for_the_hook(server, tmp_path):

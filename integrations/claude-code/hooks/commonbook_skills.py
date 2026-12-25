@@ -47,6 +47,7 @@ comparison (429, retried 3 times first); 11 --bundle: the skill cannot be shared
 the run fail: a partial result is never reported as a complete one.
 """
 import argparse
+import difflib
 import functools
 import hashlib
 import importlib.util
@@ -160,6 +161,10 @@ _SIMPLE_ESCAPES = {
 }
 _HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
 WANTED_KEYS = ("name", "description")
+# A copy that somebody adapted, for example with their own name in it. Among 109 different skills on the reference install
+# two descriptions had at most 46% of their words in common, and the adapted copies there had 90% or more.
+REWORDED_MIN = 0.7
+REWORDED_WORDS = 8  # fewer words in the shared description than this prove nothing
 
 
 def _check_tail(tail: str) -> None:
@@ -657,13 +662,28 @@ def save_copies(copies: Dict[str, Dict[str, str]]) -> None:
                           json.dumps(kept, sort_keys=True).encode("utf-8", "replace"))
 
 
+def reworded(mine: str, theirs: str) -> bool:
+    """Whether description ``mine`` is ``theirs`` with a few words changed. ``theirs`` is the server's summary, which may be
+    cut ("..."), so it is compared with as many words from the start of ``mine``: what was added at the end does not count.
+    At least REWORDED_MIN of the words must be the same and in the same order. A short text says too little, so that is
+    never one. This compares wording and not meaning: two skills about the same subject are not copies of each other."""
+    shared = theirs.casefold().split()
+    if theirs.endswith("..."):
+        shared = shared[:-1]  # the last word may be cut too
+    if len(shared) < REWORDED_WORDS:
+        return False
+    local = _shown(mine, DESCRIPTION_MAX).casefold().split()[:len(shared)]
+    return difflib.SequenceMatcher(None, local, shared, autojunk=False).ratio() >= REWORDED_MIN
+
+
 def add_comparisons(skills: List[Dict[str, Any]], results: List[Dict[str, Any]]) -> None:
     """Compare each skill that came back with the files of its shared version, and put the outcome in the result as
     ``shared``: ``{"result": "same" | "differs" | "unknown", "changed", "missing", "extra", "same_files",
     "shared_files", "likeness", "left", "linked", "problem"}``. Skills are matched by name, and a name is no proof of a
     copy, so ``likeness`` says what else there is: "earlier" (the two were the same in an earlier scan), "files" (some
-    files are the same), "description", or only the "name". ``left``: the user chose to leave exactly this difference.
-    ``linked``: the local folder is a symlink. Writes only the scan's own state file."""
+    files are the same), "description" (the same), "wording" (nearly the same description), or only the "name".
+    ``left``: the user chose to leave exactly this difference. ``linked``: the local folder is a symlink. Writes only the
+    scan's own state file."""
     copies = load_copies()
     before = json.dumps(copies, sort_keys=True)
     for skill, result in zip(skills, results):
@@ -692,7 +712,8 @@ def add_comparisons(skills: List[Dict[str, Any]], results: List[Dict[str, Any]])
             continue
         out["result"] = "differs"
         out["likeness"] = ("earlier" if entry.get("same") == name else "files" if found["same"] else
-                           "description" if answer["same_description"] else "name")
+                           "description" if answer["same_description"] else
+                           "wording" if reworded(skill["description"], result["match"]["summary"]) else "name")
         out["left"] = entry.get("left") == found["mark"]
         entry["seen"] = found["mark"]
         if out["likeness"] == "name":  # another skill that happens to have the same name
@@ -1007,6 +1028,7 @@ LIKENESS = {
     "earlier": "a copy: in an earlier scan the two were the same",
     "files": "probably a copy: {same} of the {all} shared files are the same",
     "description": "probably a copy: the description is the same",
+    "wording": "probably a copy: most words of the description are the same",
     "name": "perhaps another skill: only the name is the same",
 }
 FOR_THE_AGENT = (

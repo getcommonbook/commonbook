@@ -20,7 +20,7 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
 - v0.7.0: the portal says when a search finds nothing, the admin page says what a proposal runs and what nobody checked, and
   the sync log names what it cannot read.
 - v0.8.0: counts of how often a shared item is fetched and an installed copy of a shared skill is started, and fewer uses
-  of a hint that go unseen.
+  of a hint that go unseen. v0.8.1 also counts copies that somebody adapted.
 
 ## Not built
 
