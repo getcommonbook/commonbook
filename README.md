@@ -60,7 +60,7 @@ It writes to `${CLAUDE_CONFIG_DIR:-~/.claude}` and backs up `settings.json` befo
 
 `--url` should be `https://`: plain `http://` is only accepted for `localhost`, `127.0.0.1` and `::1`, unless you pass `--allow-insecure-http` (the token then crosses the network in clear text).
 
-LifeOS generates `settings.json` at every start, and some versions drop the hooks that way. The installer recognises that and prints what to put in `settings.user.json`: see [With LifeOS](docs-site/src/content/docs/guides/claude-code.md#with-lifeos).
+LifeOS generates `settings.json` at every start, and some versions drop the hooks that way. The installer recognises that and says what to do: see [With LifeOS](docs-site/src/content/docs/guides/claude-code.md#with-lifeos).
 
 With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 600): the hint URL (`/hint` in place of `/mcp`) and the path of the token file, never the token itself.
 

@@ -45,6 +45,9 @@ since the hit was shown go to the server: never the prompt, the tool input or it
 ``state`` next to hint.json (``COMMONBOOK_HINT_STATE_DIR`` overrides it); ``COMMONBOOK_HINT_SIGNALS=0`` switches the
 signals off and keeps the hints.
 
+Which new files and folders a tool call makes is kept in ``<state dir>/<session>.new.json`` (paths only; same mode and age
+limit), because afterwards nothing on disk says that they were new. It is never sent.
+
 Starting an installed skill (the Skill tool, or typed as ``/name``) is reported as ``started`` when an earlier skills scan
 found that its folder is a copy of a shared skill. Only the folder name of the shared skill is sent. The name of any other
 skill is not, and neither is that of one on the skip list.
@@ -177,7 +180,7 @@ _PHRASES = (
     (re.compile(r"\b(?:would|i'd|we'd)\s+like\b"), " want "),
     (re.compile(r"\bsub-agent"), " subagent"),
     # "I'm thinking about a product owner agent", "ik denk aan een agent": wanting one, said carefully
-    (re.compile(r"\bthinking\s+(?:about|of)\b|\bconsidering\b|\b(?:denk|denken)\s+(?:aan|over)\b|\boverweeg\b"), " want "),
+    (re.compile(r"\bthinking\s+(?:about|of)\b|\bconsidering\b|\b(?:denk|denken)\s+(?:even\s+)?(?:na\s+)?(?:aan|over)\b|\boverweeg\b"), " want "),
     (re.compile(r"\b(?:do|does|did)\s+not\b|\b(?:don't|doesn't|didn't)\b"), " dont "),
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
@@ -189,18 +192,18 @@ _CODE_FENCE = re.compile(
 
 # Verbs whose object follows them ("write a script", "schrijf een script").
 _VERBS_BEFORE_OBJECT = frozenset(
-    "write build create make add generate develop implement scaffold setup puttogether whipup craft"
-    " schrijf bouw maak genereer ontwikkel programmeer voeg implementeer".split()
+    "write build create make add generate develop implement scaffold setup puttogether whipup craft design"
+    " ontwerp schrijf bouw maak genereer ontwikkel programmeer voeg implementeer".split()
 )
 # Wanting verbs: also take an object, but only an indefinite one ("I need a script", not "I need the script").
 _WANT_VERBS = frozenset("want need wil wilt willen".split())
 # Dutch verbs that close the clause after their object ("kun je een script schrijven", "heb een tool nodig").
 _VERBS_AFTER_OBJECT = frozenset(
-    "schrijven bouwen maken genereren ontwikkelen programmeren toevoegen implementeren opzetten nodig willen".split()
+    "schrijven bouwen maken genereren ontwikkelen programmeren toevoegen implementeren ontwerpen opzetten nodig willen".split()
 )
 _ADD_VERBS = frozenset("add voeg toevoegen".split())
 # Verbs that also form compound nouns with an artifact right after them ("build script", "setup hook").
-_COMPOUND_PRONE_VERBS = frozenset("build setup make add generate".split())
+_COMPOUND_PRONE_VERBS = frozenset("build setup make add generate design ontwerp".split())
 
 _ARTIFACTS = frozenset(
     "script scripts scriptje scriptjes hulpscript tool tools tooltje tooltjes skill skills mcpserver mcp cli clis"
@@ -214,9 +217,9 @@ _NOT_AN_ARTIFACT_AFTER = frozenset(
     "test tests testing toets call calls use usage result results output error errors bug bugs issue ticket up".split()
 )
 
-# The same for an agent only: "an agent token". And the word before it: a "user agent" is a browser's name for itself.
+# The same for an agent only: "an agent token", "AGENTS.md". And the word before it: a "user agent" is a browser's name for itself.
 _NOT_AN_AGENT_AFTER = frozenset(
-    "token tokens key keys name names id string header account accounts session sessions message messages"
+    "md token tokens key keys name names id string header account accounts session sessions message messages"
     " bericht berichten".split()
 )
 
@@ -389,6 +392,9 @@ def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
     return not os.path.lexists(path) and _looks_reusable(path)
 
 
+_TEMP_NAME = re.compile(r"(?:\.(?:tmp|temp|swp|part|bak|orig)|~)$", re.I)
+
+
 def _looks_reusable(path: str) -> bool:
     """Whether the name or folder of ``path`` says it is a reusable tool or an agent, whether it exists or not.
 
@@ -398,7 +404,7 @@ def _looks_reusable(path: str) -> bool:
         return False
     name = parts[-1]
     folders = {p.lower() for p in parts[:-1]}
-    if name in _NOT_REUSABLE_NAMES or _TEST_NAME.match(name) or folders & _TEST_DIRS:
+    if name in _NOT_REUSABLE_NAMES or _TEST_NAME.match(name) or folders & _TEST_DIRS or _TEMP_NAME.search(name):
         return False
     return (
         os.path.splitext(name)[1].lower() in _CODE_EXTENSIONS
@@ -543,7 +549,7 @@ class Coverage:
 
     One call covers one component: the one that just got a hint in this turn, or else the next new one. Calls before the
     first component add up, so an agent can search for two things and then build both, but the same search in other words
-    counts once. Everything is read from the transcript; nothing is stored."""
+    counts once. The calls are read from the transcript; what was new at the time comes from remember_new."""
 
     COVERED, HINTED, PAST = "covered", "hinted", "past"
 
@@ -593,8 +599,9 @@ def _is_user_turn(entry: Dict[str, Any], content: Any) -> bool:
     return "text" in blocks and "tool_result" not in blocks
 
 
-def coverage(transcript: str, cwd: Any, current: Any = None) -> Coverage:
-    """Replay the session up to the tool call ``current`` (its id), which may be in the transcript already."""
+def coverage(transcript: str, cwd: Any, current: Any = None, new: Optional[Dict[str, List[str]]] = None) -> Coverage:
+    """Replay the session up to the tool call ``current`` (its id), which may be in the transcript already. ``new`` is what
+    remember_new kept; for a call that is not in it, everything the call puts somewhere counts as new."""
     out = Coverage()
     if not called_find_existing(transcript):
         out.hinted(list(write_hints_given(transcript)))
@@ -636,6 +643,10 @@ def coverage(transcript: str, cwd: Any, current: Any = None) -> Coverage:
             if name.endswith("find_existing"):  # also one that failed: with no server there is nothing to ask again
                 out.search(tool_input.get("intent"))
             elif name in ("Write", "Bash") and str(block.get("id")) not in made_nothing:
+                if new is not None and str(block.get("id")) in new:
+                    for key in new[str(block.get("id"))]:
+                        out.start(key)
+                    continue
                 here = entry.get("cwd") or cwd
                 for path in _created_by(name, tool_input, here):
                     if _looks_reusable(path):
@@ -656,7 +667,8 @@ def _created_by(tool_name: str, tool_input: Dict[str, Any], cwd: Any) -> List[st
 
 # --- files created from the shell ------------------------------------------------------------------------
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\b", re.S)
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)(\w+)\1")
+_FIRST_WORD = re.compile(r"\s*(\w+)")
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _SHELL_WRITE = re.compile(
     r"(?P<cd>(?:^|[;&|(\n])\s*cd\s+(?P<dir>[^\s;&|<>()]+))"
@@ -677,6 +689,28 @@ def _shell_word(raw: str) -> Optional[str]:
     return word
 
 
+def _without_heredocs(command: str) -> str:
+    """The command without the text of its heredocs. One that never ends is left as it is."""
+    if "<<" not in command:
+        return command
+    lines = command.split("\n")
+    first = [m.group(1) if m else "" for m in map(_FIRST_WORD.match, lines)]
+    last = {word: i for i, word in enumerate(first)}
+    out: List[str] = []
+    i = 0
+    while i < len(lines):
+        line, rest = lines[i], ""
+        out.append(line)
+        for m in _HEREDOC.finditer(line):
+            if last.get(m.group(2), -1) > i:
+                i = first.index(m.group(2), i + 1)
+                rest = _FIRST_WORD.sub("", lines[i], count=1)
+        if rest:
+            out.append(rest)
+        i += 1
+    return "\n".join(out)
+
+
 def shell_created_files(command: str, cwd: Optional[str] = None) -> List[str]:
     """Files a shell command writes with ``>``, ``>>`` or ``tee``, as paths resolved against ``cwd`` and any
     ``cd`` before them. Left out: heredoc bodies and quoted strings (``ssh host 'cat > x'`` writes elsewhere),
@@ -684,7 +718,7 @@ def shell_created_files(command: str, cwd: Optional[str] = None) -> List[str]:
     (a variable, or a relative path after ``cd $X``)."""
     if not isinstance(command, str) or not command:
         return []
-    text = _HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0], command)
+    text = _without_heredocs(command)
     text = _QUOTED.sub(" ", text)
     here: Optional[str] = cwd if isinstance(cwd, str) and cwd else None
     known = True  # False after a cd we cannot follow
@@ -720,6 +754,8 @@ _LONG_OPTIONS = {"target-directory": "t", "suffix": "S", "mode": "m", "owner": "
                  "no-target-directory": "T", "directory": "d"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 _BACKUP_SUFFIX = re.compile(r"~|\.|[-_](?:bak|backup|old|orig|copy|\d)", re.I)
+_BACKUP_STEM = re.compile(r"[-_.](?:(?:bak|backup|old|orig)(?![a-z]).*|\d{6,}[-_T\d]*)", re.I)  # x_old.py, x-20260101.py
+_BACKUP_FOLDERS = frozenset("backup backups bak old .bak .backup .backups archive".split())
 GLOB_MAX = 50  # files one pattern stands for
 
 
@@ -840,18 +876,29 @@ def _first(items: Any, most: int) -> List[str]:
     return out
 
 
-def _same_thing(command: str, source: str, path: str, cwd: Optional[str]) -> bool:
-    """Whether a copy or move makes nothing new: a backup (``x.py`` to ``x.py.bak``), a tool that is only renamed or
-    moved, or a tool that goes under its own name to a second place, such as a skill from its repository to ~/.claude."""
-    old, new = os.path.basename(source), os.path.basename(path)
+def _is_backup(new: str, old: str) -> bool:
+    """Whether the file name ``new`` says it is a backup of ``old``: ``x.py.bak``, ``x_old.py``."""
     if new != old and new.startswith(old) and _BACKUP_SUFFIX.match(new[len(old) :]) and (
             os.path.splitext(new)[1].lower() not in _CODE_EXTENSIONS):
+        return True
+    (new_stem, new_ext), (old_stem, old_ext) = os.path.splitext(new), os.path.splitext(old)
+    return new_ext == old_ext and new_stem.startswith(old_stem) and bool(_BACKUP_STEM.fullmatch(new_stem[len(old_stem) :]))
+
+
+def _same_thing(command: str, source: str, path: str, cwd: Optional[str]) -> bool:
+    """Whether a copy or move makes nothing new: a backup (``x.py`` to ``x.py.bak``) or going back to one, a tool that is only
+    renamed or moved, or a tool that goes under its own name to a second place, such as a skill from its repository to ~/.claude."""
+    old, new = os.path.basename(source), os.path.basename(path)
+    if _is_backup(new, old) or _is_backup(old, new):
+        return True
+    if new == old and any(os.path.basename(os.path.dirname(p)).lower() in _BACKUP_FOLDERS for p in (source, path)):
         return True
     if (new == old or command == "mv") and _is_known_tool(source):
         return True
     project = _project_root(path) or cwd
     return command == "mv" and bool(project) and all(p.startswith(str(project) + os.sep) for p in (source, path)) and (
-        _looks_reusable(source) and os.path.splitext(old)[1] == os.path.splitext(new)[1] and os.path.dirname(source) != project)
+        _looks_reusable(source) and os.path.splitext(old)[1] == os.path.splitext(new)[1]
+        and (os.path.dirname(source) != project or os.path.dirname(path) == project))
 
 
 def shell_placed_files(command: str, cwd: Optional[str] = None, depth: int = 0) -> List[str]:
@@ -860,7 +907,7 @@ def shell_placed_files(command: str, cwd: Optional[str] = None, depth: int = 0) 
     Left out: what the shell decides at run time, and copies that make nothing new (_same_thing)."""
     if not isinstance(command, str) or not re.search(r"\b(?:cp|mv|install)\b", command):
         return []
-    text = _HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0].replace("<<", " ", 1) + "\n", command) + "\n"
+    text = _HEREDOC.sub(" < ", _without_heredocs(command)) + "\n"
     here: Optional[str] = cwd if isinstance(cwd, str) and cwd else None
     outer: List[Optional[str]] = []  # the folders to go back to at each ")"
     folders: set = set()
@@ -1244,6 +1291,7 @@ _SHARED_FOLDER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # what a shared skill'
 STATE_HITS_MAX = 20  # remembered hits per session, newest kept
 STATE_TTL_SECONDS = 24 * 3600  # a hit counts as "used" only within this time; state files older than it are deleted
 STATE_BYTES_MAX = 64 * 1024  # a larger state file is not read
+NEW_BYTES_MAX = 256 * 1024  # per session, of the file that says what was new
 STATE_PRUNE_MAX = 500  # folder entries looked at per prune
 USE_SCAN_CHARS = 16 * 1024  # of a tool input's text, looked at for paths, URLs and names
 KINDS = ("skill", "mcp", "tool", "doc")
@@ -1398,6 +1446,51 @@ def write_private(path: str, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _new_file(session_id: Any) -> Optional[str]:
+    path = state_file(session_id)
+    return path[: -len(".json")] + ".new.json" if path else None
+
+
+def remember_new(session_id: Any, call: Any, components: Sequence[str]) -> None:
+    """Keep which components a tool call starts, as one line of JSON. Only now, before the call runs, does the disk still
+    say what is new; coverage() needs it later. Nothing of this leaves the machine."""
+    path = _new_file(session_id)
+    if path is None or not isinstance(call, str) or not call:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW, 0o600)
+        with os.fdopen(fd, "ab") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size < NEW_BYTES_MAX:
+                handle.write((json.dumps({"id": call, "new": list(components)}) + "\n").encode("utf-8"))
+        if not size:
+            prune_state_dir(time.time())
+    except OSError:
+        return
+
+
+def load_new(session_id: Any) -> Dict[str, List[str]]:
+    """What remember_new kept in this session. A line that is not ours is skipped."""
+    path = _new_file(session_id)
+    out: Dict[str, List[str]] = {}
+    if path is None:
+        return out
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW), "rb") as handle:
+            lines = handle.read(2 * NEW_BYTES_MAX).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            raw = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(raw, dict) and isinstance(raw.get("id"), str) and isinstance(raw.get("new"), list):
+            out[raw["id"]] = [key for key in raw["new"] if isinstance(key, str)]
+    return out
 
 
 class StateLock:
@@ -2505,23 +2598,28 @@ def _file_hint(event: Dict[str, Any], paths: Sequence[str]) -> Optional[Dict[str
     """The hint for the first of these files that is a new component without a find_existing call of its own. Before the
     first call of a session every new file gets one."""
     cwd = event.get("cwd")
-    paths = [os.path.normpath(p) for p in paths if looks_like_new_artifact(p, cwd)]
+    reusable = [p for p in map(os.path.normpath, paths) if _looks_reusable(p)]
+    if not reusable:
+        return None
+    paths = [p for p in reusable if not os.path.lexists(p)]
+    starts = []  # not: another file in something that was there before, which is maintenance
+    for path in paths:
+        component = _component(path, cwd)[0]
+        if component not in starts and (component == path or not _has_files(component)):
+            starts.append(component)
+    remember_new(event.get("session_id"), event.get("tool_use_id"), starts)
     if not paths:
         return None
     transcript = _transcript(event)
     if transcript is None:
         return None
-    session = coverage(transcript, cwd, event.get("tool_use_id"))
+    session = coverage(transcript, cwd, event.get("tool_use_id"), load_new(event.get("session_id")))
     for path in paths:
         component = _component(path, cwd)[0]
         if session.searched:
-            state = session.seen.get(component)
-            if state is None:
-                if component != path and _has_files(component):
-                    continue  # another file in something that was there before: maintenance
+            if component in starts:
                 session.start(component)
-                state = session.seen[component]
-            if state != Coverage.HINTED:
+            if session.seen.get(component) != Coverage.HINTED:
                 continue
         name = _clean(os.path.relpath(path, os.path.dirname(component)), 120).replace(" ", "_")
         if name and name not in session.given and len(session.in_a_row) < MAX_WRITE_HINTS:

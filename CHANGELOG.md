@@ -4,13 +4,16 @@
 
 Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same.
 
-- The hook recognises new agents: in a prompt ("build a product owner agent", "I'm thinking about an agent for…") and as a
+- The hook recognises new agents: in a prompt ("design a product owner agent", "I'm thinking about an agent for…") and as a
   new file in `.claude/agents/`.
 - The hook sees files that are placed with `cp`, `mv` or `install`. Backups, renames and copies of a tool under its own
   name get no reminder.
 - One `find_existing` call no longer silences the reminder at a new file for the rest of the session. It covers one new
   component, and the next one gets a reminder again. A second `SKILL.md` in a session never got one before.
-- The installer warns when LifeOS generates `settings.json`, and prints the entries for `settings.user.json`.
+- To know that later, the hook keeps the paths of new files per session in `commonbook/state/`. They are never sent.
+- The installer warns when LifeOS generates `settings.json`. When that version may drop the hooks, it prints the entries for
+  `settings.user.json`.
+- A command with a very long heredoc that never ends no longer slows the hook down.
 - The docs say that adding only the MCP server gives no hook and no skill, and the portal's connect page explains
   `--allow-insecure-http`.
 

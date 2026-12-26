@@ -107,13 +107,16 @@ running anything again. Keep the file where it is.
 ### With LifeOS
 
 LifeOS makes `~/.claude/settings.json` again each time it starts, from `settings.system.json` and your own
-`LIFEOS/USER/CONFIG/settings.user.json`. Whether hooks that are only in `settings.json` survive that depends on the version:
-LifeOS keeps them when it knows about installed hooks and its `settings.system.json` has no `hooks` itself.
-Otherwise the Commonbook hooks are gone after the next start, without a message.
+`LIFEOS/USER/CONFIG/settings.user.json`. Whether hooks that are only in `settings.json` survive that depends on the version.
+The installer looks at your copy, also with `--dry-run`, and says which of these it is:
 
-The installer recognises such a folder, also with `--dry-run`. It then prints a warning with the exact entries to put
-in `settings.user.json`. They look like this, one for each of the four events (`UserPromptSubmit`, `PreToolUse`,
-`PostToolUse` and `Stop`):
+| Your LifeOS | What to do |
+|---|---|
+| keeps installed hooks | Nothing. Run the installer again after an update of LifeOS. |
+| keeps them only while `settings.user.json` has no `hooks` | The same, and do **not** add the entries there: they would replace every other hook, also those of LifeOS. |
+| may drop them | Put the entries that the installer prints in `settings.user.json`. |
+
+The entries look like this, one for each of the four events (`UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`):
 
 ```json
 {
@@ -139,8 +142,8 @@ in `settings.user.json`. They look like this, one for each of the four events (`
 `"__merge": "append"` adds the entry to the hooks LifeOS has for that event. Copy the entries as the installer prints them:
 LifeOS drops the second of two identical entries, but an entry that differs in anything makes the hook run twice.
 
-The installer never writes to `settings.user.json`. Once your entries are there, it no longer changes the hooks in
-`settings.json`, and it warns you when an upgrade needs other entries. Before `--uninstall`, take them out yourself.
+The installer never writes to `settings.user.json`. It warns you when the entries there are not those of the installed version.
+Before `--uninstall`, take them out yourself.
 
 ## What the hook does
 
@@ -186,7 +189,8 @@ agent file, or for other code the folder it is in. Code directly in the project'
 - After the first search, a new file in a component that was there before the session is maintenance: no reminder.
 - After three reminders in a row without a search the hook is quiet, until the agent searches again.
 
-**These copies and moves make nothing new**, so they get no reminder: a backup (`x.py.bak`), a rename or move of a tool, and
+**These copies and moves make nothing new**, so they get no reminder: a backup (`x.py.bak`, `x_old.py`, a copy in `backup/`) or
+going back to one, a rename or move of a tool, and
 a skill or tool that is copied to a second place under its own name, such as from its repository to `~/.claude/skills`.
 
 **The hook does not see** a name that the shell decides at run time (`cp "$f" tools/`), what a script does or what runs
@@ -445,6 +449,7 @@ numbers lie.
 | Where | What | How long |
 |---|---|---|
 | Your machine: `~/.claude/commonbook/state/<session>.json` (mode 600, folder 700) | per hit shown in the session: repository, kind, path, name, link, when it was shown, whether it was reported | at most 20 hits per session, each for 24 hours; files older than 24 hours are deleted |
+| Your machine: `~/.claude/commonbook/state/<session>.new.json` (mode 600) | which new files and folders a tool call of the agent made: paths only, never sent | at most 256 KB per session; files older than 24 hours are deleted |
 | Your machine: `skills-known`, `skills-scanned` and `skills-scan-asked` in the same folder | the folder names of your skills, and when the last scan was done and asked for | until `install.sh --uninstall` |
 | Your machine: `skills-copies` in the same folder (mode 600) | per skill that has a shared version: its folder, the folder name of the shared skill when yours is a copy of it, whether the two were ever the same, and a hash of the difference last reported and of the one you chose to leave | until the skill folder is gone, or `install.sh --uninstall` |
 | Your machine: `~/.claude/commonbook/skills-skip.json` (mode 600) | the skills you never want to be asked about | until you take them off |

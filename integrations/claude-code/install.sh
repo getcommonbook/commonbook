@@ -239,24 +239,44 @@ overlay_has_ours() {
   settings_generated && [ -f "$LIFEOS_OVERLAY" ] && jq -e "$JQ_OVERLAY | length > 0" "$LIFEOS_OVERLAY" >/dev/null 2>&1
 }
 
-# Whether this LifeOS carries the hooks it finds in settings.json over to the new one. It does so only when its own
-# settings have none; older versions never do.
-lifeos_keeps_hooks() {
-  grep -q INSTALLER_OWNED_KEYS "$LIFEOS_MERGE" && jq -e 'has("hooks") | not' "$LIFEOS_SYSTEM" >/dev/null 2>&1
+has_no_hooks() { [ ! -f "$1" ] || jq -e 'has("hooks") | not' "$1" >/dev/null 2>&1; }
+
+# What this LifeOS does with hooks that are in settings.json when it makes that file again:
+#   adds      keeps them, and adds those of the overlay
+#   replaces  keeps them as long as the overlay has no hooks at all: one there and all of these are gone
+#   drops     may not keep them; the overlay is the place
+lifeos_hooks() {
+  if ! has_no_hooks "$LIFEOS_SYSTEM" || ! grep -q INSTALLER_OWNED_KEYS "$LIFEOS_MERGE"; then echo drops
+  elif grep -q mergeInstalledHooks "$LIFEOS_MERGE"; then echo adds
+  elif has_no_hooks "$LIFEOS_OVERLAY"; then echo replaces
+  else echo drops
+  fi
 }
 
-# Says what to put in the overlay. That file is the user's own, so nothing is written to it.
-warn_generated() { # $@ = the jq arguments of JQ_INSTALL
-  local wanted why
+# Says what to do about it. The overlay is the user's own file, so nothing is written to it.
+warn_generated() { # $1 = the events that are in settings.local.json, the rest = the other jq arguments of JQ_INSTALL
+  local moved="$1" wanted why how
+  shift
   settings_generated || return 0
-  wanted="$(echo '{}' | jq "$@" --argjson elsewhere '[]' "$JQ_INSTALL" | jq '.hooks')"
+  how="$(lifeos_hooks)"
+  if overlay_has_ours; then moved="[]"; fi
+  wanted="$(echo '{}' | jq "$@" --argjson elsewhere "$moved" "$JQ_INSTALL" | jq '.hooks // {}')"
+  if [ "$(printf '%s' "$wanted" | jq 'length')" -eq 0 ]; then return 0; fi
   if overlay_has_ours; then
     if [ "$(jq -S -c "$JQ_OVERLAY" "$LIFEOS_OVERLAY")" = "$(printf '%s' "$wanted" | jq -S -c .)" ]; then return 0; fi
+    if [ "$how" = adds ]; then
+      echo "warning: take the Commonbook hooks out of $LIFEOS_OVERLAY: they are not those of this version, and this LifeOS adds them to the ones in $SETTINGS, so the hook would run twice." >&2
+      return 0
+    fi
     why="the Commonbook hooks in $LIFEOS_OVERLAY are not those of this version. In that file, replace them with:"
-  elif lifeos_keeps_hooks; then
-    why="LifeOS generates $SETTINGS at every start. This LifeOS keeps the hooks that are in it, but another version may not. To be sure, add them to $LIFEOS_OVERLAY as well:"
+  elif [ "$how" = drops ]; then
+    why="LifeOS generates $SETTINGS at every start, so hooks that are only there can be gone after the next one. Add them to $LIFEOS_OVERLAY:"
   else
-    why="LifeOS generates $SETTINGS at every start, so hooks that are only there will be gone after the next one. Add them to $LIFEOS_OVERLAY:"
+    echo "warning: LifeOS generates $SETTINGS at every start. This LifeOS keeps the hooks that are in it. Another version may not, so run this again after an update of LifeOS." >&2
+    if [ "$how" = replaces ]; then
+      echo "Do not add them to $LIFEOS_OVERLAY: with this LifeOS, hooks there replace every other hook." >&2
+    fi
+    return 0
   fi
   {
     echo "warning: $why"
@@ -637,13 +657,13 @@ else
     fi
     note_info "settings: $SETTINGS_LOCAL has Commonbook hook entries; none of those is added to $SETTINGS"
   fi
-  if overlay_has_ours; then
+  if overlay_has_ours && [ "$(lifeos_hooks)" = drops ]; then
     # An entry here that differs from the one there in anything would make the hook run twice.
     note_info "settings: $LIFEOS_OVERLAY has Commonbook hook entries and LifeOS copies them to $SETTINGS when it starts; nothing is changed there"
   elif apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
-  warn_generated "${jq_args[@]}"
+  warn_generated "$moved" "${jq_args[@]}"
   install_mcp
 fi
 

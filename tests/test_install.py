@@ -906,7 +906,11 @@ def test_dry_run_uninstall_keeps_the_state_folder(env):
 EVENTS = {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}
 
 
-def lifeos(env, system=None, merge="export const INSTALLER_OWNED_KEYS = [];\n"):
+ADDS = "export const INSTALLER_OWNED_KEYS = [];\nexport function mergeInstalledHooks() {}\n"
+KEEPS = "export const INSTALLER_OWNED_KEYS = [];\n"  # an older one: any hooks in the overlay replace the installed ones
+
+
+def lifeos(env, system=None, merge=ADDS):
     """Make the config folder look like one of LifeOS. Returns the overlay: the user's own part of the settings."""
     cfg = env["cfg"]
     (cfg / "LIFEOS/TOOLS").mkdir(parents=True)
@@ -929,12 +933,12 @@ def test_no_warning_about_a_generated_file_on_a_plain_claude_code(env):
 
 
 @pytest.mark.parametrize("dry", [True, False])
-@pytest.mark.parametrize("system, merge", [({"hooks": {}}, "INSTALLER_OWNED_KEYS"), ({}, "an older version")])
+@pytest.mark.parametrize("system, merge", [({"hooks": {}}, ADDS), ({"hooks": {}}, KEEPS), ({}, "older still")])
 def test_a_warning_when_lifeos_will_drop_the_hooks(env, dry, system, merge):
     overlay = lifeos(env, system=system, merge=merge)
     r = run(env, *(["--dry-run"] if dry else []))
     assert r.returncode == 0, r.stderr
-    assert "warning:" in r.stderr and str(overlay) in r.stderr and "will be gone" in r.stderr
+    assert "warning:" in r.stderr and str(overlay) in r.stderr and "can be gone" in r.stderr
     hooks = snippet(r.stderr)["hooks"]
     assert set(hooks) == EVENTS and all(h["__merge"] == "append" and len(h["values"]) == 1 for h in hooks.values())
     assert overlay.read_text() == "{}"  # the user's own file: the installer only says what to add
@@ -942,11 +946,37 @@ def test_a_warning_when_lifeos_will_drop_the_hooks(env, dry, system, merge):
         assert json.dumps({e: h["values"] for e, h in hooks.items()}) == json.dumps(load(env["cfg"])["hooks"])
 
 
-def test_a_milder_warning_when_this_lifeos_keeps_installed_hooks(env):
-    lifeos(env)
+@pytest.mark.parametrize("merge", [ADDS, KEEPS])
+def test_nothing_to_paste_when_this_lifeos_keeps_installed_hooks(env, merge):
+    lifeos(env, merge=merge)
     r = run(env)
-    assert "keeps the hooks" in r.stderr and "will be gone" not in r.stderr
-    assert set(snippet(r.stderr)["hooks"]) == EVENTS
+    assert "warning:" in r.stderr and "keeps the hooks" in r.stderr and "\n{\n" not in r.stderr
+    assert ("replace every other hook" in r.stderr) == (merge == KEEPS)
+    assert set(load(env["cfg"])["hooks"]) == EVENTS
+
+
+def test_an_overlay_with_hooks_of_its_own_gets_ours_when_they_replace_the_installed_ones(env):
+    overlay = lifeos(env, merge=KEEPS)
+    overlay.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+    r = run(env)
+    assert "can be gone" in r.stderr and set(snippet(r.stderr)["hooks"]) == EVENTS
+
+
+def test_old_hooks_in_the_overlay_of_a_lifeos_that_adds_them_have_to_go(env):
+    overlay = lifeos(env)
+    old = {"hooks": [{"type": "command", "command": 'python3 "/x/commonbook_hint.py"', "timeout": 5}]}
+    overlay.write_text(json.dumps({"hooks": {"Stop": [old]}}))
+    r = run(env)
+    assert "warning:" in r.stderr and "run twice" in r.stderr and "\n{\n" not in r.stderr
+    assert set(load(env["cfg"])["hooks"]) == EVENTS  # kept up to date here
+
+
+def test_nothing_to_paste_when_settings_local_json_has_the_hooks(env):
+    assert run(env).returncode == 0
+    (env["cfg"] / "settings.json").rename(env["cfg"] / "settings.local.json")
+    lifeos(env, system={"hooks": {}})
+    r = run(env)
+    assert r.returncode == 0 and "warning" not in r.stderr
 
 
 def test_hooks_in_the_lifeos_overlay_are_not_added_to_settings_json_again(env):
@@ -967,7 +997,7 @@ def test_old_hooks_in_the_lifeos_overlay_get_the_entries_to_replace_them_with(en
 
 
 def test_uninstall_says_that_the_lifeos_overlay_still_has_the_hooks(env):
-    overlay = lifeos(env)
+    overlay = lifeos(env, system={"hooks": {}})
     overlay.write_text(json.dumps(snippet(run(env).stderr)))
     r = run(env, "--uninstall")
     assert r.returncode == 0 and str(overlay) in r.stdout and hook_commands(load(env["cfg"])) == []

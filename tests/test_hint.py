@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -628,6 +629,14 @@ class Session:
 
     def __init__(self, path, cwd):
         self.path, self.cwd, self.n = path, cwd, 0
+        self.env = {"COMMONBOOK_HINT_STATE_DIR": str(path.parent / "state")}
+
+    def judge(self, event):
+        event["tool_use_id"] = f"toolu_{self.n + 1}"  # the id that call() gives it next
+        out = run_hook(event, self.env)
+        if out:
+            remember(self.path, out)
+        return out and out["hookSpecificOutput"]["additionalContext"]
 
     def add(self, *entries):
         with self.path.open("a", encoding="utf-8") as handle:
@@ -650,21 +659,17 @@ class Session:
     def write(self, relative):
         """Let the hook judge the Write, then carry it out. Returns the hint, or None."""
         path = self.cwd / relative
-        out = run_hook(write_event(path, self.path, cwd=self.cwd))
-        if out:
-            remember(self.path, out)
+        hint = self.judge(write_event(path, self.path, cwd=self.cwd))
         existed = path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x")
         self.call("Write", {"file_path": str(path)}, {"type": "update" if existed else "create"})
-        return out and out["hookSpecificOutput"]["additionalContext"]
+        return hint
 
     def bash(self, command):
-        out = run_hook(bash_event(command, self.path, self.cwd))
-        if out:
-            remember(self.path, out)
+        hint = self.judge(bash_event(command, self.path, self.cwd))
         self.call("Bash", {"command": command})
-        return out and out["hookSpecificOutput"]["additionalContext"]
+        return hint
 
 
 @pytest.fixture
@@ -692,6 +697,84 @@ def test_what_counts_as_another_component(session, first, second):
     session.search()
     assert session.write(first) is None
     assert session.write(second) is not None
+
+
+def existing(session, *names):
+    for name in names:
+        (session.cwd / name).parent.mkdir(parents=True, exist_ok=True)
+        (session.cwd / name).write_text("x")
+
+
+def test_maintenance_uses_up_no_search_and_gets_no_hint(session):
+    existing(session, "src/app/main.py", "skills/pdf/SKILL.md")
+    session.search()
+    for name in ("src/app/one.py", "src/app/two.py", "skills/pdf/a.py", "skills/pdf/b.py"):
+        assert session.write(name) is None
+    assert session.write("tools/a.sh") is None  # what the search was for
+    assert session.write("src/app/three.py") is None
+    assert session.write("tools/b.sh") is not None
+
+
+@pytest.mark.parametrize("command", [
+    "echo '# x' >> scripts/old.sh", "cp /srv/fixed.sh scripts/old.sh", "sed s/a/b/ scripts/old.sh > scripts/o.tmp && mv scripts/o.tmp scripts/old.sh",
+])
+def test_changing_a_file_in_the_shell_uses_up_no_search(session, command):
+    existing(session, "scripts/old.sh")
+    session.search()
+    assert session.bash(command) is None
+    assert session.write("tools/a.sh") is None
+
+
+def test_a_moved_pattern_still_counts_when_its_sources_are_gone(session):
+    existing(session, "in/a.sh")
+    session.search()
+    assert session.bash("cp in/*.sh tools/") is None
+    (session.cwd / "in/a.sh").unlink()
+    assert session.write("tools/z.sh") is not None
+
+
+def test_what_was_new_is_remembered_in_a_private_file(session, tmp_path):
+    session.write("tools/a.sh")
+    (file,) = (tmp_path / "state").glob("*.new.json")
+    assert file.stat().st_mode & 0o777 == 0o600
+    assert json.loads(file.read_text()) == {"id": "toolu_1", "new": [str(session.cwd / "tools/a.sh")]}
+
+
+@pytest.mark.parametrize("command", [
+    "mv deploy.sh release.sh", "mv ./deploy.sh ./release.sh", "cp tools/x.py tools/x_old.py", "cp tools/x.py tools/x.bak.py",
+    "cp deploy.sh deploy_backup.sh", "cp deploy.sh backup/deploy.sh", "mv x.py.bak x.py", "cp deploy.sh deploy-20260101.sh",
+])
+def test_a_rename_a_backup_and_a_restore_make_nothing_new(session, command):
+    existing(session, "deploy.sh", "tools/x.py", "x.py.bak")
+    assert session.bash(command) is None
+
+
+def test_a_copy_under_a_new_name_is_new(session):
+    existing(session, "deploy.sh")
+    assert session.bash("cp deploy.sh rollback.sh") is not None
+
+
+@pytest.mark.parametrize("command", [
+    "cat <<EOF" + "\n" * 20000 + "cp a tools/b.sh", "cat <<Ax\n" * 3000 + "cp a tools/b.sh",
+])
+def test_a_heredoc_without_an_end_is_read_quickly(command, tmp_path):
+    started = time.monotonic()
+    hint.shell_placed_files(command, str(tmp_path))
+    hint.shell_created_files(command, str(tmp_path))
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("prompt", [
+    "create an AGENTS.md for this repo", "Add an AGENTS.md", "write an AGENTS.md file", "the design tool is broken again"])
+def test_an_agents_file_is_not_an_agent(prompt):
+    assert not hint.build_intent(prompt)
+
+
+@pytest.mark.parametrize("prompt", [
+    "design an agent that reviews PRs", "help me design a product owner agent", "ik denk na over een product owner agent",
+    "ontwerp een agent die PR's nakijkt"])
+def test_designing_an_agent_is_building_one(prompt):
+    assert hint.build_intent(prompt)
 
 
 def test_two_searches_up_front_cover_two_components(session):
