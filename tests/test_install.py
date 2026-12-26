@@ -933,17 +933,21 @@ def test_no_warning_about_a_generated_file_on_a_plain_claude_code(env):
 
 
 @pytest.mark.parametrize("dry", [True, False])
-@pytest.mark.parametrize("system, merge", [({"hooks": {}}, ADDS), ({"hooks": {}}, KEEPS), ({}, "older still")])
+@pytest.mark.parametrize("system, merge", [
+    ({"hooks": {"Stop": [], "PreToolUse": []}}, ADDS), ({"hooks": {"Stop": []}}, KEEPS), ({}, "older still")])
 def test_a_warning_when_lifeos_will_drop_the_hooks(env, dry, system, merge):
     overlay = lifeos(env, system=system, merge=merge)
     r = run(env, *(["--dry-run"] if dry else []))
     assert r.returncode == 0, r.stderr
     assert "warning:" in r.stderr and str(overlay) in r.stderr and "can be gone" in r.stderr
     hooks = snippet(r.stderr)["hooks"]
-    assert set(hooks) == EVENTS and all(h["__merge"] == "append" and len(h["values"]) == 1 for h in hooks.values())
+    # "append" only where LifeOS has a list to append to: without one, some versions copy the marker into settings.json
+    assert set(hooks) == EVENTS and {e for e, h in hooks.items() if isinstance(h, dict)} == set(system.get("hooks", {}))
+    assert all(h["__merge"] == "append" for h in hooks.values() if isinstance(h, dict))
+    hooks = {e: h["values"] if isinstance(h, dict) else h for e, h in hooks.items()}
     assert overlay.read_text() == "{}"  # the user's own file: the installer only says what to add
     if not dry:  # the same text as in settings.json: LifeOS keeps one of two identical entries
-        assert json.dumps({e: h["values"] for e, h in hooks.items()}) == json.dumps(load(env["cfg"])["hooks"])
+        assert json.dumps(hooks) == json.dumps(load(env["cfg"])["hooks"])
 
 
 @pytest.mark.parametrize("merge", [ADDS, KEEPS])

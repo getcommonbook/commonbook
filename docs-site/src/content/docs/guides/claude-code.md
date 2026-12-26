@@ -139,7 +139,8 @@ The entries look like this, one for each of the four events (`UserPromptSubmit`,
 }
 ```
 
-`"__merge": "append"` adds the entry to the hooks LifeOS has for that event. Copy the entries as the installer prints them:
+`"__merge": "append"` adds the entry to the hooks LifeOS has for that event. For an event that LifeOS has no hooks for, the
+installer prints a plain list instead, because some versions cannot append to nothing. Copy the entries as the installer prints them:
 LifeOS drops the second of two identical entries, but an entry that differs in anything makes the hook run twice.
 
 The installer never writes to `settings.user.json`. It warns you when the entries there are not those of the installed version.

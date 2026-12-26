@@ -280,8 +280,10 @@ warn_generated() { # $1 = the events that are in settings.local.json, the rest =
   fi
   {
     echo "warning: $why"
-    printf '%s' "$wanted" | jq '{hooks: map_values({__merge: "append", values: .})}'
-    echo "If that file already has an entry for one of these events, add the values to that entry."
+    # "append" only for an event LifeOS has a list for: without one, some versions copy the marker into settings.json.
+    printf '%s' "$wanted" | jq --slurpfile sys "$LIFEOS_SYSTEM" '{hooks: with_entries(
+      .key as $ev | if ($sys[0].hooks[$ev]? | type) == "array" then .value = {__merge: "append", values: .value} else . end)}'
+    echo "If that file already has an entry for one of these events, add the new one to its list."
   } >&2
 }
 
