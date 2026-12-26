@@ -899,3 +899,109 @@ def test_dry_run_uninstall_keeps_the_state_folder(env):
     r = run(env, "--uninstall", "--dry-run")
     assert r.returncode == 0 and "state: would remove" in r.stdout
     assert state.is_dir()
+
+
+# --- a settings.json that LifeOS generates ---------------------------------------------------------------
+
+EVENTS = {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}
+
+
+ADDS = "export const INSTALLER_OWNED_KEYS = [];\nexport function mergeInstalledHooks() {}\n"
+KEEPS = "export const INSTALLER_OWNED_KEYS = [];\n"  # an older one: any hooks in the overlay replace the installed ones
+
+
+def lifeos(env, system=None, merge=ADDS):
+    """Make the config folder look like one of LifeOS. Returns the overlay: the user's own part of the settings."""
+    cfg = env["cfg"]
+    (cfg / "LIFEOS/TOOLS").mkdir(parents=True)
+    (cfg / "LIFEOS/USER/CONFIG").mkdir(parents=True)
+    (cfg / "LIFEOS/TOOLS/MergeSettings.ts").write_text(merge)
+    (cfg / "settings.system.json").write_text(json.dumps(system or {"env": {}}))
+    overlay = cfg / "LIFEOS/USER/CONFIG/settings.user.json"
+    overlay.write_text("{}")
+    return overlay
+
+
+def snippet(stderr: str) -> dict:
+    """The JSON the warning tells the user to add."""
+    return json.JSONDecoder().raw_decode(stderr[stderr.index("\n{\n") + 1 :])[0]
+
+
+def test_no_warning_about_a_generated_file_on_a_plain_claude_code(env):
+    r = run(env)
+    assert "LifeOS" not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize("system, merge", [
+    ({"hooks": {"Stop": [], "PreToolUse": []}}, ADDS), ({"hooks": {"Stop": []}}, KEEPS), ({}, "older still")])
+def test_a_warning_when_lifeos_will_drop_the_hooks(env, dry, system, merge):
+    overlay = lifeos(env, system=system, merge=merge)
+    r = run(env, *(["--dry-run"] if dry else []))
+    assert r.returncode == 0, r.stderr
+    assert "warning:" in r.stderr and str(overlay) in r.stderr and "can be gone" in r.stderr
+    hooks = snippet(r.stderr)["hooks"]
+    # "append" only where LifeOS has a list to append to: without one, some versions copy the marker into settings.json
+    assert set(hooks) == EVENTS and {e for e, h in hooks.items() if isinstance(h, dict)} == set(system.get("hooks", {}))
+    assert all(h["__merge"] == "append" for h in hooks.values() if isinstance(h, dict))
+    hooks = {e: h["values"] if isinstance(h, dict) else h for e, h in hooks.items()}
+    assert overlay.read_text() == "{}"  # the user's own file: the installer only says what to add
+    if not dry:  # the same text as in settings.json: LifeOS keeps one of two identical entries
+        assert json.dumps(hooks) == json.dumps(load(env["cfg"])["hooks"])
+
+
+@pytest.mark.parametrize("merge", [ADDS, KEEPS])
+def test_nothing_to_paste_when_this_lifeos_keeps_installed_hooks(env, merge):
+    lifeos(env, merge=merge)
+    r = run(env)
+    assert "warning:" in r.stderr and "keeps the hooks" in r.stderr and "\n{\n" not in r.stderr
+    assert ("replace every other hook" in r.stderr) == (merge == KEEPS)
+    assert set(load(env["cfg"])["hooks"]) == EVENTS
+
+
+def test_an_overlay_with_hooks_of_its_own_gets_ours_when_they_replace_the_installed_ones(env):
+    overlay = lifeos(env, merge=KEEPS)
+    overlay.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+    r = run(env)
+    assert "can be gone" in r.stderr and set(snippet(r.stderr)["hooks"]) == EVENTS
+
+
+def test_old_hooks_in_the_overlay_of_a_lifeos_that_adds_them_have_to_go(env):
+    overlay = lifeos(env)
+    old = {"hooks": [{"type": "command", "command": 'python3 "/x/commonbook_hint.py"', "timeout": 5}]}
+    overlay.write_text(json.dumps({"hooks": {"Stop": [old]}}))
+    r = run(env)
+    assert "warning:" in r.stderr and "run twice" in r.stderr and "\n{\n" not in r.stderr
+    assert set(load(env["cfg"])["hooks"]) == EVENTS  # kept up to date here
+
+
+def test_nothing_to_paste_when_settings_local_json_has_the_hooks(env):
+    assert run(env).returncode == 0
+    (env["cfg"] / "settings.json").rename(env["cfg"] / "settings.local.json")
+    lifeos(env, system={"hooks": {}})
+    r = run(env)
+    assert r.returncode == 0 and "warning" not in r.stderr
+
+
+def test_hooks_in_the_lifeos_overlay_are_not_added_to_settings_json_again(env):
+    overlay = lifeos(env, system={"hooks": {}})
+    overlay.write_text(json.dumps(snippet(run(env, "--dry-run").stderr)))
+    r = run(env)
+    assert r.returncode == 0 and "warning" not in r.stderr
+    assert str(overlay) in r.stdout and not (env["cfg"] / "settings.json").exists()
+
+
+def test_old_hooks_in_the_lifeos_overlay_get_the_entries_to_replace_them_with(env):
+    overlay = lifeos(env, system={"hooks": {}})
+    old = {"hooks": [{"type": "command", "command": 'python3 "/x/commonbook_hint.py"', "timeout": 5}]}
+    overlay.write_text(json.dumps({"hooks": {"Stop": [old]}}))  # a plain list is allowed there too
+    r = run(env)
+    assert "warning:" in r.stderr and "replace them" in r.stderr and set(snippet(r.stderr)["hooks"]) == EVENTS
+    assert not (env["cfg"] / "settings.json").exists()
+
+
+def test_uninstall_says_that_the_lifeos_overlay_still_has_the_hooks(env):
+    overlay = lifeos(env, system={"hooks": {}})
+    overlay.write_text(json.dumps(snippet(run(env).stderr)))
+    r = run(env, "--uninstall")
+    assert r.returncode == 0 and str(overlay) in r.stdout and hook_commands(load(env["cfg"])) == []

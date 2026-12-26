@@ -150,6 +150,10 @@ DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
 DST_SCAN="$DST_HOOKDIR/$SCAN_NAME"
 SETTINGS="$CFG/settings.json"
 SETTINGS_LOCAL="$CFG/settings.local.json"  # entries may have been moved there by hand
+# LifeOS makes settings.json again at every start, from these two files. The second one is the user's own.
+LIFEOS_SYSTEM="$CFG/settings.system.json"
+LIFEOS_MERGE="$CFG/LIFEOS/TOOLS/MergeSettings.ts"
+LIFEOS_OVERLAY="$CFG/LIFEOS/USER/CONFIG/settings.user.json"
 # Harmless when the file is gone: `python3 missing.py` exits with 2, which Claude Code takes as "block this prompt".
 HOOK_CMD="[ ! -r \"$DST_HOOK\" ] || python3 \"$DST_HOOK\""
 OLD_HOOK_CMD="python3 \"$DST_HOOK\""  # what installs before that registered
@@ -220,6 +224,67 @@ def clean:
 settings_has_ours() { # $1 = settings file
   [ -f "$1" ] || return 1
   jq -e "$JQ_COMMON"'[.hooks[]?[]? | .hooks?[]? | select(ours)] | length > 0' "$1" >/dev/null 2>&1
+}
+
+# ---- a settings.json that LifeOS generates
+
+settings_generated() { [ -f "$LIFEOS_SYSTEM" ] && [ -f "$LIFEOS_MERGE" ]; }
+
+# Our entries in LifeOS's overlay, as {event: [entry]}. An event there is a list or {"__merge": "append", "values": [...]}.
+JQ_OVERLAY="$JQ_COMMON"'[.hooks | objects | to_entries[]
+  | .value |= [(if type == "object" then .values else . end)[]? | select(any(.hooks?[]?; ours))]
+  | select(.value | length > 0)] | from_entries'
+
+overlay_has_ours() {
+  settings_generated && [ -f "$LIFEOS_OVERLAY" ] && jq -e "$JQ_OVERLAY | length > 0" "$LIFEOS_OVERLAY" >/dev/null 2>&1
+}
+
+has_no_hooks() { [ ! -f "$1" ] || jq -e 'has("hooks") | not' "$1" >/dev/null 2>&1; }
+
+# What this LifeOS does with hooks that are in settings.json when it makes that file again:
+#   adds      keeps them, and adds those of the overlay
+#   replaces  keeps them as long as the overlay has no hooks at all: one there and all of these are gone
+#   drops     may not keep them; the overlay is the place
+lifeos_hooks() {
+  if ! has_no_hooks "$LIFEOS_SYSTEM" || ! grep -q INSTALLER_OWNED_KEYS "$LIFEOS_MERGE"; then echo drops
+  elif grep -q mergeInstalledHooks "$LIFEOS_MERGE"; then echo adds
+  elif has_no_hooks "$LIFEOS_OVERLAY"; then echo replaces
+  else echo drops
+  fi
+}
+
+# Says what to do about it. The overlay is the user's own file, so nothing is written to it.
+warn_generated() { # $1 = the events that are in settings.local.json, the rest = the other jq arguments of JQ_INSTALL
+  local moved="$1" wanted why how
+  shift
+  settings_generated || return 0
+  how="$(lifeos_hooks)"
+  if overlay_has_ours; then moved="[]"; fi
+  wanted="$(echo '{}' | jq "$@" --argjson elsewhere "$moved" "$JQ_INSTALL" | jq '.hooks // {}')"
+  if [ "$(printf '%s' "$wanted" | jq 'length')" -eq 0 ]; then return 0; fi
+  if overlay_has_ours; then
+    if [ "$(jq -S -c "$JQ_OVERLAY" "$LIFEOS_OVERLAY")" = "$(printf '%s' "$wanted" | jq -S -c .)" ]; then return 0; fi
+    if [ "$how" = adds ]; then
+      echo "warning: take the Commonbook hooks out of $LIFEOS_OVERLAY: they are not those of this version, and this LifeOS adds them to the ones in $SETTINGS, so the hook would run twice." >&2
+      return 0
+    fi
+    why="the Commonbook hooks in $LIFEOS_OVERLAY are not those of this version. In that file, replace them with:"
+  elif [ "$how" = drops ]; then
+    why="LifeOS generates $SETTINGS at every start, so hooks that are only there can be gone after the next one. Add them to $LIFEOS_OVERLAY:"
+  else
+    echo "warning: LifeOS generates $SETTINGS at every start. This LifeOS keeps the hooks that are in it. Another version may not, so run this again after an update of LifeOS." >&2
+    if [ "$how" = replaces ]; then
+      echo "Do not add them to $LIFEOS_OVERLAY: with this LifeOS, hooks there replace every other hook." >&2
+    fi
+    return 0
+  fi
+  {
+    echo "warning: $why"
+    # "append" only for an event LifeOS has a list for: without one, some versions copy the marker into settings.json.
+    printf '%s' "$wanted" | jq --slurpfile sys "$LIFEOS_SYSTEM" '{hooks: with_entries(
+      .key as $ev | if ($sys[0].hooks[$ev]? | type) == "array" then .value = {__merge: "append", values: .value} else . end)}'
+    echo "If that file already has an entry for one of these events, add the new one to its list."
+  } >&2
 }
 
 # Called before anything is changed: a settings file jq cannot read is one the hook entries cannot be taken out of.
@@ -566,6 +631,9 @@ if [ "$UNINSTALL" -eq 1 ]; then
       note_change "settings: $PREFIX remove Commonbook hook entries from $file"
     fi
   done
+  if overlay_has_ours; then
+    note_info "settings: take the Commonbook hook entries out of $LIFEOS_OVERLAY yourself, or LifeOS adds them again when it starts"
+  fi
   uninstall_skill
   uninstall_hint_config
   uninstall_state
@@ -591,9 +659,13 @@ else
     fi
     note_info "settings: $SETTINGS_LOCAL has Commonbook hook entries; none of those is added to $SETTINGS"
   fi
-  if apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
+  if overlay_has_ours && [ "$(lifeos_hooks)" = drops ]; then
+    # An entry here that differs from the one there in anything would make the hook run twice.
+    note_info "settings: $LIFEOS_OVERLAY has Commonbook hook entries and LifeOS copies them to $SETTINGS when it starts; nothing is changed there"
+  elif apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
+  warn_generated "$moved" "${jq_args[@]}"
   install_mcp
 fi
 

@@ -1,6 +1,6 @@
 ---
 name: search-before-you-build
-description: At the start of a task that touches tooling, and before writing a new script, skill, MCP server, CLI or tool, ask Commonbook what your organisation already has and who owns it, then reuse or extend what fits with its owner. USE WHEN starting a task you might otherwise do by hand (investigating, checking, operating, automating); about to create a new script, tool, skill, MCP server, CLI, exporter, integration, automation or helper; "write a script that", "build a tool for", "make a skill for"; "which of my skills are not in Commonbook", "scan my skills", "never ask about this skill again", "which skills do I skip", "ask about this skill again", "stop skipping"; before adding a dependency-sized piece of code. NOT FOR editing existing files in the current repo, one-line shell commands, or searching notes and documentation (use your notes search).
+description: At the start of a task that touches tooling, and before writing a new script, skill, MCP server, CLI or tool, ask Commonbook what your organisation already has and who owns it, then reuse or extend what fits with its owner. USE WHEN starting a task you might otherwise do by hand (investigating, checking, operating, automating); about to create a new script, tool, skill, agent, MCP server, CLI, exporter, integration, automation or helper; "write a script that", "build a tool for", "make a skill for"; "which of my skills are not in Commonbook", "scan my skills", "never ask about this skill again", "which skills do I skip", "ask about this skill again", "stop skipping"; before adding a dependency-sized piece of code. NOT FOR editing existing files in the current repo, one-line shell commands, or searching notes and documentation (use your notes search).
 ---
 
 # Search before you build
@@ -10,7 +10,7 @@ Commonbook lists the skills and MCP servers your organisation approved, and more
 ## Ideal State
 
 - At the start of a task that touches tooling, what already exists for it is known: from the hook's lines, or from `find_existing` with the task in one plain sentence.
-- Before a new script, skill, MCP server, CLI or tool is written, `find_existing` was called with the intent in one plain sentence.
+- Before a new script, skill, agent, MCP server, CLI or tool is written, `find_existing` was called with the intent in one plain sentence, once for each of them.
 - When a hit fits, it was used or reused as is, or extended together with its owner, instead of rebuilt or redone by hand.
 - When nothing fits (`find_existing` found nothing, or nothing that matched strongly enough), building your own is fine.
 - After a new skill was written for the user, they were asked once whether it may be shared through Commonbook (only when `share_skill` is available). A `[commonbook:share]` line from the hook is that question, or asks for the periodic scan of all their skills.

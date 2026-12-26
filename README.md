@@ -48,6 +48,8 @@ Forge URLs in `repos.yaml` must be `https://`; set `allow_http: true` on a sourc
 
 **Privacy first.** With the hook on, the first 1000 characters of each task prompt (fenced code blocks removed) go to your Commonbook server, together with your token (which names the agent), the least similarity a hit needs and the version of the hook. The server stores them as a search for `COMMONBOOK_SEARCH_RETENTION_DAYS` days (default 30, `0` keeps them forever). The hook does not scan for secrets. The reuse signals carry no prompt text: only the hit's repo, kind and path, a hashed session id, the tool family and a time, or the name of a shared skill of which an installed copy was started. Turn it off with `COMMONBOOK_HINT=0` (or `install.sh --uninstall`); skip the prompt text but keep the plain hint by installing without `--url`; drop the signals with `COMMONBOOK_HINT_SIGNALS=0`. Details: [What leaves your machine](docs-site/src/content/docs/guides/claude-code.md#what-leaves-your-machine).
 
+**Adding only the MCP server** (`claude mcp add`, `.mcp.json`) gives the agent the tools, but no hook and no skill: no hints and no reminders. Use the installer to get all three.
+
 One command installs the `search-before-you-build` skill, a small hint hook and, if you give it a URL and a token file, the MCP server (user scope). Needs `jq` and `python3`. It is safe to run twice, also with another `--url` to move to another server; `--dry-run` shows what would change and `--uninstall` removes it again.
 
 ```sh
@@ -58,6 +60,8 @@ It writes to `${CLAUDE_CONFIG_DIR:-~/.claude}` and backs up `settings.json` befo
 
 `--url` should be `https://`: plain `http://` is only accepted for `localhost`, `127.0.0.1` and `::1`, unless you pass `--allow-insecure-http` (the token then crosses the network in clear text).
 
+LifeOS generates `settings.json` at every start, and some versions drop the hooks that way. The installer recognises that and says what to do: see [With LifeOS](docs-site/src/content/docs/guides/claude-code.md#with-lifeos).
+
 With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 600): the hint URL (`/hint` in place of `/mcp`) and the path of the token file, never the token itself.
 
 ### What the hook does
@@ -65,8 +69,8 @@ With `--url` the installer also writes `~/.claude/commonbook/hint.json` (mode 60
 The hook (`hooks/commonbook_hint.py`, Python 3.9+, stdlib only) never blocks and always exits 0.
 
 - **Every task prompt** (four words or more, not a slash command): it asks the server's `POST /hint` (at most 2 s in total) and puts the closest skills, MCP servers and other indexed work into the agent's context, as one quoted line each. Only hits with a cosine similarity of at least 0.40 (`COMMONBOOK_HINT_MIN_SIM`) count, and each hit is shown once per session. This keeps working after the agent has called `find_existing`: every new task in the session gets what exists for it. A prompt that asks for no new work gets nothing, and items from test and attachment folders are left out: see [When you get no hint](docs-site/src/content/docs/guides/claude-code.md#when-you-get-no-hint).
-- **A build prompt** ("write a script that…", "maak een skill voor…") also gets a reminder to call `find_existing`. The hook does not ask the agent to call `report_outcome`; that tool stays, optional.
-- **A new reusable file** (Write, or a shell `>`, `>>` or `tee` that creates a script, a `SKILL.md` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file and at most three per session. Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, by default `/tmp`, `$TMPDIR` and the like) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
+- **A build prompt** ("write a script that…", "maak een skill voor…", "I'm thinking about a product owner agent") also gets a reminder to call `find_existing`. The hook does not ask the agent to call `report_outcome`; that tool stays, optional.
+- **A new reusable file** (Write, or a shell `>`, `>>`, `tee`, `cp`, `mv` or `install` that creates a script, a `SKILL.md`, an agent in `.claude/agents/` or a file under `scripts/`, `tools/`, `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file. One `find_existing` call covers one new component, such as a skill folder or an agent: the next one gets a reminder again, unless the agent searched again. After three reminders in a row without a call the hook is quiet until the next call ([details](docs-site/src/content/docs/guides/claude-code.md#when-a-new-file-gets-a-reminder)). Files under temp folders (`COMMONBOOK_HINT_TEMP_ROOTS`, by default `/tmp`, `$TMPDIR` and the like) and scratchpads never count, nor do redirects inside quotes (`ssh host 'cat > x'`) or paths the shell decides at run time.
 - **No server, no answer or no `hint.json`**: a short plain hint, once per session.
 - **After a tool call** (`PostToolUse` on the file tools, `Bash`, `Skill`, `WebFetch` and MCP tools): when the call refers to a hit the hook showed earlier in the session, it tells the server once that the hit was used (see below).
 - **At the end of a turn** (`Stop`): when a new skill appeared in `~/.claude/skills`, and every 7 days for all skills that are not in Commonbook yet, the agent asks which may be shared. "Never ask again" puts a skill on a skip list (`commonbook_skills.py --skip NAME`, undo with `--unskip`). The hook itself sends nothing for this; the scan, which the agent runs as a command, sends names and descriptions. `COMMONBOOK_HINT_SCAN_DAYS=0` stops the periodic scan, `COMMONBOOK_HINT_SHARE=0` both.

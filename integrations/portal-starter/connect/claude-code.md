@@ -23,9 +23,16 @@ git clone https://github.com/getcommonbook/commonbook.git
 commonbook/integrations/claude-code/install.sh --url {{mcp_url}} --token-file ~/.commonbook.token
 ```
 
+Does the address above start with `http://`, and is it not `localhost`? Then the installer stops, because your token would
+cross the network unencrypted. Ask the AI platform team for an `https://` address. If they say that plain HTTP is fine on your
+network, add `--allow-insecure-http` to the second command.
+
 This installs the search-before-you-build skill, the hook and the connection to this Commonbook server. The
 token stays in its file: it is not put on a command line or into Claude Code's settings. It needs `jq` and
 `python3`; `--dry-run` shows what would change and `--uninstall` removes it again.
+
+Do not add only the MCP server (`claude mcp add`): your assistant then has the tools, but not the hook and the skill that
+make it look for existing work by itself.
 
 ## Check that it works
 

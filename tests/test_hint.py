@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -152,7 +153,7 @@ def test_script_is_stdlib_only_and_python39_syntax():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"fcntl", "hashlib", "json", "os", "re", "shlex", "stat", "sys", "threading", "time", "typing",
+    assert imported <= {"fcntl", "glob", "hashlib", "json", "os", "re", "shlex", "stat", "sys", "threading", "time", "typing",
                         "urllib"}
 
 
@@ -484,6 +485,376 @@ def test_plan_hint_once_and_write_hint_still_per_file(tmp_path, transcript):
     remember(transcript, first)
     assert run_hook(plan_event(BUILD_PLAN, transcript)) is None
     assert run_hook(write_event(tmp_path / "check-backups.sh", transcript)) is not None
+
+
+# --- agents ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prompt", [
+    "build a product owner agent",
+    "Create a subagent that reviews pull requests",
+    "write a new sub-agent for release notes",
+    "I need an agent for triaging tickets",
+    "I'm thinking about a Product Owner agent",
+    "I am thinking of a tool that lists all DNS records",
+    "we're considering an MCP server for the wiki",
+    "bouw een product owner agent",
+    "kun je een agent maken die de backlog bijhoudt?",
+    "ik denk aan een product owner agent",
+    "ik zit te denken over een agent voor de planning",
+])
+def test_a_prompt_about_a_new_agent_is_a_build_prompt(prompt):
+    assert hint.build_intent(prompt) is True
+
+
+@pytest.mark.parametrize("prompt", [
+    "why does the agent stop halfway?",
+    "restart the agent on host-b",
+    "fix the build agent",
+    "make a user agent string for the scraper",
+    "create an agent token for host-b",
+    "write a message to the agent",
+    "make the agent faster",
+    "I'm thinking about the agent we have",
+    "I'm not thinking about a new agent",
+    "what do you think about this tool?",
+    "ik denk aan de bestaande agent",
+])
+def test_a_prompt_about_an_existing_agent_is_not(prompt):
+    assert hint.build_intent(prompt) is False
+
+
+def test_thinking_about_an_agent_puts_a_commonbook_line_in_the_context():
+    out = run_hook(prompt_event("I'm thinking about a Product Owner agent"))
+    assert out["hookSpecificOutput"]["additionalContext"].startswith("[commonbook] ")
+
+
+@pytest.mark.parametrize("relative", [".claude/agents/product-owner.md", ".claude/agents/team/reviewer.md"])
+def test_a_new_agent_file_prints_a_hint(tmp_path, transcript, relative):
+    out = run_hook(write_event(tmp_path / relative, transcript))
+    assert os.path.basename(relative) in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_a_new_agent_file_in_the_users_own_config_folder_prints_a_hint(tmp_path, transcript):
+    env = {"HOME": str(tmp_path / "home"), "CLAUDE_CONFIG_DIR": str(tmp_path / "cfg")}
+    assert run_hook(write_event(tmp_path / "home/.claude/agents/po.md", transcript), env) is not None
+    assert run_hook(write_event(tmp_path / "cfg/agents/po.md", transcript), env) is not None
+
+
+@pytest.mark.parametrize("relative", ["docs/agents/architecture.md", ".claude/agents/README.md", ".claude/agents/notes.txt",
+                                      ".claude/plans/agent.md", "src/agents/prompt.md"])
+def test_other_files_about_agents_print_nothing(tmp_path, transcript, relative):
+    assert run_hook(write_event(tmp_path / relative, transcript)) is None
+
+
+# --- cp, mv and install ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("cp draft.md .claude/agents/po.md", ["/w/.claude/agents/po.md"]),
+    ("cp a.sh b.sh scripts", ["/w/scripts/a.sh", "/w/scripts/b.sh"]),
+    ("cp -r /src/pdf skills/", ["/w/skills/pdf"]),
+    ("cp -r /src/pdf/. skills/pdf/", ["/w/skills/pdf"]),
+    ("cp -t tools a.py", ["/w/tools/a.py"]),
+    ("cp --target-directory=tools a.py", ["/w/tools/a.py"]),
+    ("mv draft.sh tools/check.sh", ["/w/tools/check.sh"]),
+    ("install -m 755 check /srv/bin/check", ["/srv/bin/check"]),
+    ("install -Dm755 check /srv/bin/check", ["/srv/bin/check"]),
+    ("install -d /srv/bin && install check /srv/bin", ["/srv/bin/check"]),
+    ("mkdir -p .claude/agents && cp po.md .claude/agents", ["/w/.claude/agents/po.md"]),
+    ("cd /srv && cp a.py tools/", ["/srv/tools/a.py"]),
+    ("(cd /srv; cp a.py tools/); cp b.py tools/", ["/srv/tools/a.py", "/w/tools/b.py"]),
+    ('cp "my draft.md" ".claude/agents/po.md"', ["/w/.claude/agents/po.md"]),
+    ('cp x.sh "$HOME/work/bin/x.sh"', [os.path.expanduser("~/work/bin/x.sh")]),
+    ("cp x.sh ~/work/bin/", [os.path.expanduser("~/work/bin/x.sh")]),
+    ("sudo -u root cp x.sh /usr/local/bin/ 2>/dev/null", ["/usr/local/bin/x.sh"]),
+    ("X=1 \\cp -f x.sh \\\n  tools/x.sh", ["/w/tools/x.sh"]),
+    ("if true; then cp x.sh tools/x.sh; fi", ["/w/tools/x.sh"]),
+    ("bash -c 'cp x.sh tools/x.sh'", ["/w/tools/x.sh"]),
+    # somewhere else, not a copy, or decided by the shell at run time
+    ("ssh host 'cp x.sh tools/x.sh'", []),
+    ("ssh host cp x.sh tools/x.sh", []),
+    ("docker cp x.sh box:/tools/x.sh; git mv a.py b.py; pip install tools/x; apt install cp mv", []),
+    ("echo cp a.sh tools/b.sh # cp c.sh tools/d.sh", []),
+    ("cat <<'EOF'\ncp a.sh tools/b.sh\nEOF", []),
+    ('cp x.sh "$D/x.sh"; cp "$f" tools/; cp x.sh $(pwd)/tools/x.sh', []),
+    ("cd $SP && cp a.py tools/a.py", []),
+    ("cp a.py", []),
+    # a backup
+    ("cp tools/x.py tools/x.py.bak; cp tools/x.py /b/tools/x.py.bak-20260101; cp -r skills/pdf skills/pdf.old", []),
+    # a rename, a move within the project, and a copy under the same name of something that was a tool already
+    ("mv tools/a.sh tools/b.sh; mv src/a.py lib/a.py; mv skills/a skills/b", []),
+    ("cp -r /repo/skills/pdf /home/x/.claude/skills/; cp /repo/hooks/a.py /srv/hooks/a.py", []),
+    # but a copy under a new name is a new one, and so is a script from a temporary folder
+    ("cp tools/a.sh tools/b.sh", ["/w/tools/b.sh"]),
+    ("cp /tmp/tools/a.sh tools/a.sh; mv /tmp/b.py lib/b.py", ["/w/tools/a.sh", "/w/lib/b.py"]),
+])
+def test_shell_placed_files(command, expected, monkeypatch):
+    monkeypatch.delenv("COMMONBOOK_HINT_TEMP_ROOTS", raising=False)
+    assert hint.shell_placed_files(command, "/w") == expected
+
+
+def test_shell_placed_files_reads_the_disk_for_folders_and_globs(tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "out").mkdir()
+    for name in ("a.md", "b.md", "c.txt"):
+        (tmp_path / "in" / name).write_text("x")
+    assert hint.shell_placed_files("cp in/*.md out", str(tmp_path)) == [str(tmp_path / "out/a.md"), str(tmp_path / "out/b.md")]
+
+
+@pytest.mark.parametrize("command", ["cp", "cp -t", "mv '", "install -m", "cp a b \\", "cp \x00 b/", "((((", "cd; cp a b", "cp -- a"])
+def test_shell_placed_files_survives_odd_commands(command):
+    assert isinstance(hint.shell_placed_files(command, "/w"), list)
+
+
+@pytest.mark.parametrize("command", ["cp draft.md .claude/agents/po.md", "mv draft.md .claude/agents/po.md",
+                                     "install -m 644 draft.md .claude/agents/po.md"])
+def test_an_agent_placed_from_the_shell_prints_a_hint(tmp_path, transcript, command):
+    (tmp_path / "draft.md").write_text("x")
+    out = run_hook(bash_event(command, transcript, tmp_path))
+    assert "po.md is a new file" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_a_copy_over_an_existing_file_prints_nothing(tmp_path, transcript):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "x.sh").write_text("x")
+    assert run_hook(bash_event("cp /elsewhere/x.sh tools/x.sh", transcript, tmp_path)) is None
+
+
+# --- again for each new component ------------------------------------------------------------------------
+
+
+class Session:
+    """A transcript that grows as Claude Code's does: every tool call that ran, its result, and the hook's own output."""
+
+    def __init__(self, path, cwd):
+        self.path, self.cwd, self.n = path, cwd, 0
+        self.env = {"COMMONBOOK_HINT_STATE_DIR": str(path.parent / "state")}
+
+    def judge(self, event):
+        event["tool_use_id"] = f"toolu_{self.n + 1}"  # the id that call() gives it next
+        out = run_hook(event, self.env)
+        if out:
+            remember(self.path, out)
+        return out and out["hookSpecificOutput"]["additionalContext"]
+
+    def add(self, *entries):
+        with self.path.open("a", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry) + "\n")
+
+    def call(self, name, tool_input, result=None, error=False):
+        self.n += 1
+        block = {"type": "tool_use", "id": f"toolu_{self.n}", "name": name, "input": tool_input}
+        self.add({"type": "assistant", "message": {"role": "assistant", "content": [block]}},
+                 {"type": "user", "toolUseResult": result or "ok", "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": block["id"], "is_error": error, "content": "ok"}]}})
+
+    def search(self, intent="something"):
+        self.call("mcp__commonbook__find_existing", {"intent": intent})
+
+    def say(self, text):
+        self.add({"type": "user", "message": {"role": "user", "content": text}})
+
+    def write(self, relative):
+        """Let the hook judge the Write, then carry it out. Returns the hint, or None."""
+        path = self.cwd / relative
+        hint = self.judge(write_event(path, self.path, cwd=self.cwd))
+        existed = path.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        self.call("Write", {"file_path": str(path)}, {"type": "update" if existed else "create"})
+        return hint
+
+    def bash(self, command):
+        hint = self.judge(bash_event(command, self.path, self.cwd))
+        self.call("Bash", {"command": command})
+        return hint
+
+
+@pytest.fixture
+def session(tmp_path, transcript):
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    return Session(transcript, cwd)
+
+
+def test_a_search_covers_one_component_and_the_next_one_gets_a_hint(session):
+    session.search()
+    assert session.write("skills/pdf/SKILL.md") is None
+    assert session.write("skills/pdf/scripts/run.py") is None  # the same skill
+    assert "invoice/SKILL.md is a new file" in session.write("skills/invoice/SKILL.md")
+    session.search()
+    assert session.write("skills/invoice/run.py") is None
+    assert "po.md" in session.write(".claude/agents/po.md")
+
+
+@pytest.mark.parametrize("first, second", [
+    ("scripts/a.sh", "scripts/b.sh"), ("a.sh", "b.sh"), (".claude/agents/a.md", ".claude/agents/b.md"),
+    ("tools/a/main.py", "tools/b/main.py"), ("lib/a/x.py", "lib/b/x.py"),
+])
+def test_what_counts_as_another_component(session, first, second):
+    session.search()
+    assert session.write(first) is None
+    assert session.write(second) is not None
+
+
+def existing(session, *names):
+    for name in names:
+        (session.cwd / name).parent.mkdir(parents=True, exist_ok=True)
+        (session.cwd / name).write_text("x")
+
+
+def test_maintenance_uses_up_no_search_and_gets_no_hint(session):
+    existing(session, "src/app/main.py", "skills/pdf/SKILL.md")
+    session.search()
+    for name in ("src/app/one.py", "src/app/two.py", "skills/pdf/a.py", "skills/pdf/b.py"):
+        assert session.write(name) is None
+    assert session.write("tools/a.sh") is None  # what the search was for
+    assert session.write("src/app/three.py") is None
+    assert session.write("tools/b.sh") is not None
+
+
+@pytest.mark.parametrize("command", [
+    "echo '# x' >> scripts/old.sh", "cp /srv/fixed.sh scripts/old.sh", "sed s/a/b/ scripts/old.sh > scripts/o.tmp && mv scripts/o.tmp scripts/old.sh",
+])
+def test_changing_a_file_in_the_shell_uses_up_no_search(session, command):
+    existing(session, "scripts/old.sh")
+    session.search()
+    assert session.bash(command) is None
+    assert session.write("tools/a.sh") is None
+
+
+def test_a_moved_pattern_still_counts_when_its_sources_are_gone(session):
+    existing(session, "in/a.sh")
+    session.search()
+    assert session.bash("cp in/*.sh tools/") is None
+    (session.cwd / "in/a.sh").unlink()
+    assert session.write("tools/z.sh") is not None
+
+
+def test_what_was_new_is_remembered_in_a_private_file(session, tmp_path):
+    session.write("tools/a.sh")
+    (file,) = (tmp_path / "state").glob("*.new.json")
+    assert file.stat().st_mode & 0o777 == 0o600
+    assert json.loads(file.read_text()) == {"id": "toolu_1", "new": [str(session.cwd / "tools/a.sh")]}
+
+
+@pytest.mark.parametrize("command", [
+    "mv deploy.sh release.sh", "mv ./deploy.sh ./release.sh", "cp tools/x.py tools/x_old.py", "cp tools/x.py tools/x.bak.py",
+    "cp deploy.sh deploy_backup.sh", "cp deploy.sh backup/deploy.sh", "mv x.py.bak x.py", "cp deploy.sh deploy-20260101.sh",
+])
+def test_a_rename_a_backup_and_a_restore_make_nothing_new(session, command):
+    existing(session, "deploy.sh", "tools/x.py", "x.py.bak")
+    assert session.bash(command) is None
+
+
+def test_a_copy_under_a_new_name_is_new(session):
+    existing(session, "deploy.sh")
+    assert session.bash("cp deploy.sh rollback.sh") is not None
+
+
+@pytest.mark.parametrize("command", [
+    "cat <<EOF" + "\n" * 20000 + "cp a tools/b.sh", "cat <<Ax\n" * 3000 + "cp a tools/b.sh",
+])
+def test_a_heredoc_without_an_end_is_read_quickly(command, tmp_path):
+    started = time.monotonic()
+    hint.shell_placed_files(command, str(tmp_path))
+    hint.shell_created_files(command, str(tmp_path))
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("prompt", [
+    "create an AGENTS.md for this repo", "Add an AGENTS.md", "write an AGENTS.md file", "the design tool is broken again"])
+def test_an_agents_file_is_not_an_agent(prompt):
+    assert not hint.build_intent(prompt)
+
+
+@pytest.mark.parametrize("prompt", [
+    "design an agent that reviews PRs", "help me design a product owner agent", "ik denk na over een product owner agent",
+    "ontwerp een agent die PR's nakijkt"])
+def test_designing_an_agent_is_building_one(prompt):
+    assert hint.build_intent(prompt)
+
+
+def test_two_searches_up_front_cover_two_components(session):
+    session.search("read pdf invoices")
+    session.search("rotate the logs")
+    assert session.write("tools/pdf/main.py") is None
+    assert session.write("tools/logs/main.py") is None
+    assert session.write("tools/dns/main.py") is not None
+
+
+def test_the_same_search_in_other_words_counts_once(session):
+    session.search("a tool to read pdf invoices")
+    session.search("read pdf invoices tool")
+    assert session.write("tools/pdf/main.py") is None
+    assert session.write("tools/logs/main.py") is not None
+
+
+def test_the_search_that_answers_a_hint_does_not_cover_the_next_component(session):
+    assert session.write("tools/a/main.py") is not None
+    session.search()
+    assert session.write("tools/a/more.py") is None
+    assert session.write("tools/b/main.py") is not None
+
+
+def test_a_search_for_a_new_request_covers_its_component_whatever_came_before(session):
+    assert session.write("tools/a/main.py") is not None
+    session.say("now build a tool for the logs")
+    session.search()
+    assert session.write("tools/b/main.py") is None
+
+
+def test_after_a_search_a_new_file_in_a_component_that_was_there_already_is_maintenance(session):
+    (session.cwd / "skills/pdf").mkdir(parents=True)
+    (session.cwd / "skills/pdf/SKILL.md").write_text("x")
+    session.search()
+    assert session.write("tools/a.sh") is None
+    assert session.write("skills/pdf/scripts/new.py") is None
+
+
+def test_a_file_that_was_overwritten_or_a_call_that_failed_uses_up_no_search(session):
+    (session.cwd / "tools").mkdir()
+    (session.cwd / "tools/old.sh").write_text("x")
+    session.search()
+    assert session.write("tools/old.sh") is None
+    session.call("Write", {"file_path": str(session.cwd / "tools/refused.sh")}, error=True)
+    assert session.write("tools/new.sh") is None
+    assert session.write("tools/next.sh") is not None
+
+
+def test_components_placed_from_the_shell_count_too(session):
+    session.search()
+    assert session.bash("cp /elsewhere/a.md .claude/agents/a.md") is None
+    assert "b.md" in session.bash("cp /elsewhere/b.md .claude/agents/b.md")
+    session.search()
+    session.search("something else entirely")
+    assert "d.sh" in session.bash("printf x > scripts/c.sh && printf x > scripts/d.sh")
+
+
+def test_the_call_the_hook_judges_may_be_in_the_transcript_already(session):
+    session.search()
+    first, second = session.cwd / "tools/a.sh", session.cwd / "tools/b.sh"
+    session.add({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "now", "name": "Write", "input": {"file_path": str(first)}},
+        {"type": "tool_use", "id": "later", "name": "Write", "input": {"file_path": str(second)}}]}})
+    assert run_hook(dict(write_event(first, session.path, cwd=session.cwd), tool_use_id="now")) is None
+    assert run_hook(dict(write_event(second, session.path, cwd=session.cwd), tool_use_id="later")) is not None
+
+
+def test_the_most_hints_in_a_row_start_again_after_a_search(session):
+    given = [session.write(f"tools/{n}/main.py") is not None for n in "abcd"]
+    assert given == [True, True, True, False]
+    session.say("go on")
+    session.search()
+    assert session.write("tools/e/main.py") is None
+    assert session.write("tools/f/main.py") is not None
+
+
+def test_two_skills_without_a_search_both_get_a_hint(session):
+    assert "a/SKILL.md" in session.write("skills/a/SKILL.md")
+    assert "b/SKILL.md" in session.write("skills/b/SKILL.md")
 
 
 # --- task hint -------------------------------------------------------------------------------------------
