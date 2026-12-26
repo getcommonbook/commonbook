@@ -444,7 +444,7 @@ def _component(path: str, cwd: Any = None) -> Tuple[str, bool]:
         if parts[i].lower() in _ARTIFACT_DIRS:
             return os.sep.join(parts[: i + 2]), True
     folder = os.path.dirname(path)
-    if folder == root or isinstance(cwd, str) and folder == os.path.normpath(cwd):
+    if folder == root or not isinstance(cwd, str) or folder == os.path.normpath(cwd):
         return path, False
     return folder, False
 
@@ -1810,7 +1810,7 @@ def _paths_in_command(command: str, cwd: Any, depth: int = 0) -> List[List[str]]
     words: List[str] = []  # of the current simple command, without redirect targets
     before, changed, unsure, redirected, pos = "", False, False, False, 0
     after_failed_cd: Optional[Tuple[Any]] = None  # `cd x || y`: y runs where the cd failed, what follows runs in x
-    command = _HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0].replace("<<", " ", 1) + "\n", command) + "\n"
+    command = _HEREDOC.sub(" < ", _without_heredocs(command)) + "\n"
     while pos < len(command):
         if command[pos] == "#" and (pos == 0 or command[pos - 1] in " \t\n;&|("):
             pos = command.index("\n", pos)
