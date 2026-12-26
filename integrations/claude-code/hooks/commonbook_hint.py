@@ -4,13 +4,14 @@
 One stdlib-only script (Python 3.9+) for four hook events, dispatched on ``hook_event_name``:
 
 - UserPromptSubmit: when the prompt asks to build a new script, tool, skill, MCP server, CLI and the like
-  (English or Dutch), add a short hint to call ``find_existing`` first. Any other task prompt gets a task
+  (English or Dutch), or a new agent, add a short hint to call ``find_existing`` first. Any other task prompt gets a task
   hint once per session (until the agent has called ``find_existing``): look up which tools, skills,
   scripts and runbooks already exist before doing the work by hand.
 - PreToolUse (matcher ``Write|Bash|ExitPlanMode``): when the agent is about to create a new file that looks
-  like a reusable artifact (with Write, or with a shell redirect or ``tee``), or to leave plan mode with a
-  plan that builds new tooling, and has not called ``find_existing`` in this session, add a hint. One hint
-  per new file, at most MAX_WRITE_HINTS per session; files under temp folders and scratchpads never count.
+  like a reusable artifact or an agent (with Write, a shell redirect, ``tee``, ``cp``, ``mv`` or ``install``), and has not
+  called ``find_existing`` for that component, add a hint: one per new file, at most MAX_WRITE_HINTS in a row without a
+  call. One call covers one component (see Coverage). The same for leaving plan mode with a plan that builds new
+  tooling, when there was no call in the session at all. Files under temp folders and scratchpads never count.
 - PostToolUse (the file tools, Bash, Skill, WebFetch and MCP tools; install.sh has the matcher): when the tool call
   refers to a hit the hook showed earlier in this session, tell the server once per hit per session that the hit was
   used (see "Reuse signals").
@@ -64,6 +65,7 @@ The hook never blocks, never prints anything on stderr and always exits 0. Anyth
 missing fields, an unreadable transcript, a failed request, any exception) means the plain hint or no output.
 Set ``COMMONBOOK_HINT=0`` to switch it off.
 """
+import glob
 import hashlib
 import json
 import os
@@ -98,8 +100,8 @@ PROMPT_HINT = (
     " line and continue."
 )
 WRITE_HINT = (
-    WRITE_MARKER + " {name} is a new file that looks like a reusable script or tool, and find_existing has not"
-    " been called in this session. If this is new tooling, call find_existing (commonbook MCP server) with its"
+    WRITE_MARKER + " {name} is a new file that looks like a reusable script, tool, skill or agent, and find_existing has not"
+    " been called for it. If this is new tooling, call find_existing (commonbook MCP server) with its"
     " intent in one sentence first; reuse or extend a fitting hit with its owner."
     " If commonbook is unreachable, say so in one line and continue."
 )
@@ -149,7 +151,8 @@ HINT_TIMEOUT = 2.0  # seconds for the whole /hint request
 HINT_K = 3
 HINT_INTENT_CHARS = 1000
 DEFAULT_MIN_SIM = 0.40  # cosine similarity; measured 06-12 on the live index: unrelated prompts top out at 0.37, useful hits 0.40-0.70
-MAX_WRITE_HINTS = 3  # per session: one per new file, then quiet
+MAX_WRITE_HINTS = 3  # in a row without a find_existing call: one per new file, then quiet
+SAME_SEARCH = 0.5  # two searches that share at least this part of their words are one search in other words
 TASK_MIN_WORDS = 4  # "ok", "ja doe maar", "go on" are not tasks
 # Next to $TMPDIR; COMMONBOOK_HINT_TEMP_ROOTS (colon-separated) replaces all of them. /private and /var/folders: macOS.
 DEFAULT_TEMP_ROOTS = "/tmp:/var/tmp:/dev/shm:/private/tmp:/private/var/tmp:/var/folders:/private/var/folders"
@@ -172,6 +175,9 @@ _PHRASES = (
     (re.compile(r"\bwhip\s+up\b"), " whipup "),
     (re.compile(r"\bmake\s+(?:sure|certain)\b"), " makesure "),
     (re.compile(r"\b(?:would|i'd|we'd)\s+like\b"), " want "),
+    (re.compile(r"\bsub-agent"), " subagent"),
+    # "I'm thinking about a product owner agent", "ik denk aan een agent": wanting one, said carefully
+    (re.compile(r"\bthinking\s+(?:about|of)\b|\bconsidering\b|\b(?:denk|denken)\s+(?:aan|over)\b|\boverweeg\b"), " want "),
     (re.compile(r"\b(?:do|does|did)\s+not\b|\b(?:don't|doesn't|didn't)\b"), " dont "),
 )
 _TOKEN = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
@@ -200,11 +206,18 @@ _ARTIFACTS = frozenset(
     "script scripts scriptje scriptjes hulpscript tool tools tooltje tooltjes skill skills mcpserver mcp cli clis"
     " exporter exporters integration integrations integratie integraties automation automations automatisering"
     " automatiseringen helper helpers bot bots botje cronjob cronjobs hook hooks plugin plugins utility utilities"
-    " wrapper wrappers".split()
+    " wrapper wrappers agent agents agentje subagent subagents".split()
 )
+_AGENTS = frozenset("agent agents agentje subagent subagents".split())
 # A word right after the artifact that turns it into something else: "integration test", "tool call", "hook up".
 _NOT_AN_ARTIFACT_AFTER = frozenset(
     "test tests testing toets call calls use usage result results output error errors bug bugs issue ticket up".split()
+)
+
+# The same for an agent only: "an agent token". And the word before it: a "user agent" is a browser's name for itself.
+_NOT_AN_AGENT_AFTER = frozenset(
+    "token tokens key keys name names id string header account accounts session sessions message messages"
+    " bericht berichten".split()
 )
 
 _INDEFINITE = frozenset("a an een new nieuwe nieuw another some nog extra separate aparte own eigen".split())
@@ -234,6 +247,8 @@ def _tokens(prompt: str, limit: int) -> List[str]:
 
 def _is_artifact(tokens: Sequence[str], j: int) -> bool:
     if tokens[j] not in _ARTIFACTS:
+        return False
+    if tokens[j] in _AGENTS and (tokens[j - 1 : j] == ["user"] or tokens[j + 1 : j + 2] and tokens[j + 1] in _NOT_AN_AGENT_AFTER):
         return False
     return j + 1 >= len(tokens) or tokens[j + 1] not in _NOT_AN_ARTIFACT_AFTER
 
@@ -299,7 +314,7 @@ def _object_verb_match(tokens: Sequence[str], i: int) -> bool:
 
 def build_intent(prompt: str, limit: int = PROMPT_SCAN_CHARS) -> bool:
     """True when the text asks to build a new script, tool, skill, MCP server, CLI, exporter, integration,
-    automation, helper, bot, cron job or hook, in English or Dutch. Only the first ``limit`` characters count."""
+    automation, helper, bot, cron job, hook or agent, in English or Dutch. Only the first ``limit`` characters count."""
     if not isinstance(prompt, str) or not prompt.strip():
         return False
     tokens = _tokens(prompt, limit)
@@ -345,17 +360,39 @@ def _project_folders(path: str) -> set:
     return {p.lower() for p in folders}
 
 
-def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
-    """True when ``file_path`` does not exist yet and its name or folder says it is a reusable tool.
-
-    Test files, package boilerplate and scratch files are not reusable artifacts, wherever they live."""
-    if not isinstance(file_path, str) or not file_path:
-        return False
+def _absolute(file_path: str, cwd: Any = None) -> str:
     path = os.path.expanduser(file_path)
     if not os.path.isabs(path) and isinstance(cwd, str) and cwd:
         path = os.path.join(cwd, path)
-    if os.path.lexists(path):
+    return path
+
+
+def _is_agent_file(path: str) -> bool:
+    """An agent definition of Claude Code: a Markdown file below ``.claude/agents``, of a project or of the user. Any
+    other folder called agents says nothing (``docs/agents``, ``src/agents``)."""
+    norm = os.path.normpath(path)
+    parts = [p.lower() for p in re.split(r"[\\/]+", norm) if p]
+    if not parts or not parts[-1].endswith(".md") or parts[-1] in ("readme.md", "claude.md"):
         return False
+    folders = parts[:-1]
+    if any(pair == (".claude", "agents") for pair in zip(folders, folders[1:])):
+        return True
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    return bool(config) and norm.startswith(os.path.join(os.path.normpath(os.path.expanduser(config)), "agents") + os.sep)
+
+
+def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
+    """True when ``file_path`` does not exist yet and its name or folder says it is a reusable tool or an agent."""
+    if not isinstance(file_path, str) or not file_path:
+        return False
+    path = _absolute(file_path, cwd)
+    return not os.path.lexists(path) and _looks_reusable(path)
+
+
+def _looks_reusable(path: str) -> bool:
+    """Whether the name or folder of ``path`` says it is a reusable tool or an agent, whether it exists or not.
+
+    Test files, package boilerplate and scratch files are not reusable artifacts, wherever they live."""
     parts = [p for p in re.split(r"[\\/]+", path) if p]
     if not parts or _is_throwaway(path, parts):
         return False
@@ -366,8 +403,44 @@ def looks_like_new_artifact(file_path: str, cwd: Optional[str] = None) -> bool:
     return (
         os.path.splitext(name)[1].lower() in _CODE_EXTENSIONS
         or name == "SKILL.md"
+        or _is_agent_file(path)
         or bool(_project_folders(path) & _ARTIFACT_DIRS)
     )
+
+
+def _project_root(path: str) -> Optional[str]:
+    """The nearest folder above ``path`` that is a git checkout, or None."""
+    folder = os.path.dirname(os.path.normpath(path))
+    for _ in range(_CLONE_DEPTH_MAX):
+        if os.path.lexists(os.path.join(folder, ".git")):
+            return folder
+        if os.path.dirname(folder) == folder:
+            break
+        folder = os.path.dirname(folder)
+    return None
+
+
+def _component(path: str, cwd: Any = None) -> Tuple[str, bool]:
+    """What ``path`` is a part of, and whether a folder for tooling (or for agents) says so.
+
+    An agent file is one by itself. Below ``skills/``, ``tools/``, ``scripts/`` and so on it is the folder or file directly
+    in there (``skills/pdf``, ``scripts/rotate.sh``), looked for inside the project. Any other file belongs to its folder,
+    except directly in the project's root or the working folder, where each file stands alone."""
+    path = os.path.normpath(path)
+    if _is_agent_file(path):
+        return path, True
+    root = _project_root(path)
+    parts, home = path.split(os.sep), os.path.normpath(os.path.expanduser("~"))
+    start = len(root.split(os.sep)) if root and root != os.sep else 1
+    if path.startswith(home + os.sep):
+        start = max(start, len(home.split(os.sep)) + 1)  # ~/tools/x is a project: see _project_folders
+    for i in range(start, len(parts) - 1):
+        if parts[i].lower() in _ARTIFACT_DIRS:
+            return os.sep.join(parts[: i + 2]), True
+    folder = os.path.dirname(path)
+    if folder == root or isinstance(cwd, str) and folder == os.path.normpath(cwd):
+        return path, False
+    return folder, False
 
 
 def _read_tail(path: str, limit: int = TRANSCRIPT_TAIL_BYTES) -> str:
@@ -465,6 +538,122 @@ def write_hints_given(transcript: str) -> set:
     return set(_WRITE_HINT_NAME.findall(hook_text(transcript)))
 
 
+class Coverage:
+    """Which new components of this session a find_existing call was made for.
+
+    One call covers one component: the one that just got a hint in this turn, or else the next new one. Calls before the
+    first component add up, so an agent can search for two things and then build both, but the same search in other words
+    counts once. Everything is read from the transcript; nothing is stored."""
+
+    COVERED, HINTED, PAST = "covered", "hinted", "past"
+
+    def __init__(self) -> None:
+        self.searched = False
+        self.free = 0  # calls that no component has used yet
+        self.batch: List[set] = []  # the words of the calls since the last new component
+        self.seen: Dict[str, str] = {}
+        self.given: set = set()  # names that got a hint in this session
+        self.in_a_row: set = set()  # and those since the last call
+
+    def search(self, intent: Any) -> None:
+        self.searched, self.in_a_row = True, set()
+        words = set(_TOKEN.findall(intent.lower())) if isinstance(intent, str) else set()
+        repeated = any(words and len(words & old) >= SAME_SEARCH * len(words | old) for old in self.batch)
+        self.batch.append(words)
+        waiting = [key for key, state in self.seen.items() if state == self.HINTED]
+        for key in waiting:
+            self.seen[key] = self.COVERED
+        if not waiting and not repeated:
+            self.free += 1
+
+    def start(self, key: str) -> bool:
+        """A new component; True when a call covers it."""
+        if key not in self.seen:
+            self.seen[key] = self.COVERED if self.free else self.HINTED
+            self.free, self.batch = max(0, self.free - 1), []
+        return self.seen[key] == self.COVERED
+
+    def next_turn(self) -> None:
+        """The user asks something else: a call from here on is not about the components of before."""
+        for key, state in self.seen.items():
+            if state == self.HINTED:
+                self.seen[key] = self.PAST
+
+    def hinted(self, names: Sequence[str]) -> None:
+        self.given.update(names)
+        self.in_a_row.update(names)
+
+
+def _is_user_turn(entry: Dict[str, Any], content: Any) -> bool:
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
+        return False
+    if isinstance(content, str):
+        return True
+    blocks = [b.get("type") for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    return "text" in blocks and "tool_result" not in blocks
+
+
+def coverage(transcript: str, cwd: Any, current: Any = None) -> Coverage:
+    """Replay the session up to the tool call ``current`` (its id), which may be in the transcript already."""
+    out = Coverage()
+    if not called_find_existing(transcript):
+        out.hinted(list(write_hints_given(transcript)))
+        return out
+    entries: List[Dict[str, Any]] = []
+    made_nothing = set()  # ids of the calls that failed, were refused, or overwrote a file
+    for line in transcript.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        entries.append(entry)
+        result, message = entry.get("toolUseResult"), entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and (
+                    block.get("is_error") is True or isinstance(result, dict) and result.get("type") == "update"):
+                made_nothing.add(str(block.get("tool_use_id")))
+    for entry in entries:
+        if _hook_entry(entry):
+            texts: List[str] = []
+            _strings(entry, texts)
+            out.hinted(_WRITE_HINT_NAME.findall("\n".join(texts)))
+            continue
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if _is_user_turn(entry, content):
+            out.next_turn()
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            if current and block.get("id") == current:
+                return out
+            name, tool_input = block.get("name"), block.get("input")
+            if not isinstance(name, str) or not isinstance(tool_input, dict):
+                continue
+            if name.endswith("find_existing"):  # also one that failed: with no server there is nothing to ask again
+                out.search(tool_input.get("intent"))
+            elif name in ("Write", "Bash") and str(block.get("id")) not in made_nothing:
+                here = entry.get("cwd") or cwd
+                for path in _created_by(name, tool_input, here):
+                    if _looks_reusable(path):
+                        out.start(_component(path, cwd)[0])
+    return out
+
+
+def _created_by(tool_name: str, tool_input: Dict[str, Any], cwd: Any) -> List[str]:
+    """The files a Write or Bash call puts somewhere, as far as the call itself says."""
+    if tool_name == "Write":
+        path = tool_input.get("file_path")
+        return [_absolute(path, cwd)] if isinstance(path, str) and path else []
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return []
+    return shell_created_files(command, cwd) + shell_placed_files(command, cwd)
+
+
 # --- files created from the shell ------------------------------------------------------------------------
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\b", re.S)
@@ -521,6 +710,201 @@ def shell_created_files(command: str, cwd: Optional[str] = None) -> List[str]:
             word = os.path.normpath(os.path.join(here, word))
         if word not in out:
             out.append(word)
+    return out
+
+
+# cp, mv and install: the short options that take a value. mkdir is here because a folder made earlier in the same
+# command does not exist yet when the hook looks.
+_PLACING = {"cp": "tS", "mv": "tS", "install": "tSmog", "mkdir": "m"}
+_LONG_OPTIONS = {"target-directory": "t", "suffix": "S", "mode": "m", "owner": "o", "group": "g",
+                 "no-target-directory": "T", "directory": "d"}
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+_BACKUP_SUFFIX = re.compile(r"~|\.|[-_](?:bak|backup|old|orig|copy|\d)", re.I)
+GLOB_MAX = 50  # files one pattern stands for
+
+
+def _literal(raw: str) -> Tuple[Optional[str], bool]:
+    """What a shell word says, without its quotes and with ~ and $HOME expanded, and whether it is a pattern. None
+    when the shell decides it at run time (another variable, a command, braces)."""
+    home, out, pattern, pos = os.path.expanduser("~"), "", False, 0
+    if raw.startswith("~"):
+        if raw[1:2] not in ("", "/"):
+            return None, False
+        out, pos = home, 1
+    pieces: List[Tuple[str, str]] = []
+    for m in _QUOTED_OR_ESCAPED.finditer(raw, pos):
+        pieces += [("plain", raw[pos : m.start()]), ("double" if m.group(2) is not None else "literal",
+                                                     next(g for g in m.groups() if g is not None))]
+        pos = m.end()
+    for kind, text in pieces + [("plain", raw[pos:])]:
+        if kind != "literal":
+            text = _HOME_VAR.sub(lambda _m: home, text)
+            if "$" in text or "`" in text or kind == "plain" and "{" in text:
+                return None, False
+            pattern = pattern or kind == "plain" and any(c in text for c in "*?[")
+        out += text
+    return out, pattern
+
+
+def _options(words: Sequence[Tuple[Optional[str], bool]], valued: str) -> Tuple[Dict[str, Optional[str]], List[Tuple[Optional[str], bool]]]:
+    """The options (by their short letter, with their value) and the operands of a command."""
+    options: Dict[str, Optional[str]] = {}
+    operands: List[Tuple[Optional[str], bool]] = []
+    rest = list(words)
+    while rest:
+        word = rest.pop(0)
+        text = word[0]
+        if text == "--":
+            return options, operands + rest
+        if text is None or len(text) < 2 or text[0] != "-":
+            operands.append(word)
+        elif text.startswith("--"):
+            name, has_value, value = text[2:].partition("=")
+            letter = _LONG_OPTIONS.get(name, "")
+            if letter in valued and letter and not has_value:
+                value = rest.pop(0)[0] if rest else None  # type: ignore[assignment]
+            options[letter] = value
+        else:
+            for i, letter in enumerate(text[1:], 2):
+                options[letter] = ""
+                if letter in valued:
+                    options[letter] = text[i:] or (rest.pop(0)[0] if rest else None)
+                    break
+    return options, operands
+
+
+def _command_words(raw_words: Sequence[str]) -> List[Tuple[Optional[str], bool]]:
+    """The words of one simple command from its name on: without ``then``, ``sudo -u x``, ``VAR=1`` before it."""
+    words = [_literal(w) for w in raw_words]
+    while words:
+        first = words[0][0]
+        if _ASSIGNMENT.match(raw_words[len(raw_words) - len(words)]) or first in _BEFORE_COMMAND | _BLOCK_ENDS or first in (
+                "command", "exec", "nohup"):
+            words = words[1:]
+        elif first in ("sudo", "doas", "env"):
+            words = words[1:]
+            while words and (words[0][0] or "").startswith("-"):
+                words = words[2 if words[0][0] in ("-u", "-g", "-h", "-p", "-C") else 1 :]
+        else:
+            break
+    return words
+
+
+def _is_known_tool(path: str) -> bool:
+    """A file or folder that is a skill, tool or agent where it is now, not just a script somewhere."""
+    return _component(path)[1] and not _is_throwaway(path, [p for p in re.split(r"[\\/]+", path) if p])
+
+
+def _placed(name: str, words: Sequence[Tuple[Optional[str], bool]], here: Optional[str], folders: set) -> List[str]:
+    """What one cp, mv, install or mkdir puts where. New folders are added to ``folders``."""
+    def resolve(word: Optional[str]) -> Optional[str]:
+        if not word or not os.path.isabs(word) and not here:
+            return None
+        return os.path.normpath(word if os.path.isabs(word) else os.path.join(here or "", word))
+
+    options, operands = _options(words, _PLACING[name])
+    if name == "mkdir" or name == "install" and "d" in options:
+        folders.update(filter(None, (resolve(text) for text, pattern in operands if not pattern)))
+        return []
+    if "t" in options:
+        last, in_folder = options["t"], True
+    elif len(operands) < 2 or operands[-1][1]:
+        return []
+    else:
+        last, in_folder = operands.pop()[0], False
+    target = resolve(last)
+    if last is None or target is None:
+        return []
+    in_folder = in_folder or "T" not in options and (
+        last.endswith("/") or len(operands) > 1 or os.path.isdir(target)
+        or any(f == target or f.startswith(target + os.sep) for f in folders))
+    out: List[str] = []
+    for text, pattern in operands:
+        source = resolve(text)
+        if source is None:
+            continue
+        for found in sorted(_first(glob.iglob(source), GLOB_MAX)) if pattern else [source]:
+            contents = not pattern and (text or "").rstrip("/").split("/")[-1] in (".", "..")  # `cp -r pdf/. there`
+            path = os.path.join(target, os.path.basename(found)) if in_folder and not contents else target
+            if not _same_thing(name, found, path, here):
+                out.append(path)
+    return out
+
+
+def _first(items: Any, most: int) -> List[str]:
+    out: List[str] = []
+    for item in items:
+        out.append(item)
+        if len(out) >= most:
+            break
+    return out
+
+
+def _same_thing(command: str, source: str, path: str, cwd: Optional[str]) -> bool:
+    """Whether a copy or move makes nothing new: a backup (``x.py`` to ``x.py.bak``), a tool that is only renamed or
+    moved, or a tool that goes under its own name to a second place, such as a skill from its repository to ~/.claude."""
+    old, new = os.path.basename(source), os.path.basename(path)
+    if new != old and new.startswith(old) and _BACKUP_SUFFIX.match(new[len(old) :]) and (
+            os.path.splitext(new)[1].lower() not in _CODE_EXTENSIONS):
+        return True
+    if (new == old or command == "mv") and _is_known_tool(source):
+        return True
+    project = _project_root(path) or cwd
+    return command == "mv" and bool(project) and all(p.startswith(str(project) + os.sep) for p in (source, path)) and (
+        _looks_reusable(source) and os.path.splitext(old)[1] == os.path.splitext(new)[1] and os.path.dirname(source) != project)
+
+
+def shell_placed_files(command: str, cwd: Optional[str] = None, depth: int = 0) -> List[str]:
+    """Files and folders a shell command puts somewhere with ``cp``, ``mv`` or ``install``, resolved like those of
+    shell_created_files. Only as a command of its own: not ``docker cp``, ``git mv``, ``pip install`` or anything ssh runs.
+    Left out: what the shell decides at run time, and copies that make nothing new (_same_thing)."""
+    if not isinstance(command, str) or not re.search(r"\b(?:cp|mv|install)\b", command):
+        return []
+    text = _HEREDOC.sub(lambda m: m.group(0).split("\n", 1)[0].replace("<<", " ", 1) + "\n", command) + "\n"
+    here: Optional[str] = cwd if isinstance(cwd, str) and cwd else None
+    outer: List[Optional[str]] = []  # the folders to go back to at each ")"
+    folders: set = set()
+    out: List[str] = []
+    raw_words: List[str] = []
+    redirected, pos = False, 0
+    while pos < len(text):
+        if text[pos] == "#" and (pos == 0 or text[pos - 1] in " \t\n;&|("):
+            pos = text.index("\n", pos)
+        token = _SHELL_TOKEN.match(text, pos)
+        if token is None:
+            break
+        pos = token.end()
+        if token.group("redirect"):
+            redirected = True
+        elif token.group("text"):
+            if not redirected:
+                raw_words.append(token.group("text"))
+            redirected = False
+        elif token.group("end"):
+            words = _command_words(raw_words)
+            name = os.path.basename(words[0][0] or "") if words else ""
+            args = words[1:]
+            if name in ("cd", "pushd", "popd"):
+                target = [w for w, _pattern in args if w not in ("-P", "-L", "--")]
+                folder = target[0] if target else os.path.expanduser("~")
+                if name == "popd" or folder in (None, "", "-"):
+                    here = None
+                elif os.path.isabs(str(folder)):
+                    here = os.path.normpath(str(folder))
+                else:
+                    here = os.path.normpath(os.path.join(here, str(folder))) if here else None
+            elif name in _PLACING:
+                out += [p for p in _placed(name, args, here, folders) if p not in out]
+            elif name in ("bash", "sh", "zsh") and depth < 2:
+                for (flag, _p), (script, _q) in zip(args, args[1:]):
+                    if flag and re.fullmatch(r"-[a-z]*c", flag) and script:
+                        out += [p for p in shell_placed_files(script, here, depth + 1) if p not in out]
+                        break
+            if token.group("end") == "(":
+                outer.append(here)
+            elif token.group("end") == ")" and outer:
+                here = outer.pop()
+            raw_words, redirected = [], False
     return out
 
 
@@ -2117,31 +2501,39 @@ def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _write_hint(event: Dict[str, Any], file_path: Any) -> Optional[Dict[str, Any]]:
-    if not looks_like_new_artifact(file_path, event.get("cwd")):
+def _file_hint(event: Dict[str, Any], paths: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """The hint for the first of these files that is a new component without a find_existing call of its own. Before the
+    first call of a session every new file gets one."""
+    cwd = event.get("cwd")
+    paths = [os.path.normpath(p) for p in paths if looks_like_new_artifact(p, cwd)]
+    if not paths:
         return None
     transcript = _transcript(event)
-    if transcript is None or called_find_existing(transcript):
+    if transcript is None:
         return None
-    name = _clean(os.path.basename(file_path), 120).replace(" ", "_")
-    if not name:
-        return None
-    given = write_hints_given(transcript)
-    if name in given or len(given) >= MAX_WRITE_HINTS:
-        return None
-    return pretool_output(WRITE_HINT.format(name=name))
-
-
-def _handle_write(event: Dict[str, Any], tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    return _write_hint(event, tool_input.get("file_path"))
-
-
-def _handle_bash(event: Dict[str, Any], tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    for target in shell_created_files(tool_input.get("command"), event.get("cwd")):
-        result = _write_hint(event, target)
-        if result is not None:
-            return result
+    session = coverage(transcript, cwd, event.get("tool_use_id"))
+    for path in paths:
+        component = _component(path, cwd)[0]
+        if session.searched:
+            state = session.seen.get(component)
+            if state is None:
+                if component != path and _has_files(component):
+                    continue  # another file in something that was there before: maintenance
+                session.start(component)
+                state = session.seen[component]
+            if state != Coverage.HINTED:
+                continue
+        name = _clean(os.path.relpath(path, os.path.dirname(component)), 120).replace(" ", "_")
+        if name and name not in session.given and len(session.in_a_row) < MAX_WRITE_HINTS:
+            return pretool_output(WRITE_HINT.format(name=name))
     return None
+
+
+def _has_files(folder: str) -> bool:
+    try:
+        return any(not name.startswith(".") for name in os.listdir(folder))
+    except OSError:
+        return False
 
 
 def _handle_exit_plan(event: Dict[str, Any], tool_input: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2159,10 +2551,8 @@ def handle_pretool(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(tool_input, dict):
         return None
     tool_name = event.get("tool_name")
-    if tool_name == "Write":
-        return _handle_write(event, tool_input)
-    if tool_name == "Bash":
-        return _handle_bash(event, tool_input)
+    if tool_name in ("Write", "Bash"):
+        return _file_hint(event, _created_by(tool_name, tool_input, event.get("cwd")))
     if tool_name == "ExitPlanMode":
         return _handle_exit_plan(event, tool_input)
     return None

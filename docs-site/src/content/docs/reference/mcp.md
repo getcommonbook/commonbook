@@ -5,6 +5,9 @@ description: The tools and endpoints of the Commonbook server.
 The server speaks MCP over streamable HTTP on `/mcp`, and over stdio for a local Claude Code
 (`commonbook-mcp`, the default transport).
 
+This is only the server. The hints and the `search-before-you-build` skill are not part of it: an assistant that has just
+this connection gets the tools below and nothing else. For Claude Code, use the [installer](../../guides/claude-code/#install).
+
 ## Tools
 
 ### `find_existing`

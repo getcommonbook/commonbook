@@ -150,6 +150,10 @@ DST_HOOK="$DST_HOOKDIR/$HOOK_NAME"
 DST_SCAN="$DST_HOOKDIR/$SCAN_NAME"
 SETTINGS="$CFG/settings.json"
 SETTINGS_LOCAL="$CFG/settings.local.json"  # entries may have been moved there by hand
+# LifeOS makes settings.json again at every start, from these two files. The second one is the user's own.
+LIFEOS_SYSTEM="$CFG/settings.system.json"
+LIFEOS_MERGE="$CFG/LIFEOS/TOOLS/MergeSettings.ts"
+LIFEOS_OVERLAY="$CFG/LIFEOS/USER/CONFIG/settings.user.json"
 # Harmless when the file is gone: `python3 missing.py` exits with 2, which Claude Code takes as "block this prompt".
 HOOK_CMD="[ ! -r \"$DST_HOOK\" ] || python3 \"$DST_HOOK\""
 OLD_HOOK_CMD="python3 \"$DST_HOOK\""  # what installs before that registered
@@ -220,6 +224,45 @@ def clean:
 settings_has_ours() { # $1 = settings file
   [ -f "$1" ] || return 1
   jq -e "$JQ_COMMON"'[.hooks[]?[]? | .hooks?[]? | select(ours)] | length > 0' "$1" >/dev/null 2>&1
+}
+
+# ---- a settings.json that LifeOS generates
+
+settings_generated() { [ -f "$LIFEOS_SYSTEM" ] && [ -f "$LIFEOS_MERGE" ]; }
+
+# Our entries in LifeOS's overlay, as {event: [entry]}. An event there is a list or {"__merge": "append", "values": [...]}.
+JQ_OVERLAY="$JQ_COMMON"'[.hooks | objects | to_entries[]
+  | .value |= [(if type == "object" then .values else . end)[]? | select(any(.hooks?[]?; ours))]
+  | select(.value | length > 0)] | from_entries'
+
+overlay_has_ours() {
+  settings_generated && [ -f "$LIFEOS_OVERLAY" ] && jq -e "$JQ_OVERLAY | length > 0" "$LIFEOS_OVERLAY" >/dev/null 2>&1
+}
+
+# Whether this LifeOS carries the hooks it finds in settings.json over to the new one. It does so only when its own
+# settings have none; older versions never do.
+lifeos_keeps_hooks() {
+  grep -q INSTALLER_OWNED_KEYS "$LIFEOS_MERGE" && jq -e 'has("hooks") | not' "$LIFEOS_SYSTEM" >/dev/null 2>&1
+}
+
+# Says what to put in the overlay. That file is the user's own, so nothing is written to it.
+warn_generated() { # $@ = the jq arguments of JQ_INSTALL
+  local wanted why
+  settings_generated || return 0
+  wanted="$(echo '{}' | jq "$@" --argjson elsewhere '[]' "$JQ_INSTALL" | jq '.hooks')"
+  if overlay_has_ours; then
+    if [ "$(jq -S -c "$JQ_OVERLAY" "$LIFEOS_OVERLAY")" = "$(printf '%s' "$wanted" | jq -S -c .)" ]; then return 0; fi
+    why="the Commonbook hooks in $LIFEOS_OVERLAY are not those of this version. In that file, replace them with:"
+  elif lifeos_keeps_hooks; then
+    why="LifeOS generates $SETTINGS at every start. This LifeOS keeps the hooks that are in it, but another version may not. To be sure, add them to $LIFEOS_OVERLAY as well:"
+  else
+    why="LifeOS generates $SETTINGS at every start, so hooks that are only there will be gone after the next one. Add them to $LIFEOS_OVERLAY:"
+  fi
+  {
+    echo "warning: $why"
+    printf '%s' "$wanted" | jq '{hooks: map_values({__merge: "append", values: .})}'
+    echo "If that file already has an entry for one of these events, add the values to that entry."
+  } >&2
 }
 
 # Called before anything is changed: a settings file jq cannot read is one the hook entries cannot be taken out of.
@@ -566,6 +609,9 @@ if [ "$UNINSTALL" -eq 1 ]; then
       note_change "settings: $PREFIX remove Commonbook hook entries from $file"
     fi
   done
+  if overlay_has_ours; then
+    note_info "settings: take the Commonbook hook entries out of $LIFEOS_OVERLAY yourself, or LifeOS adds them again when it starts"
+  fi
   uninstall_skill
   uninstall_hint_config
   uninstall_state
@@ -591,9 +637,13 @@ else
     fi
     note_info "settings: $SETTINGS_LOCAL has Commonbook hook entries; none of those is added to $SETTINGS"
   fi
-  if apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
+  if overlay_has_ours; then
+    # An entry here that differs from the one there in anything would make the hook run twice.
+    note_info "settings: $LIFEOS_OVERLAY has Commonbook hook entries and LifeOS copies them to $SETTINGS when it starts; nothing is changed there"
+  elif apply_settings "$SETTINGS" "${jq_args[@]}" --argjson elsewhere "$moved" "$JQ_INSTALL"; then
     note_change "settings: $PREFIX add UserPromptSubmit, PreToolUse($PRE_MATCHER), PostToolUse($POST_MATCHER) and Stop hooks in $SETTINGS"
   fi
+  warn_generated "${jq_args[@]}"
   install_mcp
 fi
 

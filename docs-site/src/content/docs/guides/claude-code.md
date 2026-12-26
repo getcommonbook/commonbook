@@ -9,6 +9,13 @@ One command connects Claude Code. It installs three things:
 - the **hint hook**, which puts the closest existing work into the agent's context on every task;
 - the **MCP server** registration (user scope), when you give it a URL and a token file.
 
+:::caution[Adding only the MCP server is not the same]
+`claude mcp add`, or an entry in `.mcp.json`, gives the agent the tools and nothing else: no hook and no skill. The agent
+then has to think of `find_existing` by itself. You get no hints with a prompt, no reminder at a new file and no
+question about sharing a skill. Run the [installer](#install) to get all three. It leaves an MCP server
+called `commonbook` that you added yourself as it is.
+:::
+
 ## What leaves your machine
 
 Read this before you install the hook. It is the one part of Commonbook that sends text from your machine to the
@@ -84,6 +91,7 @@ integrations/claude-code/install.sh --url https://commonbook.example.com/mcp --t
 - `--url` should be `https://`. Plain `http://` is only accepted for `localhost`, `127.0.0.1` and `::1`, because the
   bearer token travels with every request. For another `http://` host, add `--allow-insecure-http` if you accept
   that the token crosses the network in clear text.
+- When LifeOS generates your `settings.json`, it warns you: see [With LifeOS](#with-lifeos).
 - It is safe to run twice, and a second run brings an older install up to date. Run it with another `--url` to move to
   another server: the hook and the MCP server both change. An MCP server called `commonbook` that you added yourself is
   left alone, and the installer says so. Hook entries that you moved to `settings.local.json` stay there and are updated
@@ -96,6 +104,44 @@ The token never ends up on a command line or in Claude Code's config. The MCP se
 `headersHelper` that reads the token file each time Claude Code connects, so a rotated token is picked up without
 running anything again. Keep the file where it is.
 
+### With LifeOS
+
+LifeOS makes `~/.claude/settings.json` again each time it starts, from `settings.system.json` and your own
+`LIFEOS/USER/CONFIG/settings.user.json`. Whether hooks that are only in `settings.json` survive that depends on the version:
+LifeOS keeps them when it knows about installed hooks and its `settings.system.json` has no `hooks` itself.
+Otherwise the Commonbook hooks are gone after the next start, without a message.
+
+The installer recognises such a folder, also with `--dry-run`. It then prints a warning with the exact entries to put
+in `settings.user.json`. They look like this, one for each of the four events (`UserPromptSubmit`, `PreToolUse`,
+`PostToolUse` and `Stop`):
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": {
+      "__merge": "append",
+      "values": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "[ ! -r \"/home/you/.claude/commonbook/hooks/commonbook_hint.py\" ] || python3 \"/home/you/.claude/commonbook/hooks/commonbook_hint.py\"",
+              "timeout": 5
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+`"__merge": "append"` adds the entry to the hooks LifeOS has for that event. Copy the entries as the installer prints them:
+LifeOS drops the second of two identical entries, but an entry that differs in anything makes the hook run twice.
+
+The installer never writes to `settings.user.json`. Once your entries are there, it no longer changes the hooks in
+`settings.json`, and it warns you when an upgrade needs other entries. Before `--uninstall`, take them out yourself.
+
 ## What the hook does
 
 The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only) never blocks and always exits 0.
@@ -104,10 +150,11 @@ The hook (`hooks/commonbook_hint.py`, Python 3.9 or newer, standard library only
   the closest skills, MCP servers and other indexed work to the agent's context, one quoted line each. Only hits with a
   similarity of at least 0.40 count, and each hit is shown once per session. Some prompts
   [get no hint](#when-you-get-no-hint).
-- **A build prompt** ("write a script that…") also gets a reminder to call `find_existing`. The hook does not ask
+- **A build prompt** ("write a script that…", "build a product owner agent", "I'm thinking about a tool for…") also gets a reminder to call `find_existing`. The hook does not ask
   the agent to call `report_outcome`; that tool stays available and is optional.
-- **A new reusable file** (a script, a `SKILL.md`, or a file under `scripts/`, `tools/`, `bin/`, `skills/`,
-  `hooks/` or `mcp/`) gets a reminder, once per file and at most three times per session. Temporary folders
+- **A new reusable file** (a script, a `SKILL.md`, an agent in `.claude/agents/`, or a file under `scripts/`, `tools/`,
+  `bin/`, `skills/`, `hooks/` or `mcp/`) gets a reminder, once per file, until the agent has searched for it: see
+  [When a new file gets a reminder](#when-a-new-file-gets-a-reminder). Temporary folders
   (`COMMONBOOK_HINT_TEMP_ROOTS`) do not count. `~/tools`, `~/bin` and the like say nothing about what is in them:
   below those a file only counts for its own name or a folder further down.
 - **No server or no answer:** one short plain hint per session, and the agent carries on.
@@ -123,6 +170,29 @@ The endpoint accepts at most 16 KiB of `application/json` and refuses requests t
 [HTTP endpoints](../../reference/mcp/#http-endpoints)).
 
 Set `COMMONBOOK_HINT=0` to switch it off. More settings are in [Environment](../../reference/environment/).
+
+### When a new file gets a reminder
+
+The hook sees a file that the agent makes with `Write`, or in the shell with `>`, `>>`, `tee`, `cp`, `mv` or `install`.
+
+**One search covers one component.** A component is a skill or a tool (`skills/pdf`, `tools/dns`, `scripts/rotate.sh`), an
+agent file, or for other code the folder it is in. Code directly in the project's root or the working folder counts per file.
+
+- After a call of `find_existing`, the next new component gets no reminder, and neither do the other files of it. The
+  component after that does, unless the agent searched again.
+- Searches before the first file add up: two different searches cover two components. The same search in other words
+  counts once.
+- A search right after a reminder belongs to the component of that reminder.
+- After the first search, a new file in a component that was there before the session is maintenance: no reminder.
+- After three reminders in a row without a search the hook is quiet, until the agent searches again.
+
+**These copies and moves make nothing new**, so they get no reminder: a backup (`x.py.bak`), a rename or move of a tool, and
+a skill or tool that is copied to a second place under its own name, such as from its repository to `~/.claude/skills`.
+
+**The hook does not see** a name that the shell decides at run time (`cp "$f" tools/`), what a script does or what runs
+on another machine (`ssh`), nor files from `curl -o`, `rsync`, `git clone` or an archive.
+
+Commonbook has no kind of its own for agents: for a new agent, `find_existing` finds skills and tools that do the same work.
 
 ### When you get no hint
 
