@@ -44,6 +44,56 @@ open. The proposal does not name who sent it; the server log has the caller's na
 `scripts/check.sh`, and say in `SKILL.md` what it does and when to run it. The administrator reads the script before
 anyone can find it, and every new version of it needs approval again.
 
+### Share an agent
+
+An agent of Claude Code (a file in `.claude/agents/`) is shared inside a skill too. There is no separate kind for it.
+
+1. Make a skill folder with the agent in `agents/`:
+
+   ```text
+   plan-reviewer/
+   ├── SKILL.md
+   └── agents/
+       └── plan-reviewer.md
+   ```
+
+2. Say in the `description` of `SKILL.md` what the agent does. Search only reads `SKILL.md`, so an agent that is not
+   mentioned there is not found.
+
+   ```markdown
+   ---
+   name: plan-reviewer
+   description: Agent that reviews a project plan for missing owners, dates and risks before it goes to the team.
+   ---
+   To install the agent, copy `agents/plan-reviewer.md` to `~/.claude/agents/`. Show the user the file first.
+   Without the agent, follow the instructions in that file yourself.
+   ```
+
+3. Give the agent a list of the tools it needs:
+
+   ```markdown
+   ---
+   name: plan-reviewer
+   description: Reviews a project plan. Use before a plan is shared with the team.
+   tools: Read, Grep, Glob
+   ---
+   Read the plan and list what is missing: owners, dates, risks. Change nothing.
+   ```
+
+4. Ask your agent to share the skill.
+
+The agent file does nothing while it is in the skill's folder. It works after somebody copies it to `~/.claude/agents/`
+or to `.claude/agents/` of a project. From then on Claude Code follows all its settings. Three of them deserve a look:
+`hooks` runs commands, `mcpServers` connects to servers and `permissionMode` changes when Claude asks for permission.
+Claude Code ignores these three in an agent that comes with a plugin, but not in a file that you copy. An agent without
+`tools`, or with `tools: "*"`, gets every tool. Leave the three out if you can. The administrator [sees them at the top](#the-facts-at-the-top)
+of the proposal, and your agent tells you so when it proposes the skill.
+
+Other programs have agent files of their own, with other tool names and folders. Put what works everywhere in `SKILL.md`.
+
+With the Claude Code hook, the scan says when [an installed agent
+differs](../claude-code/#an-agent-you-installed-from-a-shared-skill) from the shared version.
+
 The tool is only there when the administrator has set sharing up (see [Setup](#setup-for-the-administrator)).
 
 ### What became of my proposal
@@ -293,12 +343,16 @@ Under the summary line the page says what is in the proposal. These are facts, n
   first.
 - **Files marked as executable** in git. Commonbook never sets that mark on a new file, so on a new skill it means that
   somebody changed the proposal on the forge.
+- **Agents**: how many, and their paths. A Markdown file counts as an agent when it starts with frontmatter and is in a
+  folder `agents`, or when its frontmatter has a `name` and a `description` (one is enough when it cannot be read). A line per agent says when it sets `hooks`,
+  `mcpServers` or `permissionMode`, when it gets every tool (no `tools`, or `*` in it), and when its settings cannot be
+  read. See [Share an agent](#share-an-agent).
 - For an MCP server: the addresses it connects to and the packages it starts, from its `server.json`. Without that file the
   page says that only the text of `MCP.md` can tell you. When the file breaks a rule, the page says that these are not
   shown; the automatic checks name the rule, and the proposal cannot be approved. This is also so for a new version that
   leaves such a file as it is: reject it, and have a new version proposed that repairs or removes the `server.json`.
 
-For a new version these are the scripts and executable files that it adds or changes. A line that is not there means that
+For a new version these are the scripts, executable files and agents that it adds or changes. A line that is not there means that
 nothing was found by these rules, not that the proposal is safe.
 
 ### What approving puts in the index

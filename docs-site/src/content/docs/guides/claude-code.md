@@ -411,10 +411,32 @@ These do not count as a difference:
 - a local file that `share_skill` leaves out or refuses, such as an image. If the shared version has a file at that path, it
   does count, and so does a local file whose name differs from a shared one only in upper and lower case.
 
+### An agent you installed from a shared skill
+
+A skill can [bring an agent](../share-skills/#share-an-agent) in `agents/`. When you copied that file to `~/.claude/agents/`
+(or `agents/` in `$CLAUDE_CONFIG_DIR`), the scan compares your copy with the shared version too. When they differ, the
+report has a line under "Installed agents that differ from the shared version". The agent shows you the difference and asks
+whether to take the shared version or leave yours. `--leave` with the name of the skill keeps both the skill and its
+agents as they are, until one side changes.
+
+The scan only knows an agent when all of this is so:
+
+- the skill it came from is in your skills folder;
+- the file has the same name in both places, and the `name` in it is the same;
+- it is directly in `agents/` in both places, not in a folder below it;
+- it is a file of its own. A symlink is passed over;
+- the skill counts as a copy: more than its name is the same.
+
+It does not look in `.claude/agents/` of a project. The comparison is made on your machine and nothing of the agent is
+sent.
+
+### The `shared` field in `--json`
+
 With `--json` each skill has the field `shared`, or `null` when there was nothing to compare with. It holds `result` (`same`,
 `differs` or `unknown`), the paths in `changed`, `missing` (only in the shared version) and `extra` (only yours),
 `same_files` and `shared_files` (how many), `likeness` (`earlier`, `files`, `description`, `wording` or `name`), `left`, `linked` (your skill
-folder is a symlink) and `problem`.
+folder is a symlink), `problem`, `agents` (the shared paths of the installed agents that differ, also when `result` is `same`) and
+`agents_left`.
 
 With only the MCP connection there is no such check: ask the agent to fetch the skill with `get_skill` and compare it with
 yours.

@@ -832,18 +832,20 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
             threading.Thread(target=review_proposal, args=(made["id"], main, to_read, made["sha"], changes, kind),
                              daemon=True).start()
         what = f"{share.LABELS[kind]} {made['name']}"
+        powers = share.agents_in(to_read)[1] if kind == "skill" else []
+        told = f"\nThe administrator is told: {'; '.join(powers)}." if powers else ""
         if changes is not None:
             said = "; ".join(f"{did}: {', '.join(paths)}" for did, paths in (
                 ("changed", changes.changed), ("added", changes.added), ("removed", changes.removed)) if paths)
             return (f"Proposed: a new version of {what} is waiting for approval in Commonbook "
                     f"({said}).\nAn administrator approves or rejects it on Commonbook's admin page; until then "
-                    "agents get the current version. The user does not need to do anything else.")
+                    f"agents get the current version. The user does not need to do anything else.{told}")
         with_files = ""
         if files:
             with_files = f" with {len(files)} more files" if kind == "skill" else f" with its {share.SERVER_JSON}"
         return (f"Proposed: {what}{with_files} is waiting for approval in Commonbook.\n"
                 "An administrator approves or rejects it on Commonbook's admin page; after approval and the next "
-                "index run every agent can find it. The user does not need to do anything else.")
+                f"index run every agent can find it. The user does not need to do anything else.{told}")
 
     if share_target is not None:
         @server.tool(
@@ -862,7 +864,8 @@ def build_server(get_store: Callable[[], CommonbookStore], local_agent: str | No
                 Field(max_length=share.FILES_MAX,
                       description="Every other text file of the skill's folder: its path relative to the folder "
                                   "(for example scripts/run.sh) mapped to its full text, private details replaced. "
-                                  "Leave out for a skill that is only a SKILL.md. Never SKILL.md itself, never a "
+                                  "Leave out for a skill that is only a SKILL.md. An agent definition goes in as agents/<name>.md. "
+                                  "Never SKILL.md itself, never a "
                                   "binary file.")] = None,
             update: Annotated[str, Field(max_length=64, description=(
                 "Only for a new version of a skill that is in the shared skills already: the version get_skill returned "

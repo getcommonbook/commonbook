@@ -25,7 +25,7 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
 ## Not built
 
 Ideas without a date: extension requests to owners, publishing to org skills, duplicate clusters, a dashboard of what
-reuse saves, an agent directory, team routing, shared memory, chat on the portal, a Helm chart.
+reuse saves, an agent directory (agents can be shared inside a skill), team routing, shared memory, chat on the portal, a Helm chart.
 
 Telemetry that phones home will not come.
 

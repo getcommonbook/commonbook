@@ -906,7 +906,7 @@ dialog .actions{margin-block-start:var(--s5)}
 
   // Each fact as {line, for the top of the card; says, for the sentence in the dialog; has: whether that goes after "has"}.
   function factsOf(proposal) {
-    var facts = proposal.facts || {}, scripts = stringList(facts.scripts), marked = stringList(facts.executable);
+    var facts = proposal.facts || {}, scripts = stringList(facts.scripts), marked = stringList(facts.executable), agents = stringList(facts.agents);
     var fresh = proposal.update ? "new or changed " : "", found = [], count;
     if (scripts.length) {
       count = amount(scripts, fresh + "script", fresh + "scripts");
@@ -916,7 +916,11 @@ dialog .actions{margin-block-start:var(--s5)}
       count = amount(marked, fresh + "file", fresh + "files") + " marked as executable";
       found.push({ line: count + ": " + marked.join(", "), says: count, has: true });
     }
-    stringList(facts.connects).forEach(function (line) {
+    if (agents.length) {
+      count = amount(agents, fresh + "agent", fresh + "agents");
+      found.push({ line: count + ": " + agents.join(", "), says: count, has: true });
+    }
+    stringList(facts.connects).concat(stringList(facts.powers)).forEach(function (line) {
       found.push({ line: line, says: line.charAt(0).toLowerCase() + line.slice(1) });
     });
     if (proposal.kind === "mcp" && Array.isArray(proposal.connection) && !proposal.connection.length) {
@@ -1499,7 +1503,7 @@ dialog .actions{margin-block-start:var(--s5)}
   }
 
   function validFacts(facts) {
-    return !!facts && typeof facts === "object" && ["scripts", "executable", "connects"].every(function (key) {
+    return !!facts && typeof facts === "object" && ["scripts", "executable", "connects", "agents", "powers"].every(function (key) {
       return Array.isArray(facts[key]);
     });
   }

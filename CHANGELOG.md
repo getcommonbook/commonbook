@@ -4,6 +4,10 @@
 
 Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same.
 
+- An agent of Claude Code can be shared inside a skill, as `agents/<name>.md`. The admin page names the agents of a proposal
+  and says when one sets hooks, MCP servers or a permission mode, or gets every tool. The user who proposes it is told the
+  same. The guide has an example.
+- The skills scan says when an agent that you installed from a shared skill differs from the shared version.
 - The hook recognises new agents: in a prompt ("design a product owner agent", "I'm thinking about an agent for…") and as a
   new file in `.claude/agents/`.
 - The hook sees files that are placed with `cp`, `mv` or `install`. Backups, renames and copies of a tool under its own

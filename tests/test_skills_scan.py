@@ -1319,6 +1319,71 @@ def test_the_scan_names_the_files_that_differ_and_sends_nothing_of_them(server):
     assert (folder / "lib" / "run.sh").read_text() == "LOCAL TEXT\n"  # the scan changes no skill
 
 
+REVIEWER = b"---\nname: reviewer\ndescription: Reviews a plan.\ntools: Read\n---\nReview it.\n"
+
+
+def with_agent(server, installed=REVIEWER, copy=REVIEWER):
+    """A skill with agents/reviewer.md, equal to the shared version unless `copy` is, and that agent installed."""
+    folder = make_skill(server["skills"], "kb", "kb", "does kb")
+    (folder / "agents").mkdir()
+    (folder / "agents" / "reviewer.md").write_bytes(copy)
+    agents = Path(server["skills"]).parent / "agents"
+    agents.mkdir()
+    (agents / "reviewer.md").write_bytes(installed)
+    share_version(server, {"SKILL.md": (folder / "SKILL.md").read_bytes(), "agents/reviewer.md": REVIEWER})
+    return folder, agents / "reviewer.md"
+
+
+def test_an_installed_agent_that_differs_from_the_shared_one_is_reported_and_can_be_left(server):
+    _, agent = with_agent(server, installed=REVIEWER + b"MINE\n")
+    out = run_scan(server).stdout
+    assert "(same as the shared version)" in out and "Differs from the shared version (" not in out
+    assert "Installed agents that differ from the shared version (1):\n  - reviewer.md, of the skill kb\n" in out
+    assert "MINE" not in out and "MINE" not in json.dumps([r["body"] for r in server["state"].seen])
+    data = shared_of(server)
+    assert (data["result"], data["agents"], data["agents_left"]) == ("same", ["agents/reviewer.md"], False)
+    assert run_scan(server, "--leave", "kb").returncode == 0
+    assert "Installed agents" not in run_scan(server).stdout
+    assert shared_of(server)["agents_left"] and shared_of(server)["result"] == "same"
+    agent.write_bytes(REVIEWER + b"MORE\n")
+    assert "Installed agents that differ" in run_scan(server).stdout
+    assert agent.read_bytes() == REVIEWER + b"MORE\n"  # the scan changes no agent
+
+
+def test_leaving_an_agent_and_a_skill_are_one_answer_for_what_was_reported(server):
+    folder, _ = with_agent(server, installed=REVIEWER + b"MINE\n")
+    (folder / "mine.md").write_text("x")
+    out = run_scan(server).stdout
+    assert "Differs from the shared version (1)" in out and "Installed agents that differ" in out
+    assert run_scan(server, "--leave", "kb").returncode == 0
+    out = run_scan(server).stdout
+    assert "left as it is" in out and "Installed agents that differ" not in out
+
+
+@pytest.mark.parametrize("installed", [
+    REVIEWER, REVIEWER.replace(b"\n", b"\r\n"),  # the same
+    REVIEWER.replace(b"name: reviewer", b"name: my-own"), b"no frontmatter",  # another agent in a file of that name
+])
+def test_the_same_or_another_agent_is_not_reported(server, installed):
+    with_agent(server, installed=installed)
+    assert shared_of(server)["agents"] == []
+
+
+def test_an_agent_that_is_not_installed_or_is_a_link_is_not_reported(server, tmp_path):
+    _, agent = with_agent(server)
+    agent.unlink()
+    assert shared_of(server)["agents"] == []
+    (tmp_path / "elsewhere.md").write_bytes(REVIEWER + b"MINE\n")
+    agent.symlink_to(tmp_path / "elsewhere.md")
+    assert shared_of(server)["agents"] == []
+
+
+def test_an_agent_of_another_skill_with_the_same_name_is_not_reported(server):
+    folder, _ = with_agent(server, installed=REVIEWER + b"MINE\n", copy=REVIEWER + b"MINE\n")
+    share_version(server, {"SKILL.md": b"theirs", "agents/reviewer.md": REVIEWER})
+    assert (shared_of(server)["likeness"], shared_of(server)["agents"]) == ("name", [])
+
+
 def test_what_cannot_be_shared_is_no_difference(server, tmp_path):
     folder = make_skill(server["skills"], "kb", "kb", "does kb")
     (folder / "logo.png").write_bytes(b"\x89PNG\x00\xff")
