@@ -630,6 +630,7 @@ def test_the_prompt_covers_skills_and_mcp_server_descriptions():
     assert "SKILL.md" in p and "MCP.md" in p
     assert "install or connect instruction that fetches and runs remote code" in p
     assert "broader access than the description justifies" in p
+    assert "permissionMode" in p and "agents/" in p
 
 
 def test_an_mcp_description_goes_through_the_same_review(llm):

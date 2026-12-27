@@ -447,7 +447,7 @@ describe("proposals", () => {
     expect(cards[0].querySelector("details")).toBeNull();
   });
 
-  const FACTS = { scripts: ["scripts/<b>run</b>.sh", "check.py"], executable: ["check.py"], connects: [] };
+  const FACTS = { scripts: ["scripts/<b>run</b>.sh", "check.py"], executable: ["check.py"], connects: [], agents: [], powers: [] };
   const top = (card: Element) => [...card.querySelectorAll(".musts li")].map((x) => x.textContent);
   const asked = (d: Document, card: Element) => {
     (card.querySelector(".actions button") as HTMLButtonElement).click();
@@ -473,7 +473,7 @@ describe("proposals", () => {
 
   test("the top of the card names scripts and executable files, as text, and the dialog repeats it in one sentence", async () => {
     const { d } = listed({ ...PROPOSAL, facts: FACTS }, { ...UPDATE, id: 8, facts: { ...FACTS, scripts: ["new.sh"], executable: [] } },
-      { ...PROPOSAL, id: 9, facts: { scripts: [], executable: [], connects: [] } }, { ...PROPOSAL, id: 10, facts: { scripts: "x" } });
+      { ...PROPOSAL, id: 9, facts: { scripts: [], executable: [], connects: [], agents: [], powers: [] } }, { ...PROPOSAL, id: 10, facts: { scripts: "x" } });
     await settle();
     const cards = [...d.querySelectorAll("article.proposal")];
     expect(cards.length).toBe(3);  // facts the page cannot read: the proposal is not shown in part
@@ -488,9 +488,22 @@ describe("proposals", () => {
     expect(asked(d, cards[2])).not.toContain("This skill");
   });
 
+  test("the top of the card names agents and what they may do, and the dialog repeats it", async () => {
+    const powers = ["Gives the agent agents/a.md hooks, every tool (it has no tools list)"];
+    const none = { scripts: [], executable: [], connects: [] };
+    const { d } = listed({ ...PROPOSAL, facts: { ...none, agents: ["agents/a.md", "agents/b.md"], powers } },
+      { ...UPDATE, id: 8, facts: { ...none, agents: ["agents/<b>c</b>.md"], powers: [] } });
+    await settle();
+    const cards = [...d.querySelectorAll("article.proposal")];
+    expect(top(cards[0])).toEqual(["2 agents: agents/a.md, agents/b.md", ...powers]);
+    expect(asked(d, cards[0])).toContain("This skill has 2 agents and gives the agent agents/a.md hooks, every tool (it has no tools list).");
+    expect(top(cards[1])).toEqual(["1 new or changed agent: agents/<b>c</b>.md"]);
+    expect(cards[1].querySelector(".musts b")).toBeNull();
+  });
+
   test("the top of the card says where an MCP server connects to and what it starts, or that only its text can say", async () => {
     const connects = ["Connects to https://tickets.example.com/mcp (streamable-http)", "Installs and runs the npm package @acme/tickets on the user's machine (stdio)"];
-    const facts = { scripts: [], executable: [], connects };
+    const facts = { scripts: [], executable: [], connects, agents: [], powers: [] };
     const none = { ...facts, connects: [] };
     const rule = "server.json: remotes.0 breaks a rule; this new version does not change it";
     const { d } = listed({ ...SERVER, facts }, { ...SERVER, id: 8, files: [], connection: null, facts: none },

@@ -422,7 +422,8 @@ stored; this is the field for both kinds, the `MCP.md` of an MCP server too), `u
 `path of <path>: kind` for a finding in a path, with the matched part replaced by `***`, and first why the index
 could not read the frontmatter or which rule the `server.json` breaks, if so, also when a new version leaves that file as it is), `facts` (`scripts` and `executable`: the paths of the files that are
 [scripts](../../guides/share-skills/#the-facts-at-the-top) or are marked as executable in git, for a new version only the added
-and changed ones; `connects`: the lines of `connection` that say where an MCP server connects to or which package it starts) and `review` (`null`, or
+and changed ones; `connects`: the lines of `connection` that say where an MCP server connects to or which package it starts; `agents`: the paths of the
+[agents](../../guides/share-skills/#share-an-agent); `powers`: a line for each agent that sets hooks, MCP servers or a permission mode, or gets every tool) and `review` (`null`, or
 `verdict`, `summary` and `points`). A proposal whose files are not as described below has only `id`, `kind`, `name`,
 `sha`, `created` and `"unreadable": true`. Approve and reject answer `{"ok": true}`. Any other answer is
 `{"error": "..."}`. Every answer of the API carries `Cache-Control: no-store`.

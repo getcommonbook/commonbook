@@ -12,6 +12,7 @@ Commonbook lists the skills and MCP servers your organisation approved, and more
 - At the start of a task that touches tooling, what already exists for it is known: from the hook's lines, or from `find_existing` with the task in one plain sentence.
 - Before a new script, skill, agent, MCP server, CLI or tool is written, `find_existing` was called with the intent in one plain sentence, once for each of them.
 - When a hit fits, it was used or reused as is, or extended together with its owner, instead of rebuilt or redone by hand.
+- A hit that is a skill was checked for an agent in its `agents/` folder when the user wanted an agent. It was installed only after the user saw the file and said yes.
 - When nothing fits (`find_existing` found nothing, or nothing that matched strongly enough), building your own is fine.
 - After a new skill was written for the user, they were asked once whether it may be shared through Commonbook (only when `share_skill` is available). A `[commonbook:share]` line from the hook is that question, or asks for the periodic scan of all their skills.
 - A skill the user never wants to be asked about is on their skip list, and comes off it when they say so.
