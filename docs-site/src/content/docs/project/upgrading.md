@@ -2,6 +2,17 @@
 title: Upgrading
 description: What changes when you upgrade, and the one-time full reindex.
 ---
+## From 0.8.1 to 0.9.0
+
+1. Check out the tag `v0.9.0`, then run `docker compose build --pull` and `docker compose up -d`.
+2. Run `integrations/claude-code/install.sh` again on every machine with the hook. The order does not matter. Until then the
+   list of tokens on the admin page says that the hook is not the current one.
+3. If the installer warns that LifeOS generates `settings.json`, follow [that part of the
+   guide](../../guides/claude-code/).
+
+The hook now reminds the agent once for each new component, so you see more reminders than before in a session that makes
+several. The database stays the same.
+
 ## From 0.8.0 to 0.8.1
 
 1. Check out the tag `v0.8.1`, then run `docker compose build --pull` and `docker compose up -d`.

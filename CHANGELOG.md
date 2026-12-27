@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-27)
 
-Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same.
+Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same. See
+`docs-site/src/content/docs/project/upgrading.md`.
 
 - An agent of Claude Code can be shared inside a skill, as `agents/<name>.md`. The admin page names the agents of a proposal
   and says when one sets hooks, MCP servers or a permission mode, or gets every tool. The user who proposes it is told the
