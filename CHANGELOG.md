@@ -4,11 +4,21 @@
 
 Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same.
 
-- The hook recognises new agents: in a prompt ("design a product owner agent", "I'm thinking about an agent for…") and as a
-  new file in `.claude/agents/`.
 - The hook asks once whether a new agent (`.claude/agents/`) or a new skill inside a project (`.claude/skills/`) may be
   shared. Before, it asked only about skills in `~/.claude/skills`. An agent is shared inside a skill. The MCP server's
   own instructions name agents too.
+
+## 0.9.0 (2026-12-27)
+
+Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same. See
+`docs-site/src/content/docs/project/upgrading.md`.
+
+- An agent of Claude Code can be shared inside a skill, as `agents/<name>.md`. The admin page names the agents of a proposal
+  and says when one sets hooks, MCP servers or a permission mode, or gets every tool. The user who proposes it is told the
+  same. The guide has an example.
+- The skills scan says when an agent that you installed from a shared skill differs from the shared version.
+- The hook recognises new agents: in a prompt ("design a product owner agent", "I'm thinking about an agent for…") and as a
+  new file in `.claude/agents/`.
 - The hook sees files that are placed with `cp`, `mv` or `install`. Backups, renames and copies of a tool under its own
   name get no reminder.
 - One `find_existing` call no longer silences the reminder at a new file for the rest of the session. It covers one new

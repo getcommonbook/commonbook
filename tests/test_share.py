@@ -909,6 +909,16 @@ async def test_tool_proposes_and_answers_with_the_link(gitea):
 
 
 @pytest.mark.anyio
+async def test_the_tool_tells_what_the_administrator_sees_of_an_agent(gitea):
+    async with Client(srv.build_server(lambda: FakeStore(), share_target=gitea.target)) as client:
+        r = await client.call_tool("share_skill", {"skill_md": SKILL, "files": {"agents/reviewer.md": AGENT % ""}})
+        plain = await client.call_tool("share_skill", {"skill_md": _named(1), "files": {"agents/reviewer.md": AGENT % "tools: Read\n"}})
+    assert not r.is_error and ("The administrator is told: Gives the agent agents/reviewer.md every tool (it has no tools "
+                               "list).") in _text(r)
+    assert not plain.is_error and "administrator is told" not in _text(plain)
+
+
+@pytest.mark.anyio
 async def test_tool_refuses_a_skill_that_is_already_indexed(gitea):
     row = {"name": "Water Garden", "repo": "git.example/acme/tools", "path": "skills/water-garden",
            "web_url": "https://git.example/acme/tools/src/branch/main/skills/water-garden", "summary": "x"}
@@ -1827,6 +1837,46 @@ def test_a_script_is_known_by_its_folder_its_ending_or_its_first_line(path, text
     assert share.is_script(path, text) is script
 
 
+AGENT = "---\nname: garden-reviewer\ndescription: Reviews a garden plan.\n%s---\nYou review garden plans.\n"
+
+
+@pytest.mark.parametrize(("path", "text", "line"), [
+    ("agents/a.md", AGENT % "tools: Read, Grep\n", ""),
+    ("agents/a.md", AGENT % "tools: [Read]\ndisallowedTools: Bash\n", ""),
+    ("agents/a.md", AGENT % "", "every tool (it has no tools list)"),
+    ("agents/a.md", AGENT % "tools:\n", ""), ("agents/a.md", AGENT % "tools: []\n", ""),  # Claude Code gives it no tools
+    ("agents/a.md", AGENT % "tools: '*'\n", "every tool (tools: *)"),
+    ("agents/a.md", AGENT % "tools: [Read, '*']\n", "every tool (tools: *)"),
+    ("agents/a.md", AGENT % "Tools: Read\n", "every tool (it has no tools list)"),  # a key Claude Code does not know
+    # Claude Code reads an alias, the index does not
+    ("reviewer.md", "---\nname: &a x\ndescription: *a\nhooks: {}\n---\nx\n", "settings that cannot be read"),
+    ("agents/a.md", AGENT % "tools: Read\nhooks: {}\n", "hooks"),
+    ("agents/a.md", AGENT % "tools: Read\npermissionMode: bypassPermissions\n", "a permission mode"),
+    ("agents/a.md", AGENT % "mcpServers: [x]\nhooks: {Stop: []}\npermissionMode: plan\n",
+     "hooks, MCP servers, a permission mode, every tool (it has no tools list)"),
+    ("sub/reviewer.MD", "\ufeff" + AGENT % "tools: Read\nhooks: {}\n", "hooks"),  # by its name and description
+    ("agents/a.md", "---\nhooks: {}\ntools: Read\n---\nx\n", "hooks"),  # by its folder
+    ("agents/a.md", "---\nname: [\n---\nx\n", "settings that cannot be read"),
+])
+def test_an_agent_file_is_named_with_what_it_may_do(path, text, line):
+    assert share.agents_in([("notes.txt", "x"), (path, text)]) == ([path], [f"Gives the agent {path} {line}"] if line else [])
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("reference.md", "Gardens.\n"), ("agents/README-first.md", "How to install these agents.\n"), ("agents/a.txt", AGENT % ""),
+    ("template.md", "---\ntitle: x\nhooks: {}\n---\n"), ("template.md", "---\ntitle: [\n---\n"), ("myagents.md", "---\nname: x\n---\n")])
+def test_other_files_are_no_agents(path, text):
+    assert share.agents_in([(path, text)]) == ([], [])
+
+
+def test_a_proposal_names_its_agents_and_the_sender_hears_what_the_administrator_sees(gitea):
+    made = share.propose(gitea.target, SKILL, files={"agents/reviewer.md": AGENT % "hooks: {}\n"})
+    facts = share.proposals(gitea.target)[0]["facts"]
+    assert facts["agents"] == ["agents/reviewer.md"]
+    assert facts["powers"] == ["Gives the agent agents/reviewer.md hooks, every tool (it has no tools list)"]
+    assert made["name"]
+
+
 def test_the_docs_name_every_ending_and_name_of_a_script():
     page = (Path(__file__).parent.parent / "docs-site/src/content/docs/guides/share-skills.md").read_text()
     rule = page.split("### The facts at the top\n")[1].split("- **Scripts**")[1].split("\n- **")[0]
@@ -1837,7 +1887,7 @@ def test_the_docs_name_every_ending_and_name_of_a_script():
 
 def test_a_proposal_names_its_scripts_and_the_files_that_git_marks_as_executable(gitea):
     pull = _with_files(gitea)
-    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["scripts/run.sh"], "executable": [], "connects": []}
+    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["scripts/run.sh"], "executable": [], "connects": [], "agents": [], "powers": []}
     for path in ("scripts/run.sh", "SKILL.md"):
         gitea.types[(pull["head"]["ref"], f"skills/water-garden/{path}")] = "exec"
     assert share.proposals(gitea.target)[0]["facts"]["executable"] == ["SKILL.md", "scripts/run.sh"]
@@ -2284,11 +2334,11 @@ def _update(gitea, skill=NEW_SKILL, files=None):
 def test_a_new_version_names_the_scripts_it_adds_or_changes_and_no_others(gitea):
     _shared_garden(gitea)  # its scripts/run.sh is a script and marked as executable
     _update(gitea, files=FILES | {"check.py": "print(1)\n"})
-    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["check.py"], "executable": [], "connects": []}
+    assert share.proposals(gitea.target)[0]["facts"] == {"scripts": ["check.py"], "executable": [], "connects": [], "agents": [], "powers": []}
     share.reject(gitea.target, 7)
     _update(gitea, files=FILES | {"scripts/run.sh": "#!/bin/sh\necho other\n"})
     assert share.proposals(gitea.target)[0]["facts"] == {
-        "scripts": ["scripts/run.sh"], "executable": ["scripts/run.sh"], "connects": []}
+        "scripts": ["scripts/run.sh"], "executable": ["scripts/run.sh"], "connects": [], "agents": [], "powers": []}
 
 
 def test_a_new_version_changes_adds_and_removes_only_what_differs(gitea):

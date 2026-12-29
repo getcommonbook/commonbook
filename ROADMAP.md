@@ -21,11 +21,13 @@ What works today is in [Status](docs-site/src/content/docs/project/status.md), a
   the sync log names what it cannot read.
 - v0.8.0: counts of how often a shared item is fetched and an installed copy of a shared skill is started, and fewer uses
   of a hint that go unseen. v0.8.1 also counts copies that somebody adapted.
+- v0.9.0: agents can be shared inside a skill, with what they may do on the admin page, and the hook sees new agents, copied
+  files and every new component.
 
 ## Not built
 
 Ideas without a date: extension requests to owners, publishing to org skills, duplicate clusters, a dashboard of what
-reuse saves, an agent directory, team routing, shared memory, chat on the portal, a Helm chart.
+reuse saves, an agent directory (agents can be shared inside a skill), team routing, shared memory, chat on the portal, a Helm chart.
 
 Telemetry that phones home will not come.
 

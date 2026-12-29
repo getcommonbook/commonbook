@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
 from ..indexer.codeowners import GITEA_LOCATIONS, read_as_gitea
-from ..indexer.detect import MAX_BYTES, NAME_CHARS, Deadline, FrontmatterError, clean_line, hidden, read_frontmatter
+from ..indexer.detect import _LISTING_KEY, FRONTMATTER_CHARS, MAX_BYTES, NAME_CHARS, Deadline, FrontmatterError, clean_line, hidden, read_frontmatter
 from . import server_json
 from .forges import _OPENER, Repo, check_url
 
@@ -1242,19 +1242,62 @@ def is_script(path: str, text: str) -> bool:
             or text.removeprefix("\ufeff").lstrip().startswith("#!"))
 
 
+AGENT_FOLDER = "agents"
+# What an agent file can set that widens what the agent may do or runs commands, by the names Claude Code uses. Claude Code
+# itself ignores these three in an agent that comes with a plugin, "for security reasons".
+AGENT_POWERS = {"hooks": "hooks", "mcpservers": "MCP servers", "permissionmode": "a permission mode"}
+
+
+def agents_in(extra: Iterable[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """The paths of the files that are agent definitions, and a line for each that says what it may do when that is more
+    than a list of tools. A Markdown file is one when it starts with frontmatter and is in a folder "agents", or when its
+    frontmatter has a name and a description, or cannot be read and seems to have one of them. A user can install it as an agent of their own; in the skill it does nothing."""
+    paths: list[str] = []
+    powers: list[str] = []
+    for path, text in extra:
+        *folders, name = path.lower().split("/")
+        if not name.endswith(".md") or not text.removeprefix("\ufeff").startswith("---"):
+            continue
+        try:
+            meta = read_frontmatter(text)[0]
+        except FrontmatterError:  # Claude Code may read what the index does not, such as an alias
+            meta = None
+            listing = bool(_LISTING_KEY.search(text, 0, FRONTMATTER_CHARS))
+        else:
+            listing = bool(meta.get("name") and meta.get("description"))
+        if AGENT_FOLDER not in folders and not listing:
+            continue
+        paths.append(path)
+        if meta is None:
+            says = ["settings that cannot be read"]
+        else:
+            keys = {str(key).lower() for key in meta}
+            says = [label for key, label in AGENT_POWERS.items() if key in keys]
+            tools = meta.get("tools")  # an empty list gives no tools, and Claude Code ignores "Tools"
+            if "tools" not in meta:
+                says.append("every tool (it has no tools list)")
+            elif "*" in (tools if isinstance(tools, list) else [part.strip() for part in str(tools).split(",")]):
+                says.append("every tool (tools: *)")
+        if says:
+            powers.append(f"Gives the agent {path} {', '.join(says)}")
+    return paths, powers
+
+
 def _facts(target: Target, kind: str, name: str, sha: str, extra: list[tuple[str, str]], changes: Update | None,
            connection: list[str], cache: dict) -> dict[str, list[str]]:
     """What a reviewer must not miss, without a judgement: the paths that are scripts (is_script), the paths marked as
-    executable in git, and the lines of `connection` that say where an MCP server connects to or which package it
-    starts. Of a new version only the files it adds or changes. The marks come from the tree listings that
+    executable in git, the lines of `connection` that say where an MCP server connects to or which package it
+    starts, and the agents with what they may do (agents_in). Of a new version only the files it adds or changes. The marks come from the tree listings that
     _proposal_files left in `cache`, so this asks the forge nothing more."""
     folder, main, _ = SHARED[kind]
     oid = _folder_id(target, sha, folder, name, cache)
     listing = (_tree(target, oid, cache, recursive=True, most=FOLDER_ENTRIES_MAX) if oid else None) or {}
     brought = [path for path, _ in extra] + ([main] if changes is None or main in changes.changed else [])
+    agents, powers = agents_in(extra)
     return {"scripts": [path for path, text in extra if is_script(path, text)],
             "executable": sorted(path for path in brought if path in listing and listing[path][0] == _EXECUTABLE),
-            "connects": [line for line in connection if line.startswith(("Connects to ", "Installs and runs the "))]}
+            "connects": [line for line in connection if line.startswith(("Connects to ", "Installs and runs the "))],
+            "agents": agents, "powers": powers}
 
 
 def _server_text(target: Target, name: str, sha: str) -> str:

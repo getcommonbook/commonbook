@@ -486,7 +486,7 @@ def test_the_facts_say_where_a_server_connects_to_and_which_package_it_starts(gi
     facts = share.proposals(gitea.target)[0]["facts"]
     assert facts == {"scripts": [], "executable": [], "connects": [
         "Connects to https://tickets.example.com/mcp (streamable-http)",
-        "Installs and runs the npm package @example/notes-mcp, version 2.1.0 on the user's machine (stdio)"]}
+        "Installs and runs the npm package @example/notes-mcp, version 2.1.0 on the user's machine (stdio)"], "agents": [], "powers": []}
 
 
 def test_without_a_server_json_everything_works_as_it_did(gitea):
