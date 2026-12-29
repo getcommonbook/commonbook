@@ -6,6 +6,9 @@ Upgrade note: run `install.sh` again on every machine with the Claude Code hook.
 
 - The hook recognises new agents: in a prompt ("design a product owner agent", "I'm thinking about an agent for…") and as a
   new file in `.claude/agents/`.
+- The hook asks once whether a new agent (`.claude/agents/`) or a new skill inside a project (`.claude/skills/`) may be
+  shared. Before, it asked only about skills in `~/.claude/skills`. An agent is shared inside a skill. The MCP server's
+  own instructions name agents too.
 - The hook sees files that are placed with `cp`, `mv` or `install`. Backups, renames and copies of a tool under its own
   name get no reminder.
 - One `find_existing` call no longer silences the reminder at a new file for the rest of the session. It covers one new

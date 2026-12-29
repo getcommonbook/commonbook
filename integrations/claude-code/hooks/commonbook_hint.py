@@ -15,9 +15,9 @@ One stdlib-only script (Python 3.9+) for four hook events, dispatched on ``hook_
 - PostToolUse (the file tools, Bash, Skill, WebFetch and MCP tools; install.sh has the matcher): when the tool call
   refers to a hit the hook showed earlier in this session, tell the server once per hit per session that the hit was
   used (see "Reuse signals").
-- Stop: when the user's skills folder holds a skill that was not there before, tell the agent to ask the user
-  whether it may be shared through Commonbook; and every SCAN_DAYS days, tell it to run the skills scan
-  (commonbook_skills.py) and ask which of the missing skills may be shared, and what to do with a local copy that
+- Stop: when the user's skills folder holds a skill that was not there before, or this session made an agent or a skill
+  inside a project, tell the agent to ask the user whether it may be shared through Commonbook; and every SCAN_DAYS
+  days, tell it to run the skills scan (commonbook_skills.py) and ask which of the missing skills may be shared, and what to do with a local copy that
   differs from the shared version (see "Sharing skills").
 
 On a prompt the hook also asks the Commonbook server itself (POST /hint, at most HINT_TIMEOUT seconds) and
@@ -62,6 +62,9 @@ without invisible, bidi or control characters, within the server's limits and pa
 file or folder the index would read as an entry of its own; hidden entries, ``__pycache__`` and ``node_modules`` are
 left out).
 One it cannot take is recorded all the same, and the agent is told to say why in one line instead of asking.
+A new agent (``.claude/agents/*.md``) and a new skill inside a project (``.claude/skills/*``) are in no folder the scan
+watches, so for those the paths kept per session say what is new. Each is asked about once, by the session that made it;
+that it was asked is kept in the same file. An agent is shared inside a skill, as ``agents/<name>.md``.
 ``COMMONBOOK_HINT_SCAN_DAYS`` sets the interval (0: no periodic scan), ``COMMONBOOK_HINT_SHARE=0`` switches both off.
 
 The hook never blocks, never prints anything on stderr and always exits 0. Anything unexpected (bad JSON,
@@ -144,6 +147,22 @@ CANNOT_SHARE_HINT = (
     " (commonbook MCP server) is not among your tools, not even as a deferred one, or the skill was only installed from"
     " somewhere else, do nothing and do not mention it. Otherwise add one short line in the user's language that names"
     " it and the reason; ask nothing about it."
+)
+SHARE_AGENT_HINT = (
+    SHARE_MARKER + " New agent: {names}. Commonbook can share an agent with the user's organisation, inside a skill. If"
+    " share_skill (commonbook MCP server) is not among your tools, not even as a deferred one, or the agent was only"
+    " installed from somewhere else, or the user already answered this, do nothing and do not mention it. Otherwise end"
+    " your answer with one short question in the user's language: may this agent be shared through Commonbook? Do not"
+    " call share_skill now. For each agent they want to share: write a SKILL.md that says what the agent is for and how"
+    " to install it, and take the agent's file as agents/<name>.md, with every script or other text file it needs;"
+    " replace what is private in each of them, show the user the exact text of every file under its path, wait for their"
+    " OK, and only then call share_skill with skill_md and files. Without an answer, leave it."
+)
+SHARE_PROJECT_HINT = (
+    SHARE_MARKER + " New skill inside a project: {names}. If share_skill (commonbook MCP server) is not among your tools,"
+    " not even as a deferred one, or the skill was only installed from somewhere else, or the user already answered this,"
+    " do nothing and do not mention it. Otherwise end your answer with one short question in the user's language: may this"
+    " skill be shared through Commonbook? {after}"
 )
 # None of the hints asks for report_outcome: the hook measures reuse itself (shown and used signals, see below).
 
@@ -1493,6 +1512,43 @@ def load_new(session_id: Any) -> Dict[str, List[str]]:
     return out
 
 
+def remember_asked(session_id: Any, paths: Sequence[str]) -> bool:
+    """Keep that the share question about these was dealt with, next to what was new. False when that could not be
+    written: then the question must not go out either, or it would come back at the end of every turn."""
+    path = _new_file(session_id)
+    if path is None:
+        return False
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | _NOFOLLOW), "ab") as handle:
+            if os.fstat(handle.fileno()).st_size >= NEW_BYTES_MAX:
+                return False
+            handle.write((json.dumps({"asked": list(paths)}) + "\n").encode("utf-8"))
+    except OSError:
+        return False
+    return True
+
+
+def load_asked(session_id: Any) -> set:
+    """What remember_asked kept in this session."""
+    path = _new_file(session_id)
+    out: set = set()
+    if path is None:
+        return out
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW), "rb") as handle:
+            lines = handle.read(2 * NEW_BYTES_MAX).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            raw = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(raw, dict) and isinstance(raw.get("asked"), list):
+            out.update(key for key in raw["asked"] if isinstance(key, str))
+    return out
+
+
 class StateLock:
     """Held while a state file is read, changed and written back: Claude Code runs the hook once per tool call, and
     parallel calls would overwrite each other's entries. Never held during a request. The lock ends with the process, so
@@ -2500,7 +2556,8 @@ def share_problem(folder: str) -> Optional[str]:
 
 
 def _local_slug(name: str) -> str:
-    """_shared_as for the SKILL.md in a local skill folder, whose name can differ from the one inside."""
+    """_shared_as for the SKILL.md in a local skill folder, whose name can differ from the one inside. ``name`` is a
+    folder in the user's skills folder, or a whole path."""
     try:
         with open(os.path.join(_skills_dir(), name, "SKILL.md"), "rb") as handle:
             return _shared_as(handle.read(SHARE_SKILL_MD_MAX).decode("utf-8", "replace"))
@@ -2508,10 +2565,65 @@ def _local_slug(name: str) -> str:
         return ""
 
 
+def _project_skill(path: str) -> bool:
+    """Whether ``path`` is a skill's folder inside a project (``.claude/skills/<name>``). The user's own skills folder is
+    compared as a whole, so a skill in there is not one of these."""
+    skills = os.path.dirname(path)
+    return (os.path.basename(skills) == "skills" and os.path.basename(os.path.dirname(skills)) == ".claude"
+            and os.path.realpath(skills) != os.path.realpath(_skills_dir()))
+
+
+def _agent_problem(path: str) -> Optional[str]:
+    """Why share_skill cannot take the agent definition at ``path``, or None when it can."""
+    name = os.path.basename(path)
+    try:
+        _read_text(path, name, SHARE_FILE_MAX, "{} is too long".format(_shown_path(name)), [SHARE_SCAN_TOTAL])
+    except (NotShareable, NotText) as exc:
+        return str(exc)
+    return None
+
+
+def _session_question(event: Dict[str, Any], skip: set) -> List[str]:
+    """The share question about the agents and project skills this session made and that are still there."""
+    session_id = event.get("session_id")
+    made = {path for paths in load_new(session_id).values() for path in paths}
+    asked = load_asked(session_id) if made else set()
+    agents = sorted(p for p in made - asked if _is_agent_file(p) and os.path.isfile(p))
+    skills = sorted(p for p in made - asked if _project_skill(p) and os.path.isfile(os.path.join(p, "SKILL.md")))
+    found = agents + skills
+    if not found or not remember_asked(session_id, found) or len(found) > SHARE_ASK_MAX:
+        return []
+    calls = _tool_calls(_transcript(event) or "")
+    shared = [given for tool, _text, given in calls if tool.endswith("share_skill") and isinstance(given, dict)]
+    shared_files = {name.lower() for given in shared if isinstance(given.get("files"), dict) for name in given["files"]}
+    shared_folders = {_shared_as(given.get("skill_md")) for given in shared} - {""}
+    ask_agents, ask_skills = [], []
+    for path in agents:
+        name = os.path.splitext(os.path.basename(path))[0]
+        if (_SKILL_NAME.fullmatch(name) and name.casefold() not in skip and _agent_problem(path) is None
+                and "agents/{}.md".format(name.lower()) not in shared_files):
+            ask_agents.append(name)
+    for path in skills:
+        name = os.path.basename(path)
+        if (_SKILL_NAME.fullmatch(name) and not {name.casefold(), os.path.abspath(path).casefold()} & skip
+                and share_problem(path) is None and not {_slug(name), _local_slug(path)} & shared_folders):
+            ask_skills.append((name, os.path.dirname(path)))
+    parts = []
+    if ask_agents:
+        parts.append(SHARE_AGENT_HINT.format(names=", ".join(ask_agents)))
+    command = _scan_command() or "commonbook_skills.py"
+    for folder in sorted({folder for _name, folder in ask_skills}):
+        after = AFTER_ANSWER.format(command="{} --skills-dir {}".format(command, shlex.quote(folder)))
+        parts.append(SHARE_PROJECT_HINT.format(
+            names=", ".join(name for name, where in ask_skills if where == folder), after=after))
+    return parts
+
+
 def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """Ask for the periodic scan when it is due, or else about skills that appeared since the last look. Recorded
-    before the question goes out, so this question comes once per skill; a skill that is still missing comes back in
-    the next scan until it is shared or skipped. The hook itself sends nothing to the server."""
+    """Ask for the periodic scan when it is due, or else about skills that appeared since the last look and about the
+    agents and project skills this session made. Recorded before the question goes out, so this question comes once per
+    skill; a skill in the user's own folder that is still missing comes back in the next scan until it is shared or
+    skipped. The hook itself sends nothing to the server."""
     if not share_on() or event.get("stop_hook_active") is True or _hint_config() is None:
         return None
     skills, known, skip = local_skills(), load_known_skills(), load_skip()
@@ -2524,15 +2636,22 @@ def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[
         save_known_skills((known or set()) | set(skills))  # the scan covers the new ones too
         return _stop_output(SCAN_HINT.format(days=scan_days(), command=command,
                                              after=AFTER_ANSWER.format(command=command)))
+    parts = _new_skills_question(event, skills, known, skip, command, now) + _session_question(event, skip)
+    return _stop_output(" ".join(parts)) if parts else None
+
+
+def _new_skills_question(event: Dict[str, Any], skills: Dict[str, float], known: Optional[set], skip: set,
+                         command: Optional[str], now: float) -> List[str]:
+    """The share question about skills that are new in the user's own skills folder."""
     if known is None:
         save_known_skills(set(skills))
-        return None
+        return []
     new = sorted(n for n in set(skills) - known if n.casefold() not in skip and n not in OWN_SKILLS)
     if not new:
-        return None
+        return []
     if len(new) > SHARE_ASK_MAX:
         save_known_skills(known | set(new))
-        return None
+        return []
     calls = _tool_calls(_transcript(event) or "")
     shared_folders = {_shared_as(given.get("skill_md")) for tool, _text, given in calls
                       if tool.endswith("share_skill") and isinstance(given, dict)} - {""}
@@ -2556,7 +2675,7 @@ def handle_stop(event: Dict[str, Any], now: Optional[float] = None) -> Optional[
             names=", ".join(ask), after=AFTER_ANSWER.format(command=command or "commonbook_skills.py")))
     if cannot:
         parts.append(CANNOT_SHARE_HINT.format(skills="; ".join(cannot)))
-    return _stop_output(" ".join(parts)) if parts else None
+    return parts
 
 
 def handle_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:

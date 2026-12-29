@@ -229,7 +229,7 @@ INSTRUCTIONS = (
 )
 # Added when sharing is set up. Clients without the Claude Code hook (which asks by itself) only have this.
 SHARE_INSTRUCTIONS = (
-    " When you have just written a new skill for the user, ask them once whether it may be shared through Commonbook; "
+    " When you have just written a new skill or agent for the user, ask them once whether it may be shared through Commonbook; "
     "share_skill does it, only after their yes and after they have seen the exact text of every file. Pass the "
     "SKILL.md and every other text file of the skill's folder; binary files (images and the like) cannot be shared."
 )
@@ -261,7 +261,7 @@ COMPARE_SKILLS_DESCRIPTION = (
 SHARE_SKILL_DESCRIPTION = (
     "Propose one of the user's local skills for this organisation's shared skills, so every agent of the "
     "organisation can find it. Call it only when the user asks to share a skill, or said yes when you asked. When "
-    "you have just written a new skill for the user, ask them once, in one short question, whether it may be shared; "
+    "you have just written a new skill or agent for the user, ask them once, in one short question, whether it may be shared; "
     "after a no, leave it. Pass the text of the skill's SKILL.md as skill_md, and every other text file of the "
     "skill's folder in files: its path relative to the folder (for example scripts/run.sh or reference.md) mapped "
     "to its text. Binary files (images, archives and the like) cannot be shared; leave them out and tell the user. "
