@@ -226,6 +226,9 @@ A skill on your machine does not reach Commonbook by itself. The hook makes sure
 - **A new skill.** At the end of the turn in which it appeared, the agent asks whether it may be shared. It does not
   matter how the skill was made: the hook compares the folder names in `~/.claude/skills` with the ones it saw before.
   A new skill that no tool call of this session names is left to the session that made it for 15 minutes.
+- **A new agent, or a new skill inside a project.** When a session makes a file in `.claude/agents/` or a folder in a
+  project's `.claude/skills/`, the agent asks once at the end of that turn. An agent is shared inside a skill, as
+  `agents/<name>.md`, with a `SKILL.md` that says what it is for. The scan below does not look for agents.
 - **Every 7 days** (`COMMONBOOK_HINT_SCAN_DAYS`), and the first time after the install, the agent runs the skills scan
   below, lists the skills that are not in Commonbook, and asks which may be shared. For a skill that
   [differs from the shared version](#does-my-copy-differ-from-the-shared-version) it asks what to do.
@@ -324,7 +327,7 @@ skill has the field `share_problem`: the reason, or `null` when it can be shared
 scan until an administrator approves it.
 
 Neither question comes in non-interactive runs (`claude -p`, the Agent SDK, CI), or when `share_skill` is not set up on the
-server. Only `~/.claude/skills` is watched, not the skills inside a project and not symlinked folders: a scan does list those, but they do not set it off. On a machine with
+server. Only `~/.claude/skills` is watched as a folder. An agent or a skill inside a project is noticed when a tool call of the session makes it, so one that came in with `git clone` or `git pull` is not asked about. Symlinked folders are not watched: a scan does list those, but they do not set it off. On a machine with
 only the MCP connection there is no hook: the server tells the agent to ask after it wrote a skill, which depends on the
 agent, and there is no periodic scan and no skip list.
 

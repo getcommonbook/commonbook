@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same.
+
+- The hook asks once whether a new agent (`.claude/agents/`) or a new skill inside a project (`.claude/skills/`) may be
+  shared. Before, it asked only about skills in `~/.claude/skills`. An agent is shared inside a skill. The MCP server's
+  own instructions name agents too.
+
 ## 0.9.0 (2026-12-27)
 
 Upgrade note: run `install.sh` again on every machine with the Claude Code hook. The database stays the same. See

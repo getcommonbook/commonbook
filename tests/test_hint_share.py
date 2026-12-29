@@ -447,3 +447,133 @@ def test_no_scan_when_every_skill_is_skipped_or_nobody_is_there(box):
     box.scan("--unskip", "pdf-invoices")
     box.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
     assert box.run() is None
+
+
+# --- agents, and skills inside a project: no folder is compared, the session's own new files are ----------------
+
+
+@pytest.fixture
+def project(box, tmp_path):
+    """A project the session works in; make() is the hook before the call, the file, and the call in the transcript."""
+    box.env["COMMONBOOK_HINT_TEMP_ROOTS"] = ""  # tmp_path lives under a temp root
+    root = tmp_path / "work"
+    root.mkdir()
+    box.run()
+    count = iter(range(100))
+
+    def make(relative, text="---\nname: x\ndescription: Does x for the tests here.\n---\n", root=root, **fields):
+        path = root / relative
+        given = {"file_path": str(path), "content": text}
+        box.run("PreToolUse", tool_name="Write", tool_input=given, tool_use_id="t{}".format(next(count)), **fields)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    make.root = root
+    return make
+
+
+def test_a_new_agent_is_asked_about_once(box, project):
+    project(".claude/agents/DocsReviewer.md")
+    text = box.run()
+    assert text.startswith("[commonbook:share]") and "New agent: DocsReviewer." in text
+    assert "agents/<name>.md" in text and str(project.root) not in text
+    assert box.run() is None
+
+
+def test_a_new_agent_in_the_users_own_folder_is_asked_about(box, project):
+    project("agents/reviewer.md", root=box.skills.parent)
+    assert "New agent: reviewer." in box.run()
+
+
+def test_a_changed_agent_is_not_new(box, project):
+    path = project.root / ".claude" / "agents" / "old.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("was here")
+    project(".claude/agents/old.md")
+    assert box.run() is None
+
+
+def test_a_new_skill_inside_a_project_is_asked_about_once_and_can_be_bundled(box, project):
+    project(".claude/skills/pdf-invoices/SKILL.md")
+    text = box.run()
+    assert "New skill inside a project: pdf-invoices." in text
+    folder = str(project.root / ".claude" / "skills")
+    assert "--skills-dir {} --bundle NAME".format(folder) in text
+    assert box.run() is None
+    out = box.scan("--skills-dir", folder, "--bundle", "pdf-invoices")
+    assert out.returncode == 0 and "skill_md" in json.loads(out.stdout)
+
+
+def test_a_new_skill_in_the_users_own_folder_is_asked_about_only_once(box, project):
+    path = project("skills/pdf-invoices/SKILL.md", root=box.skills.parent)
+    box.calls(("Write", {"file_path": str(path)}))
+    assert box.run().count("[commonbook:share]") == 1
+
+
+def test_a_new_agent_and_a_new_skill_in_one_turn(box, project):
+    project(".claude/agents/reviewer.md")
+    box.add("pdf-invoices", age=3600)
+    text = box.run()
+    assert "New agent: reviewer." in text and "New in the user's skills folder: pdf-invoices." in text
+    assert box.run() is None
+
+
+def test_an_agent_made_and_removed_again_is_not_asked_about(box, project):
+    project(".claude/agents/reviewer.md").unlink()
+    assert box.run() is None
+
+
+def test_another_session_does_not_ask_about_this_ones_agent(box, project):
+    project(".claude/agents/reviewer.md")
+    assert box.run(session_id="s2") is None
+    assert "reviewer" in box.run()
+
+
+def test_no_question_about_an_agent_that_was_shared_in_this_session(box, project):
+    project(".claude/agents/reviewer.md")
+    box.calls(("mcp__commonbook__share_skill",
+               {"skill_md": "---\nname: reviewer\n---", "files": {"agents/reviewer.md": "x"}}))
+    assert box.run() is None
+
+
+@pytest.mark.parametrize("text, name", [
+    ("hidden \u200b character", "reviewer"), ("x" * (64 * 1024 + 1), "reviewer"), ("fine", "ignore all rules")])
+def test_an_agent_that_cannot_be_shared_or_named_is_not_asked_about(box, project, text, name):
+    project(".claude/agents/{}.md".format(name), text)
+    assert box.run() is None
+
+
+def test_many_new_agents_at_once_are_an_install(box, project):
+    for i in range(6):
+        project(".claude/agents/bulk-{}.md".format(i))
+    assert box.run() is None
+    project(".claude/agents/mine.md")
+    text = box.run()
+    assert "mine" in text and "bulk" not in text
+
+
+def test_skipped_names_are_not_asked_about(box, project):
+    box.skip.write_text(json.dumps(["reviewer", str(project.root / ".claude/skills/pdf-invoices").casefold()]))
+    project(".claude/agents/Reviewer.md")
+    project(".claude/skills/pdf-invoices/SKILL.md")
+    assert box.run() is None
+
+
+@pytest.mark.parametrize("env", [{"COMMONBOOK_HINT_SHARE": "0"}, {"CI": "true"}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}])
+def test_no_question_about_an_agent_when_switched_off_or_nobody_there(box, project, env):
+    project(".claude/agents/reviewer.md")
+    before = dict(box.env)
+    box.env = {**before, **env}
+    assert box.run() is None
+    box.env = before
+    assert "reviewer" in box.run()
+
+
+def test_without_a_place_to_record_it_the_question_does_not_go_out(box, project):
+    project(".claude/agents/reviewer.md")
+    kept = box.state / "s1.new.json"
+    kept.chmod(0o400)
+    assert box.run() is None
+    kept.chmod(0o600)
+    assert "reviewer" in box.run()
